@@ -362,6 +362,25 @@ if (边界 && 命中快照) {
 6. **与 `BitmapData.draw` / 滤镜 pass 的交互**：这些路径走「烘焙到另一张画布」（`skia.md` §6.12 的相位/落点），
    脏标记的「对象自身坐标系脏矩形」在这些非窗口画布上的语义要单独定义，否则会读到错的裁剪窗口。
 
+### 6.1 DM 轮：draw 矩阵采样的数值稳定性（v0.4.452，2026-11-28）
+
+`BitmapData.draw` 的通用 affine 采样器把 dest texel 中心映回源坐标。**必须**用「先减平移、
+先乘后除」的稳定形式 `(d*ax - c*ay)/det`（`ax = dx+0.5-tx`），逐 texel 直接求值：
+
+- 预合成逆平移 `itx/ity` 再与 `ia*(dx+0.5)` 相加，在分数 scale+translate（1.5 + tr 7.25/2.5）
+  映射坐标恰为整数的行上 catastrophic cancellation（`id*(dy+0.5)+ity = -2e-16` ⇒ `floor=-1`）
+  ⇒ **整行透明**（几何丢失）。CutPilot 历史「scale+translate 对 setVector 位图错切」报告在
+  HEAD 已不可复现（整数矩阵 AIR/runtime/独立模型三方逐字一致；另一几何缺陷已由 MAC-5 的
+  `rs=1` 修复），真签名即此边界行丢失。
+- 增量累加（`scx += ia*rs`）会在长行中部的精确边界再次翻 floor ⇒ 不做累加。
+- 预合成逆系数（`d/det`）再乘会在精确半边界翻 bilinear 的 ±1 舍入 ⇒ 先乘后除。
+
+oracle：`examples/draw-matrix.as`（整数/分数/非均匀/旋转/缩小/smoothing/copyPixels 源 +
+边界行存在钉 + 1:1 恒等逐字）；结构钉 `test/unit/render.ts` `render/DrawComposite` DM 三条 +
+`render/BakeResolution` 的 rs/采样形式钉更新。adl 51.4.1 三方对照（temp/drawprobe/）残留报明：
+AIR 在精确整数边界做部分 alpha 混合（预乘 floor 后再反预乘）、smoothing 通道有 ±1 级差异——
+属 AIR 滤波器口径考古，**未宣称对齐**；本修保证几何不丢失与独立模型逐字一致。
+
 ---
 
 ## 7. 验收与回归总纲

@@ -24760,7 +24760,12 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('if (ct != NULL) { rm = ct->redMultiplier; gm = ct->greenMultiplier; bm = ct->blueMultiplier; am = ct->alphaMultiplier; ro = ct->redOffset; go = ct->greenOffset; bo = ct->blueOffset; ao = ct->alphaOffset; }');
     this.line('const int _dw2 = bd->width, _dh2 = bd->height;');
     this.line('const int _hasct = (ct != NULL);');
-    this.line('const double _dscx = ia * rs, _dscy = ib * rs;');
+    // DM 轮（adl 51.4.1 实测）：逆矩阵采样必须用「先减平移再乘逆系数」的稳定形式
+    // (d*(dx-tx) - c*(dy-ty))/det，不能用预合成的 itx/ity 再相加：分数 scale+translate
+    // （1.5 + tr 7.25/2.5）在映射坐标恰为整数的行上，id*(dy+0.5)+ity 会 catastrophic
+    // cancellation 成 -2e-16 ⇒ floor=-1 ⇒ **整行透明**（几何丢失，CutPilot 历史「错切」
+    // 报告的真签名之一；整数矩阵两形式逐字一致，MAC-5 的 rs=1 已修另一几何缺陷）。
+    this.line('const double _tx0 = (det != 0.0) ? tx : 0.0, _ty0 = (det != 0.0) ? ty : 0.0;');
     this.line('double _smp0 = as_now_ms();');
     this.line('if (getenv("ASC_PASS_TRACE") != NULL) fprintf(stderr, "t=%.0f capture-xform ia=%.4f ib=%.4f ic=%.4f id=%.4f tx=%.3f ty=%.3f rs=%.3f sm=%d\\n", as_now_ms(), ia, ib, ic, id, itx, ity, rs, (int)smoothing);');
     this.line('if (!_hasct && rs == 1.0 && ia == 1.0 && ib == 0.0 && ic == 0.0 && id == 1.0 && itx == 0.0 && ity == 0.0) {');
@@ -24782,19 +24787,21 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('} else {');
     this.line('    for (int dy = cy0; dy < cy1; dy++) {');
     this.line('        if (dy < 0 || dy >= _dh2) continue;');
-    this.line('        double scx = (ia * ((double)cx0 + 0.5) + ic * ((double)dy + 0.5) + itx) * rs;');
-    this.line('        double scy = (ib * ((double)cx0 + 0.5) + id * ((double)dy + 0.5) + ity) * rs;');
     this.line('        for (int dx = cx0; dx < cx1; dx++) {');
+    // 逐 texel 直接求值（不做增量累加）：累加误差会在长行中部的精确整数边界再次翻 floor。
+    // 先乘后除（(d*ax - c*ay)/det）与独立期望模型逐字同序：预合成逆系数再乘会在
+    // 精确半边界翻 bilinear 的 ±1 舍入（实测 31/374）。
+    this.line('            double ax = (double)dx + 0.5 - _tx0, ay = (double)dy + 0.5 - _ty0;');
+    this.line('            double scx = (det != 0.0 ? (d * ax - c * ay) / det : ax) * rs;');
+    this.line('            double scy = (det != 0.0 ? (-b * ax + a * ay) / det : ay) * rs;');
     this.line('            unsigned sr = 0, sg = 0, sb = 0, sa = 0;');
     this.line('            if (!smoothing) {');
     this.line('                int sx = (int)floor(scx), sy = (int)floor(scy);');
-    this.line('                scx += _dscx; scy += _dscy;');
     this.line('                if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) continue;');
     this.line('                unsigned c = sp[(size_t)sy * (size_t)sw + sx];');
     this.line('                sr = (c >> 16) & 0xFF; sg = (c >> 8) & 0xFF; sb = c & 0xFF; sa = c >> 24;');
     this.line('            } else {');
     this.line('                double u = scx - 0.5, v = scy - 0.5;');
-    this.line('                scx += _dscx; scy += _dscy;');
     this.line('                int x0 = (int)floor(u), y0 = (int)floor(v);');
     this.line('                double fx = u - (double)x0, fy = v - (double)y0;');
     this.line('                unsigned c00 = 0, c10 = 0, c01 = 0, c11 = 0;');

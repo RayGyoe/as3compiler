@@ -429,6 +429,32 @@ one `BitmapData` may be displayed by several `Bitmap`s, and writing it must dirt
    phase/origin), so the dirty rect's "object-local coordinates" on those non-window canvases needs its own
    semantics, or the clip window reads wrong.
 
+### 6.1 DM round: numerical stability of draw matrix sampling (v0.4.452, 2026-11-28)
+
+The general affine sampler of `BitmapData.draw` maps each destination texel center back to source
+coordinates. It **must** use the cancellation-free form "subtract the translation first, multiply
+before dividing": `(d*ax - c*ay)/det` with `ax = dx+0.5-tx`, evaluated per texel:
+
+- Precomposing the inverse translation `itx/ity` and adding it to `ia*(dx+0.5)` catastrophically
+  cancels on rows whose mapped coordinate is exactly integral under fractional scale+translate
+  (1.5 + tr 7.25/2.5): `id*(dy+0.5)+ity = -2e-16` ⇒ `floor=-1` ⇒ **a whole transparent row**
+  (geometry loss). CutPilot's historical "scale+translate shears setVector bitmaps" report is not
+  reproducible on HEAD (integral matrices agree word-for-word across AIR / runtime / an independent
+  model; the other geometry defect was fixed by MAC-5's `rs=1`); the true signature was this
+  boundary-row loss.
+- Incremental accumulation (`scx += ia*rs`) flips floor again at exact boundaries mid-row ⇒ no
+  accumulation.
+- Precomposing inverse coefficients (`d/det`) then multiplying flips bilinear ±1 rounding at exact
+  half boundaries ⇒ multiply first, divide last.
+
+Oracle: `examples/draw-matrix.as` (integral / fractional / non-uniform / rotation / minification /
+smoothing / copyPixels source + boundary-row coverage pin + 1:1 identity word-for-word); structural
+pins in `test/unit/render.ts` `render/DrawComposite` (three DM checks) and the updated rs/sampler-form
+pin in `render/BakeResolution`. The adl 51.4.1 three-way comparison (temp/drawprobe/) leaves a reported
+residual: AIR blends partial alpha at exact integral boundaries (premultiplied floor then
+un-premultiply) and smoothing channels differ by ±1 — AIR filter archaeology, **not claimed aligned**;
+this fix guarantees no geometry loss and word-for-word agreement with the independent model.
+
 ---
 
 ## 7. Acceptance and regression overview

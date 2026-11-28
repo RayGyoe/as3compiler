@@ -448,16 +448,16 @@ function checkBakeResolution(): string[] {
 
   // (2) BitmapData.draw rasterizes a DisplayObject source at the matrix's scale
   // and reads the raster back 1:1 (source coords are multiplied by that scale).
-  // The sampler walks a destination row incrementally instead of re-evaluating the
-  // matrix per texel: moving one texel right adds exactly the column basis vector
-  // of the inverse matrix (ia, ib) scaled by rs, so the coordinates are the same.
+  // DM 轮起采样逐 texel 直接求值、先减平移先乘后除（(d*ax - c*ay)/det）：预合成
+  // itx/ity 相加在分数矩阵的整数边界 catastrophic cancellation ⇒ 整行透明；
+  // 增量累加在长行中部再翻边界。行为 oracle = examples/draw-matrix.as。
   check('the draw raster scale comes from the destination matrix',
     emitted.includes('double rs = 1.0;') &&
     emitted.includes('{ double rsx = sqrt(a * a + b * b), rsy = sqrt(c * c + d * d); rs = rsx > rsy ? rsx : rsy; if (rs < 1.0) rs = 1.0; }') &&
-    emitted.includes('const double _dscx = ia * rs, _dscy = ib * rs;') &&
-    emitted.includes('double scx = (ia * ((double)cx0 + 0.5) + ic * ((double)dy + 0.5) + itx) * rs;') &&
-    emitted.includes('double scy = (ib * ((double)cx0 + 0.5) + id * ((double)dy + 0.5) + ity) * rs;') &&
-    emitted.includes('scx += _dscx; scy += _dscy;'));
+    emitted.includes('double ax = (double)dx + 0.5 - _tx0, ay = (double)dy + 0.5 - _ty0;') &&
+    emitted.includes('double scx = (det != 0.0 ? (d * ax - c * ay) / det : ax) * rs;') &&
+    emitted.includes('double scy = (det != 0.0 ? (-b * ax + a * ay) / det : ay) * rs;') &&
+    !emitted.includes('scx += _dscx; scy += _dscy;'));
   // A BitmapData source is a native raster, NOT re-rasterized at the destination
   // resolution, so the sampler must NOT multiply its coords by rs (that double-counts
   // the matrix scale: a scale-2 draw sampled 1:1 and painted only the top-left corner).
@@ -1497,6 +1497,18 @@ function checkDrawComposite(): string[] {
     !body.includes('dp[dy * bd->width + dx] = 0u;'));
   check('the sampler never assigns the destination directly any more',
     !body.includes('dp[dy * bd->width + dx] ='));
+  // DM 轮（adl 51.4.1 三方对照）：分数 scale+translate 的逆矩阵采样必须用先减平移、
+  // 先乘后除的稳定形式。预合成 itx/ity 再相加会在映射坐标恰为整数的行上 catastrophic
+  // cancellation（-2e-16 ⇒ floor=-1 ⇒ 整行透明）；增量累加会在长行中部再翻边界；
+  // 预合成逆系数再乘会在精确半边界翻 bilinear ±1。行为 oracle = examples/draw-matrix.as。
+  check('DM: dest->source mapping is cancellation-free (subtract translate, multiply first, divide last)',
+    body.includes('double ax = (double)dx + 0.5 - _tx0, ay = (double)dy + 0.5 - _ty0;') &&
+    body.includes('double scx = (det != 0.0 ? (d * ax - c * ay) / det : ax) * rs;') &&
+    body.includes('double scy = (det != 0.0 ? (-b * ax + a * ay) / det : ay) * rs;'));
+  check('DM: no precomposed inverse-translate row start',
+    !body.includes('+ itx) * rs;') && !body.includes('+ ity) * rs;'));
+  check('DM: per-texel evaluation (no incremental accumulation drift)',
+    !body.includes('scx += ') && !body.includes('scy += '));
 
   console.log(`[drawover] ${ok} BitmapData.draw composite checks passed`);
   return bad;
