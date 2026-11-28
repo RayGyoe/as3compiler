@@ -1111,6 +1111,27 @@ determinism is 0.02% ⇒ any difference ≥2% is a real one.)
 **Nails**: the `stage3d/d3d-glue` group in `test/unit/stage3d.ts` (the key contains the factor pair, the alpha
 slot's translation function and its two call sites, and all four compositing paths using `kSrc`).
 
+### 10.7 A texture upload must retire the open batch first (EP-D, 2026-11-28)
+
+`s3d_wait_idle` only waits for **submitted** command lists: it signals a fresh fence value and waits for it,
+while the draws recorded in the open batch are **not submitted yet** and therefore outside the fence's
+coverage. An upload (`s3d_upload_region` / `_half`, the landing point of `uploadFromBitmapData` /
+`uploadFromByteArray`) that only calls `wait_idle` before overwriting a texture lets those unsubmitted draws
+sample the **new** content when the batch finally submits: with RT multi-pass slot reuse (`slot = si % 4`)
+a later item's upload in the same pass overwrites the texture an earlier draw samples ⇒ intermittent false
+red (cutpilot p3 "rt 9-layer ping-pong parity", same binary 5/8 red), and the same family of root cause as
+the EP round's intermittent headless private-device readback `0xC0000005`.
+
+**Fix**: both upload entry points call `s3d_batch_end(c, 1)` (submit and wait out the open batch) BEFORE
+`upAlloc->Reset()`, then keep the original `wait_idle` + copy + `run_immediate`. The readback entry already
+did this (`s3d_readback_into` starts with it). Measured: 5/8 red before ⇒ after the fix p3 loops **12/12
+green**, and with `EXPORTGPU.flag` (headless GPU export) **8/8 green**; headless GPU export shows no timing
+win over CPU (feed60 prod 9 vs 8 ms) ⇒ headless stays CPU by default, the flag opt-in is now safe.
+
+**Nails**: the `stage3d/d3d-glue` group in `test/unit/stage3d.ts` extracts both upload bodies **by function
+boundary** and asserts `s3d_batch_end(c, 1)` precedes `c->upAlloc->Reset()` (a fixed character window would
+silently drop the assertion as the body grows).
+
 ## 11. Multi-Window: the Stage3D Composite Surface Is **Per Window** (stage four-hundred-thirty-six)
 
 2D multi-window has been per-window since stage one-hundred-ninety-seven-ish (each window has its own `Stage`,

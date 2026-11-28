@@ -1143,6 +1143,23 @@ VS 侧的 `TEXCOORD0` 在 reg 1、PS 侧的 `TEXCOORD0` 在 reg 0 ⇒
 **钉子**：`test/unit/stage3d.ts` 的 `stage3d/d3d-glue` 组（键含因子对、alpha 槽翻译函数及其两处使用、
 四条合成路径都 `kSrc`）。
 
+### 10.7 纹理上传必须先退休 open batch（EP-D，2026-11-28）
+
+`s3d_wait_idle` 只等**已提交**的命令列表：它 `Signal` 一个新围栏值再等它完成，而 open batch 里的
+draw **已记录、未提交**——不在围栏覆盖范围内。上传（`s3d_upload_region` / `_half`，即
+`uploadFromBitmapData` / `uploadFromByteArray` 的落点）若只 `wait_idle` 就覆盖纹理，那些未提交的
+draw 会在 batch 最终提交时采到**新内容**：RT 多 pass 的 slot 复用（`slot = si % 4`）让同一 pass 内
+后一个 item 的上传覆盖前一个 draw 采样的纹理 ⇒ 间歇假红（cutpilot p3「rt 9-layer ping-pong parity」
+同二进制 5/8 红），也是 EP 轮无头 private-device readback 间歇 `0xC0000005` 的同族根因。
+
+**修**：两处上传入口在 `upAlloc->Reset()` 之前先 `s3d_batch_end(c, 1)`（提交并等完 open batch），
+再走原来的 `wait_idle` + copy + `run_immediate`。readback 入口本就如此（`s3d_readback_into` 开头）。
+实测：修复前 5/8 红 ⇒ 修复后 p3 循环 **12/12 绿**、开 `EXPORTGPU.flag`（无头导出 GPU）**8/8 绿**；
+无头 GPU 导出对 CPU 无计时收益（feed60 prod 9 vs 8 ms）⇒ 无头默认仍 CPU，flag opt-in 现已安全。
+
+**钉子**：`test/unit/stage3d.ts` `stage3d/d3d-glue` 组按**函数边界**提取两个上传入口 body，断言
+`s3d_batch_end(c, 1)` 出现在 `c->upAlloc->Reset()` 之前（固定字符窗会随 body 增长静默丢断言）。
+
 ## 11. 多窗口：Stage3D 合成面是**按窗口**的（阶段四百三十六）
 
 2D 的多窗口从阶段八十九·七十一就是每窗独立的（每个窗口自己的 `Stage`、显示树、Skia 表面），但

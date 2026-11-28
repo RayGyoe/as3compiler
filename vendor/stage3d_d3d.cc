@@ -956,6 +956,12 @@ static int s3d_upload_region(S3DContext* c, S3DTexture* t, int subres,
   }
   up->Unmap(0, NULL);
 
+  // Retire the open batch BEFORE overwriting the texture: s3d_wait_idle only waits
+  // for SUBMITTED work, and the open batch's draws are recorded but not submitted --
+  // they would sample the overwritten content when the batch finally submits (the
+  // RT multi-pass slot-reuse flake: p3 "rt 9-layer ping-pong parity" red 5/8 runs,
+  // green 8/8 with this retirement; measured 2026-11-28).
+  s3d_batch_end(c, 1);
   if (FAILED(c->upAlloc->Reset())) { up->Release(); return 0; }
   if (FAILED(c->upList->Reset(c->upAlloc, NULL))) { up->Release(); return 0; }
   // The upload writes a resource an in-flight batch may still sample, so the GPU
@@ -2019,6 +2025,7 @@ static int s3d_upload_region_half(S3DContext* c, S3DTexture* t, int w, int h, co
   }
   up->Unmap(0, NULL);
 
+  s3d_batch_end(c, 1);   // same retirement as the BGRA path: open draws must not sample the overwrite
   if (FAILED(c->upAlloc->Reset())) { up->Release(); return 0; }
   if (FAILED(c->upList->Reset(c->upAlloc, NULL))) { up->Release(); return 0; }
   s3d_wait_idle(c);

@@ -1086,6 +1086,24 @@ function checkStage3dD3dGlue(): string[] {
   check('the D3D glue exports the shared device/queue for Stage3D to join',
     /__declspec\(dllexport\)[^\n]*\bsk_d3d_shared_queue\s*\(/.test(glue)
     && /__declspec\(dllexport\)[^\n]*\bsk_d3d_shared_device\s*\(/.test(glue));
+
+  // EP-D：纹理上传必须先退休 open batch。s3d_wait_idle 只等「已提交」的工作，而 open
+  // batch 的 draw 已记录未提交——上传覆盖它们采样的纹理会让那些 draw 在最终提交时采到
+  // 新内容（RT 多 pass slot 复用的间歇假红：p3 9-layer parity 5/8 红 ⇒ 退休后 8/8 绿）。
+  // 按函数边界提取 body（固定字符窗会随 body 增长静默丢断言，EP-C 教训）。
+  const upBody = (name: string): string => {
+    const i = d3d.indexOf(name);
+    if (i < 0) return '';
+    const j = d3d.indexOf('\nstatic ', i + name.length);
+    return d3d.slice(i, j < 0 ? d3d.length : j);
+  };
+  for (const fn of ['static int s3d_upload_region(', 'static int s3d_upload_region_half(']) {
+    const body = upBody(fn);
+    const ib = body.indexOf('s3d_batch_end(c, 1)');
+    const ir = body.indexOf('c->upAlloc->Reset()');
+    check(`${fn.slice(11, -1)} retires the open batch before overwriting the texture`,
+      ib >= 0 && ir >= 0 && ib < ir);
+  }
   check('Stage3D looks the shared device/queue up by name with a loud private fallback',
     d3d.includes('sk_d3d_shared_queue') && d3d.includes('sk_d3d_shared_device')
     && /GetProcAddress/.test(d3d)
