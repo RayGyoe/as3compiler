@@ -381,6 +381,32 @@ oracle：`examples/draw-matrix.as`（整数/分数/非均匀/旋转/缩小/smoot
 AIR 在精确整数边界做部分 alpha 混合（预乘 floor 后再反预乘）、smoothing 通道有 ±1 级差异——
 属 AIR 滤波器口径考古，**未宣称对齐**；本修保证几何不丢失与独立模型逐字一致。
 
+### 6.2 PV 轮：->pixels 三视图同步契约（v0.4.453，2026-11-29）
+
+`BitmapData` 有三条读视图：**pixels**（CPU ARGB 缓冲）、**live view**（显示列表光栅化走的
+`as_bmd_visible_image` / `_live_image` SkImage）、**readback**（`getVector`/`getPixels`/
+`drawToBitmapData`）。历史遗留清单里的「三视图异步落定」在 HEAD **不可复现**，构造上即同步：
+
+- 每个 mutator（`setVector`/`fillRect`/`copyPixels`/`setPixel*`/`draw`/`dispose`…）同 tick 写
+  pixels 并 `as_bd_mark_dirty` bump `_px_ver`；live view 以 `_live_ver == _px_ver` 为门，版本不等
+  即重建，**不存在跨 tick 的落定窗口**。
+- `getVector`/`getPixels`/`getPixel*` 直读 pixels；`Loader__imageFinish` 与 `loadFile`/adoptEncoded
+  同时落 pixels 与 SkImage 视图。
+- `Texture_uploadFromBitmapData` / `RectangleTexture_uploadFromBitmapData` 在 **call 时**快照
+  pixels 上传（不延迟到 submit）；`Context3D_drawToBitmapData` 同步 readback 进 destination pixels。
+
+历史签名的真因（均非视图同步缺陷）：**无 Skia 桩构建**（`as_skia_*` 空桩 ⇒ live 视图恒空）、
+**解码时间滞后**（`draw(video)` 在两 tick 之间采到上一帧，AIR 同语义）、**U2 离屏光栅窗**
+（`draw(DisplayObject)` 窗＝bd 尺寸×对象局部坐标）、**lastSrc 身份缓存**首上传采旧像素。
+
+oracle：`examples/pixels-views.as`（Skia 清单；live view oracle＝`draw(new Bitmap(src))`，
+A/A2 二次写版本门、B/B2 draw+单点写、C fillRect/copyPixels）；结构钉
+`test/unit/render.ts` `render/PixelsViews` 11 条（mutator bump×5、版本门、getVector 直读、
+upload-now×2、readback 同步、Loader finish 落 pixels）。应用层裁决：CutPilot 的
+`Compositor.materialize` / `GpuCompositor` 单点读 / U2 clip 缓存物化读 **workaround 已撤**
+（p3 6/6×97、walk 双模 15 步、截图与撤改前逐字节相同）；`gpuSettle` 重试保留——它收敛的是
+解码时间滞后，不是视图同步。
+
 ---
 
 ## 7. 验收与回归总纲

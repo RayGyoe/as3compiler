@@ -1876,6 +1876,98 @@ function checkCacheMatrix(): string[] {
   return bad;
 }
 registerGroup('unit: render/CacheMatrix', checkCacheMatrix);
+// PV 轮（v0.4.453）：->pixels 三视图（pixels / live view / getVector-readback）同步契约。
+// 历史「异步落定」签名在 HEAD 不可复现（无 Skia 桩构建 / 解码时间滞后 / U2 光栅窗 /
+// lastSrc 身份缓存），行为 oracle = examples/pixels-views.as（Skia 清单）。这里钉结构：
+// 每个 mutator 同 tick bump _px_ver、live view 按版本门重建、getVector 直读 pixels、
+// upload 在 call 时快照、drawToBitmapData 同步 readback、Loader finish 落 pixels。
+function checkPixelsViews(): string[] {
+  const bad: string[] = [];
+  let ok = 0;
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [pv] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [pv] ${label}`); }
+  };
+  const bodyOf = (c: string, sig: string, _nextSig: string): string => {
+    // 跳过前导原型（行尾 ';'），只取定义体；边界＝下一个文件作用域函数行。
+    let s = c.indexOf(sig);
+    while (s >= 0) {
+      const nl = c.indexOf('\n', s);
+      if (nl >= 0 && !c.slice(s, nl).trimEnd().endsWith(';')) break;
+      s = c.indexOf(sig, s + 1);
+    }
+    if (s < 0) return '';
+    const m = /\n(?:static )?[A-Za-z_][A-Za-z0-9_]*[ *][A-Za-z_][A-Za-z0-9_]*\(/.exec(c.slice(s + sig.length));
+    const e = m ? s + sig.length + m.index : c.length;
+    return c.slice(s, e);
+  };
+  const srcMut = [
+    'import flash.display.BitmapData;',
+    'import flash.geom.Rectangle;',
+    'import flash.geom.Point;',
+    'var bd:BitmapData = new BitmapData(8, 8, true, 0);',
+    'var v:Vector.<uint> = bd.getVector(bd.rect);',
+    'bd.setVector(bd.rect, v);',
+    'bd.fillRect(new Rectangle(0, 0, 4, 4), 0xFF00FF00);',
+    'bd.copyPixels(bd, bd.rect, new Point(0, 0));',
+    'bd.setPixel32(1, 1, 0xFF0000FF);',
+    'bd.draw(bd);',
+    '',
+  ].join('\n');
+  const cm = generateC(parse(srcMut)).c;
+  const muts: Array<[string, string, string]> = [
+    ['setVector', 'void BitmapData_setVector(', 'void BitmapData_getPixels('],
+    ['fillRect', 'void BitmapData_fillRect(', 'void BitmapData_setPixel('],
+    ['copyPixels', 'void BitmapData_copyPixels(', 'void BitmapData_copyPixelsToByteArray('],
+    ['setPixel32', 'void BitmapData_setPixel32(', 'void BitmapData_setVector('],
+    ['draw', 'void BitmapData_draw(', 'void Bitmap_ctor('],
+  ];
+  for (const [name, sig, next] of muts) {
+    const b = bodyOf(cm, sig, next);
+    check(`PV: ${name} bumps _px_ver in the same tick`, b.length > 0 && b.includes('as_bd_mark_dirty(bd)'));
+  }
+  check('PV: live view is gated on the pixel version (no stale cache)',
+    cm.includes('bd->_live_ver == bd->_px_ver'));
+  const gv = bodyOf(cm, 'as_vector_uint* BitmapData_getVector(', 'void BitmapData_setVector(');
+  check('PV: getVector reads the pixels buffer directly', gv.length > 0 && gv.includes('bd->pixels'));
+  const srcGpu = [
+    'import flash.display.BitmapData;',
+    'import flash.display3D.Context3D;',
+    'import flash.display3D.textures.RectangleTexture;',
+    'import flash.display3D.textures.Texture;',
+    'var bd:BitmapData = new BitmapData(8, 8, true, 0);',
+    'var ctx:Context3D = null;',
+    'var tex:RectangleTexture = null;',
+    'var tex2:Texture = null;',
+    'tex.uploadFromBitmapData(bd);',
+    'tex2.uploadFromBitmapData(bd);',
+    'ctx.drawToBitmapData(bd);',
+    '',
+  ].join('\n');
+  const cg = generateC(parse(srcGpu)).c;
+  const up = bodyOf(cg, 'void Texture_uploadFromBitmapData(', '');
+  check('PV: uploadFromBitmapData snapshots pixels at call time (not deferred to submit)',
+    up.length > 0 && up.includes('o->gpu = as_s3d_texture_from_pixels(o->ctx'));
+  const upR = bodyOf(cg, 'void RectangleTexture_uploadFromBitmapData(', '');
+  check('PV: RectangleTexture upload is eager too (cutpilot G-B path)',
+    upR.length > 0 && upR.includes('o->gpu = as_s3d_texture_from_pixels(o->ctx'));
+  const rb = bodyOf(cg, 'void Context3D_drawToBitmapData(', 'void Context3D_setRenderToTexture(');
+  check('PV: drawToBitmapData readback is synchronous into destination pixels',
+    rb.length > 0 && rb.includes('as_s3d_readback_render(o->gpu, rgba)'));
+  const srcLoad = [
+    'import flash.display.Loader;',
+    'var l:Loader = new Loader();',
+    'l.loadBytes(null);',
+    '',
+  ].join('\n');
+  const cl = generateC(parse(srcLoad)).c;
+  const lf = bodyOf(cl, 'static void Loader__imageFinish(', 'static void Loader_load(');
+  check('PV: Loader decode finish fills pixels as well as the SkImage view',
+    lf.length > 0 && lf.includes('bd->pixels = (void*)gcpx'));
+  console.log(`[pv] ${ok} three-view sync checks passed`);
+  return bad;
+}
+registerGroup('unit: render/PixelsViews', checkPixelsViews);
 registerGroup('unit: render/DrawComposite', checkDrawComposite);
 registerGroup('unit: render/ScrollRectWindow', checkScrollRectWindow);
 registerGroup('unit: render/ScrollRectBake', checkScrollRectBakeInvalidation);

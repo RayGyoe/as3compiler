@@ -388,6 +388,9 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // /边框线宽/`pixdiff`），而纯 C 构建没有光栅后端（draw 是空桩 ⇒ 墨迹 0x0），故必须链 Skia。
   // 与 autobake.as 的区别正在此：那个只 trace、不做像素断言，三种构建下都能「过」。
   'bakecrisp.as': ['--manifest', join(dir, 'bakecrisp.build.json')],
+  // pixels-views.as（PV，v0.4.453）钉三视图同步契约：live view oracle 走显示列表光栅化，
+  // 纯 C 构建 as_skia_* 是空桩 ⇒ live 视图恒空、断言必红，故必须链 Skia。
+  'pixels-views.as': ['--manifest', join(dir, 'pixels-views.build.json')],
   // oom-cxx.as needs a C++ allocation to refuse, i.e. the Skia glue -- the only
   // place C++ enters the link -- so it takes the same manifest shape as bakecrisp.
   'oom-cxx.as': ['--manifest', join(dir, 'oom-cxx.build.json')],

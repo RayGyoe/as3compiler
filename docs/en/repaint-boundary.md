@@ -455,6 +455,38 @@ residual: AIR blends partial alpha at exact integral boundaries (premultiplied f
 un-premultiply) and smoothing channels differ by ±1 — AIR filter archaeology, **not claimed aligned**;
 this fix guarantees no geometry loss and word-for-word agreement with the independent model.
 
+### 6.2 PV round: the ->pixels three-view sync contract (v0.4.453, 2026-11-29)
+
+`BitmapData` has three read views: **pixels** (the CPU ARGB buffer), the **live view** (the
+`as_bmd_visible_image` / `_live_image` SkImage the display list rasterizes through), and
+**readback** (`getVector` / `getPixels` / `drawToBitmapData`). The legacy "three views settle
+asynchronously" entry is **not reproducible on HEAD**; synchronization is structural:
+
+- Every mutator (`setVector` / `fillRect` / `copyPixels` / `setPixel*` / `draw` / `dispose` ...)
+  writes pixels and bumps `_px_ver` via `as_bd_mark_dirty` in the same tick; the live view is gated
+  on `_live_ver == _px_ver` and rebuilds when the versions differ — there is no cross-tick settle
+  window.
+- `getVector` / `getPixels` / `getPixel*` read pixels directly; `Loader__imageFinish`, `loadFile`
+  and adoptEncoded fill pixels and the SkImage view together.
+- `Texture_uploadFromBitmapData` / `RectangleTexture_uploadFromBitmapData` snapshot pixels **at
+  call time** (not deferred to submit); `Context3D_drawToBitmapData` readback is synchronous into
+  the destination pixels.
+
+The historical signatures had other causes, none a view-sync defect: **no-Skia stub builds**
+(`as_skia_*` stubs ⇒ the live view is always empty), **decode temporal lag** (`draw(video)` between
+ticks samples the previous frame; AIR has the same semantics), the **U2 offscreen raster window**
+(`draw(DisplayObject)` window = bd size × object-local coordinates), and the **lastSrc identity
+cache** sampling old pixels on first upload.
+
+Oracle: `examples/pixels-views.as` (Skia manifest; live-view oracle = `draw(new Bitmap(src))`;
+A/A2 rewrite version gate, B/B2 draw + single-pixel write, C fillRect/copyPixels); structural pins
+in `test/unit/render.ts` `render/PixelsViews` (11 checks: five mutator bumps, version gate,
+getVector direct read, two upload-now checks, synchronous readback, Loader finish fills pixels).
+Application adjudication: CutPilot's `Compositor.materialize`, the `GpuCompositor` single-pixel
+read and the U2 clip-cache materialize read are **removed** (p3 6/6×97, walk both modes 15 steps,
+screenshot byte-identical to the pre-removal build); the `gpuSettle` retries stay — they converge
+decode temporal lag, not view synchronization.
+
 ---
 
 ## 7. Acceptance and regression overview
