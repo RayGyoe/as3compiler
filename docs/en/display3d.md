@@ -131,9 +131,11 @@ front-end "translate AS3→C" main pipeline, consistent with AGENTS.md §2.9's "
 iron rule. The real grunt work is in the AGAL validator (40+ errors) and the extensions of AGAL1/2/3's three
 generations (MRT, instancing, the `iid` register, `fragment output index`).
 
-> **Cross-target coverage gaps (faithfully recorded)**: fragment **MRT** (`oc1..oc3` → multiple outputs) is
-> still complete only in the **HLSL target** (`SV_TargetN`); MSL/GLSL fold the fragment into a **single output**
-> (`oc` / `gl_FragColor`). That one is still filed in `TODO.md`'s `### 遗留待开发` table.
+> **Cross-target coverage (faithfully recorded)**: fragment **MRT** (`oc1..oc3` → multiple outputs) is
+> **complete on all three targets** (MRT round, v0.4.454): HLSL `SV_Target0..3`, MSL
+> `struct FSOut { float4 colorN [[color(N)]]; }`, GLSL `layout(location = N) out vec4 as_outColorN`.
+> Multi-attachment binding and AIR's "more active slots than program outputs ⇒ the whole draw is
+> silently dropped while the clear still lands" semantics are in §10.8.
 >
 > **The depth output (`od`) and the AGAL3 `iid` register were closed in stage 261** (previously only the HLSL
 > target was right): `od` is a **local `float4 od`** on all three targets (a write mask of `0xF` produces a
@@ -296,11 +298,16 @@ through thirty-eight, doing only an **incremental extension** without introducin
 | **B AGAL kernel** | AGAL bytecode parser (AGAL1/2/3) + validator + →MSL/GLSL translator (**the hardest step**, a stage of its own) | ✅ stage eighty (one target); stage one-hundred-thirty-one added the HLSL target |
 | **C Context3D skeleton** | `Stage3D` + `Context3D` state machine + `VertexBuffer3D`/`IndexBuffer3D`/`Program3D`/`Texture`(BGRA/RGBA) + `drawTriangles`, `enableErrorChecking=false` taking the async path | ✅ stage eighty-one; stage eighty-seven added the Starling prerequisite methods |
 | **D end-to-end** | Land the raw Metal pipeline, get a "colored triangle" demo running, then roll out blend/depth/stencil/cull/scissor/render-to-texture | ✅ stages eighty-two~eighty-three (plus stage one-hundred-four per-frame batching, one-hundred-fifteen frame-boundary commit-only) |
-| **E alignment hardening** | `drawToBitmapData`, `setRenderToTexture`, CubeTexture/RectangleTexture, AGAL2/3 GPU-side end-to-end on-screen (MRT render pass / instancing) | ✅ stage eighty-three "instancing" on-screen; ✅ stage 261 closed `od`/`iid` on all three targets (the GLSL target refuses `iid`); ⚠️ **MRT is still HLSL-only** (see §3 and the `TODO.md` leftover table) |
+| **E alignment hardening** | `drawToBitmapData`, `setRenderToTexture`, CubeTexture/RectangleTexture, AGAL2/3 GPU-side end-to-end on-screen (MRT render pass / instancing) | ✅ stage eighty-three "instancing" on-screen; ✅ stage 261 closed `od`/`iid` on all three targets (the GLSL target refuses `iid`); ✅ **MRT on all three targets + all three backends** (MRT round v0.4.454, see §10.8) |
 
-**The kernel translator supports all three AGAL1/2/3 generations; `Context3D.profile` still reports a fixed
-`"baseline"`** (`Context3D_get_profile` always returns `"baseline"`: AGAL1 capability + uncompressed 2D/cube
-textures) — which exactly covers Stage3D's largest real consumer, **Starling** (a 2D-on-GPU framework).
+**The kernel translator supports all three AGAL1/2/3 generations; `Context3D.profile` reports the rung this
+build can actually honour** (stage two-hundred-twenty-one; raised by the MRT round, v0.4.454): a GPU build
+with both half-float render targets and multiple attachments (`as_s3d_profile_standard()` =
+`s3d_supports_half_rt() && s3d_supports_mrt()`) reports `"standard"` at a 4096 ceiling and
+`"standardConstrained"` at 2048; the pure-C state machine still reports `"baselineExtended"`/`"baseline"`
+by the same `s3d_max_texture_size()` query that drives `#3683`. The advertised rung and the enforced
+limits (`#3683`/`#3759`/`#3779`) therefore read one source and cannot drift. `enhanced` is still not
+claimed: VTF/AGAL4 are not implemented, and Starling branches on the read-back value.
 
 ### 6.1 Final Acceptance Demo: `examples/shmup-stage3d`
 
@@ -772,9 +779,11 @@ to compile and fail later at `createTexture` with an unrelated message.
 The order is **format → size → per-format rules**, so `#3759` comes *after* the size rules — measured
 one by one on baseline (`temp/texfmt/Gate.as`): `half 0x0` → `#3681`, `half 3x3` → `#3682`,
 `half 8192` → `#3683`, and only a legal-size `half 2x2` reaches `#3759`. "This profile does not
-support that format" is not asked until the size is legal. We gate it behind the compile switch
-`ASC_S3D_HALF_TEXTURES` (off by default) and **share that switch with the `profile` read-back**: when it
-is on, `profile` reports `"standard"`. The advertised rung and the accepted formats therefore cannot
+support that format" is not asked until the size is legal. The gate is the predicate
+`as_s3d_profile_standard()` (since the MRT round, v0.4.454, composed from backend capability queries:
+`s3d_supports_half_rt() && s3d_supports_mrt()`; the old `ASC_S3D_HALF_TEXTURES` compile switch is gone),
+**shared with the `profile` read-back**: when the capabilities are present, `profile` reports
+`"standard"`/`"standardConstrained"`. The advertised rung and the accepted formats therefore cannot
 disagree.
 
 **Create-time order (all measured)**: invalid format `#2008` (so `0x0` + `"rgba"` is `#2008`, not `#3681`)
@@ -902,7 +911,7 @@ what**, so readers stop hunting for these items here:
 | Capability | AGAL path (this document) | E6 native channel (elsewhere) |
 |---|---|---|
 | Float render targets (`RGBA32F`/`R32F`/`RG16F`…) | ✗ none | ✅ `Context3DNative.createTexture` (11 format ids); **`rgbaHalfFloat` stays profile-gated in the default tier** (§9.16) |
-| MRT (one draw writing several targets) | ✗ `oc` is a single register | ✅ `layout(location=N) out`; the pipeline key carries `ncolor` |
+| MRT (one draw writing several targets) | ✅ `oc0..oc3` on all three targets + all three backends (MRT round v0.4.454, §10.8) | ✅ `layout(location=N) out`; the pipeline key carries `ncolor` |
 | `texelFetch` (integer-coordinate sampling) | ✗ only normalised `tex` | ✅ ES 3.00 core |
 | `uint` / bit ops / PCG hashing | ✗ no integers | ✅ ES 3.00 core |
 | `textureLod` (explicit LOD) | ✗ (`tld` is **vertex-only**, needs AGAL4 + `enhanced`, §9.17) | ✅ both stages |
@@ -1131,6 +1140,53 @@ win over CPU (feed60 prod 9 vs 8 ms) ⇒ headless stays CPU by default, the flag
 **Nails**: the `stage3d/d3d-glue` group in `test/unit/stage3d.ts` extracts both upload bodies **by function
 boundary** and asserts `s3d_batch_end(c, 1)` precedes `c->upAlloc->Reset()` (a fixed character window would
 silently drop the assertion as the body grows).
+
+### 10.8 MRT: `setRenderToTexture`'s 5th parameter `colorOutputIndex` (MRT round, v0.4.454)
+
+AIR's multi-attachment entry is **not** a separate `setRenderTargets`; it is the **5th parameter** of
+`setRenderToTexture(texture, enableDepthAndStencil = false, antiAlias = 0, surfaceSelector = 0,
+colorOutputIndex = 0)` (measured on adl 51.4.1, `temp/mrtprobe/air/oracle-*.txt`). Binding a texture to
+slot N routes the fragment program's `ocN` into that attachment; `setRenderToTexture(null, …, N)`
+disables slot N.
+
+**Error-gate order follows measurement (the order itself is observable)**:
+
+| Call | Error |
+|---|---|
+| `colorOutputIndex` out of range (4 / -1) | `Error #3770: ColorOutputIndex must be in the range [0..3].` — **before** the profile check (baselineExtended + idx4 reports #3770, not #3779) |
+| `colorOutputIndex > 0` on a non-standard build | `Error #3779: This call requires a Context3D that is created with the standard profile or above` |
+| `setRenderToBackBuffer()` with ≥2 slots active | `Error #3728: When rendering to multiple textures slot 0 must be active. When rendering to the back buffer all render to texture slots must be disabled.` (**one** active slot may return to the backbuffer) |
+| active slots > program outputs | **the whole draw is silently dropped, the clear still lands** (measured: single `oc` + two slots ⇒ attachments keep the clear colour) |
+
+**Translator, all three targets**: `oc0..oc3` keep their register number — HLSL `SV_Target0..3`, MSL
+`struct FSOut { float4 color0 [[color(0)]]; … }`, GLSL `layout(location = N) out vec4 as_outColorN`
+(only outputs the program actually uses are declared).
+
+**Backends**: D3D12 keeps `rtSlots[4]/rtCount`, bakes `NumRenderTargets` + per-slot `RTVFormats[i]`
+into the PSO cache key (`|mrt%d|…` suffix), binds all attachments in one `OMSetRenderTargets`, clears
+all of them, and derives the output count by scanning `SV_Target` in the HLSL source. Metal configures
+`colorAttachments[0..n-1]` per attachment (`fmtKey = 2000u + half bitmap` in the variant key), derives
+the count from `[[color(` in the MSL source (travelling with the program stash/load), and consumes the
+pending clear before dropping a draw. WebGL2 attaches each slot to `GL_COLOR_ATTACHMENT0+i` of one FBO
+and re-asserts `glDrawBuffers` on every bind (the default FBO and user FBOs carry different draw-buffer
+state); the count comes from `layout(location = ` in the GLSL source; half-float RT capability is whether
+`EXT_color_buffer_float` enabled successfully at create time.
+
+**Slot 0 stays on the existing single-target path** (`renderOverride`/`overrideRt == rtSlots[0]`):
+readback, barriers and depth are unchanged; higher slots only record into the table. That keeps the RT
+multi-pass ping-pong (§10.7) and every single-target consumer regression-free.
+
+**Acceptance**: `examples/s3d-mrt.as` (hand-written AGAL2 bytecode: `oc0`+`oc1` ⇒ sampled readback of
+rt0 red / rt1 green; single `oc` + two slots ⇒ clear blue preserved; #3770×2 / pure-C #3779 / #3728
+gates) plus `unit: stage3d/mrt-attachments` (14 pins). **Pixel assertions are pinned only on D3D12,
+the backend calibrated on hardware**; Metal/WebGL are implemented but not hardware-verified here, and
+the example traces that it skips them.
+
+**Uncalibrated boundaries (not invented)**: per-slot depth/stencil (depth follows slot 0), slot 0 absent
+while higher slots are active (D3D/WebGL fall back to the backbuffer), MRT + MSAA, and `surfaceSelector`
+(cube face) is still ignored. Also: this backend's `drawToBitmapData` reading a small RT directly returns
+0 on HEAD (**a pre-existing boundary, not introduced by this round**; 64×64 works) ⇒ acceptance always
+goes through "sample quad → backbuffer → drawToBitmapData".
 
 ## 11. Multi-Window: the Stage3D Composite Surface Is **Per Window** (stage four-hundred-thirty-six)
 

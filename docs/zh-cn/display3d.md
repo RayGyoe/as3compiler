@@ -108,9 +108,10 @@ Stage3D 的着色器是 **AGAL（Adobe 图形汇编语言）二进制字节码**
 「重活走链接/胶水」铁律。真正的体力活在 AGAL 校验器（40+ 条错误）与 AGAL1/2/3 三代的扩展
 （MRT、实例化、`iid` 寄存器、`fragment output index`）。
 
-> **三档的覆盖差异（如实记录）**：片元 **MRT**（`oc1..oc3` → 多输出）目前只有 **HLSL 档**（`SV_TargetN`），
-> MSL/GLSL 两档仍把片元折叠成**单一输出**（`oc` / `as_outColor`）；这一条仍在 `TODO.md` 的
-> `### 遗留待开发`。
+> **三档的覆盖差异（如实记录）**：片元 **MRT**（`oc1..oc3` → 多输出）**三档均已落地**（MRT 轮，v0.4.454）：
+> HLSL `SV_Target0..3`、MSL `struct FSOut { float4 colorN [[color(N)]]; }`、GLSL
+> `layout(location = N) out vec4 as_outColorN`；多附件绑定与「活跃 slot 数超过程序输出数 ⇒
+> 整笔 draw 静默丢弃、clear 仍生效」的 AIR 语义见 §10.8。
 >
 > **深度输出（`od`）与 AGAL3 `iid` 已于阶段二百六十一 修净**（原来只有 HLSL 档是对的）：`od` 在三档里
 > 都是 `float4 od` **局部**（写掩码 `0xF` 走整寄存器赋值、`0x1` 走逐分量赋值，标量装不下），出口写目标
@@ -246,9 +247,9 @@ Stage3D 的落地复用阶段三十六~三十八已有的「胶水层 + 构建�
 | **B AGAL 内核** | AGAL 字节码解析器（AGAL1/2/3）+ 校验器 + →MSL/GLSL 翻译器（**最硬的一步**，单独一阶段） | ✅ 阶段八十（单档）；阶段一百三十一 补齐 HLSL 档 |
 | **C Context3D 骨架** | `Stage3D` + `Context3D` 状态机 + `VertexBuffer3D`/`IndexBuffer3D`/`Program3D`/`Texture`(BGRA/RGBA) + `drawTriangles`，`enableErrorChecking=false` 走异步 | ✅ 阶段八十一；阶段八十七 补 Starling 前置方法 |
 | **D 端到端** | Metal 裸管线落地，跑通「彩色三角形」demo，再铺开 blend/depth/stencil/cull/scissor/render-to-texture | ✅ 阶段八十二~八十三（另：阶段一百零四 按帧合批、一百一十五 帧边界 commit-only） |
-| **E 对齐加固** | `drawToBitmapData`、`setRenderToTexture`、CubeTexture/RectangleTexture、AGAL2/3 的 GPU 端到端上屏（MRT render pass / 实例化） | ✅ 阶段八十三「实例化」上屏；✅ 阶段二百六十一 `od`/`iid` 三档收口（GLSL 档 `iid` 明确拒绝）；⚠️ **MRT 仍只有 HLSL 档**（见 §3 与 `TODO.md` 遗留表） |
+| **E 对齐加固** | `drawToBitmapData`、`setRenderToTexture`、CubeTexture/RectangleTexture、AGAL2/3 的 GPU 端到端上屏（MRT render pass / 实例化） | ✅ 阶段八十三「实例化」上屏；✅ 阶段二百六十一 `od`/`iid` 三档收口（GLSL 档 `iid` 明确拒绝）；✅ **MRT 三档 + 三后端多附件**（MRT 轮 v0.4.454，见 §10.8） |
 
-**内核翻译器支持 AGAL1/2/3 三代；`Context3D.profile` 按后端真实能力分档上报**（阶段二百二十一）：后端能分配 4096×4096 的 2D 贴图 → `"baselineExtended"`；上限只有 2048 → `"baseline"`。判定与 `#3683` 报错用的是**同一个后端查询** `s3d_max_texture_size()`（D3D12/Metal 恒 16384，WebGL2 现查 `GL_MAX_TEXTURE_SIZE`，纯 C 状态机 4096），所以「对外承诺」与「实际强制」不可能漂移。
+**内核翻译器支持 AGAL1/2/3 三代；`Context3D.profile` 按后端真实能力分档上报**（阶段二百二十一；MRT 轮 v0.4.454 抬档）：GPU 构建同时具备半浮点 RT 与多附件（`as_s3d_profile_standard()` = `s3d_supports_half_rt() && s3d_supports_mrt()`）→ 4096 上限报 `"standard"`、2048 上限报 `"standardConstrained"`；纯 C 状态机仍按 4096/2048 报 `"baselineExtended"`/`"baseline"`。判定与 `#3683`/`#3759`/`#3779` 报错用的是**同一组后端查询**（`s3d_max_texture_size()` / `s3d_supports_half_rt()` / `s3d_supports_mrt()`），所以「对外承诺」与「实际强制」不可能漂移。
 
 **为什么只上到 `baselineExtended` 而不是 `enhanced`**（`adl` 51.4.1 七档实测，`temp/adlprof/` 的 `caps:`/`edge:` 模式）：`enhanced` 不是「baseline + 顶点纹理取值」，它是 **`standard` 的超集**——
 
@@ -258,7 +259,7 @@ Stage3D 的落地复用阶段三十六~三十八已有的「胶水层 + 构建�
 | `baselineExtended` | ✅ | ❌ `#3759` | ❌ `#3779` |
 | `baseline` | ❌ `#3683 (max is 2048x2048)` | ❌ `#3759` | ❌ `#3779` |
 
-而 `baselineExtended` 相对 `baseline` 的**唯一**增量就是 4096 贴图（Adobe 文档与实测一致）。所以档位是逐级爬的：4096 → `baselineExtended`，MRT + 浮点纹理 → `standard`，VTF/AGAL4 → `enhanced`；在 MRT 与浮点纹理落地前上报 `enhanced` 就是谎报（Starling 会在回读值上分支）。
+而 `baselineExtended` 相对 `baseline` 的**唯一**增量就是 4096 贴图（Adobe 文档与实测一致）。所以档位是逐级爬的：4096 → `baselineExtended`，MRT + 浮点纹理 → `standard`，VTF/AGAL4 → `enhanced`。**MRT 与浮点纹理已落地（MRT 轮 v0.4.454），故 GPU 构建现报 `standard`/`standardConstrained`**；`enhanced` 仍不报——VTF/AGAL4 未落地，报它就是谎报（Starling 会在回读值上分支）。
 
 **纹理尺寸校验（阶段二百二十一，`adl` 51.4.1 `edge:` 模式实测）**——检查顺序本身是可观测行为：
 
@@ -281,7 +282,7 @@ Stage3D 的落地复用阶段三十六~三十八已有的「胶水层 + 构建�
 
 走 `Function.apply`（Starling 的真实路径）多给一个参数时，AIR 报 `#1063 Argument count mismatch on flash.display::Stage3D/requestContext3D(). Expected 0, got 3.` —— 注意 `Expected` 是「无默认值的形参个数」（这里是 0），不是形参总数；我们生成的同一句文案已与之逐字相同（`adl` 51.4.1 实测）。
 
-回读值与请求值的关系要分清：**AIR 能同时满足全部 7 档，所以原样回显请求值**（实测 7 档请求 7 档回显，从不降级）；我们**接受全部 7 个字符串、但上报的是本构建真正能兑现的最高档**（现为 `baselineExtended`，判据见上）。这正是 Starling 的降级阶梯（`enhanced → … → baselineConstrained`，靠 `try/catch` 驱动）能安全落地的前提：它读的是**回读值**（`context3D.profile`），据此选 2048 还是 4096 贴图、`RenderTexture` 开不开双缓冲。把 `enhanced` 原样回显会让它直接跳进 4096 + 双缓冲的 tier-B 路径，而后端还没有 MRT/浮点纹理/VTF —— 那不是对齐，是谎报。
+回读值与请求值的关系要分清：**AIR 能同时满足全部 7 档，所以原样回显请求值**（实测 7 档请求 7 档回显，从不降级）；我们**接受全部 7 个字符串、但上报的是本构建真正能兑现的最高档**（GPU 构建现为 `standard`/`standardConstrained`，纯 C 为 `baselineExtended`/`baseline`，判据见上）。这正是 Starling 的降级阶梯（`enhanced → … → baselineConstrained`，靠 `try/catch` 驱动）能安全落地的前提：它读的是**回读值**（`context3D.profile`），据此选 2048 还是 4096 贴图、`RenderTexture` 开不开双缓冲。把 `enhanced` 原样回显会让它直接跳进 VTF/AGAL4 的 tier-B 路径，而后端还没有那些能力 —— 那不是对齐，是谎报。
 
 历史缺陷（阶段二百二十 修掉）：`requestContext3D` 曾只声明 1 个形参，于是任何按 AIR 签名的两参调用**编译期**即报 `too many arguments (expected 1, got 2)`；Starling 走 `Function.apply` 的真实路径则在**运行期**报 `#1063 Argument count mismatch`，整条 profile 阶梯在第一级就断掉。同时 `Context3DProfile.ENHANCED` 常量缺失（只定义了 6 个）。
 
@@ -819,10 +820,11 @@ enhanced                                            -> ok
 **顺序是「格式 → 尺寸 → 每格式规则」**，`#3759` 排在尺寸规则**之后**（`temp/texfmt/Gate.as`，
 baseline 档逐条实测：`half 0x0` → `#3681`、`half 3x3` → `#3682`、`half 8192` → `#3683`、
 只有 `half 2x2` 才到 `#3759`）。这与「先判格式再有尺寸」的直觉相反，但 AIR 就是这么判的：
-格式在档位上「不被支持」这件事，要等尺寸合法之后才会被问到。我们把它做成**编译开关**
-`ASC_S3D_HALF_TEXTURES`（默认关），且与 `Context3D.profile` 的回读**共用同一个开关**：
-开关打开时 `profile` 报 `"standard"`，否则报 `baselineEnabled`/`baselineExtended`。这样
-「承诺的档位」和「实际接受的格式」不会漂——不存在「报 enhanced 却拒 half」。
+格式在档位上「不被支持」这件事，要等尺寸合法之后才会被问到。门控谓词是
+`as_s3d_profile_standard()`（MRT 轮 v0.4.454 起由后端能力查询合成：`s3d_supports_half_rt() &&
+s3d_supports_mrt()`，不再读 `ASC_S3D_HALF_TEXTURES` 编译开关），且与 `Context3D.profile` 的回读
+**共用同一个谓词**：能力齐备时 `profile` 报 `"standard"`/`"standardConstrained"`，否则报
+`baseline`/`baselineExtended`。这样「承诺的档位」和「实际接受的格式」不会漂——不存在「报 enhanced 却拒 half」。
 
 #### create 的检查顺序（全部实测）
 
@@ -977,7 +979,7 @@ GLSL ES 3.00 交叉编译到 MSL），细节见 [`native-shader.md`](native-shad
 | 能力 | AGAL 路径（本篇） | E6 原生通道（另册） |
 |---|---|---|
 | 浮点渲染目标（`RGBA32F`/`R32F`/`RG16F`…） | ✗ 没有 | ✅ `Context3DNative.createTexture`（11 个格式 id）；**默认档的 `rgbaHalfFloat` 受 profile 门控**（§9.16） |
-| MRT（一次 draw 写多张） | ✗ `oc` 只有一个 | ✅ `layout(location=N) out`，管线键含 `ncolor` |
+| MRT（一次 draw 写多张） | ✅ `oc0..oc3` 三档 + 三后端多附件（MRT 轮 v0.4.454，§10.8） | ✅ `layout(location=N) out`，管线键含 `ncolor` |
 | `texelFetch` 整数坐标采样 | ✗ 只有归一化 `tex` | ✅ ES 3.00 核心 |
 | `uint` / 位运算 / PCG 哈希 | ✗ 无整数 | ✅ ES 3.00 核心 |
 | `textureLod` 显式 LOD | ✗（`tld` 只在**顶点**、需 AGAL4 + `enhanced`，§9.17） | ✅ 两个阶段都有 |
@@ -1159,6 +1161,49 @@ draw 会在 batch 最终提交时采到**新内容**：RT 多 pass 的 slot 复�
 
 **钉子**：`test/unit/stage3d.ts` `stage3d/d3d-glue` 组按**函数边界**提取两个上传入口 body，断言
 `s3d_batch_end(c, 1)` 出现在 `c->upAlloc->Reset()` 之前（固定字符窗会随 body 增长静默丢断言）。
+
+### 10.8 MRT：`setRenderToTexture` 第 5 参 `colorOutputIndex`（MRT 轮，v0.4.454）
+
+AIR 的多附件入口**不是**独立的 `setRenderTargets`，而是 `setRenderToTexture(texture,
+enableDepthAndStencil = false, antiAlias = 0, surfaceSelector = 0, colorOutputIndex = 0)` 的
+**第 5 参**（adl 51.4.1 实测，`temp/mrtprobe/air/oracle-*.txt`）。同一张纹理绑到 slot N 后，
+片元程序的 `ocN` 写进该附件；`setRenderToTexture(null, …, N)` 禁用 slot N。
+
+**错误门顺序照实测（顺序本身是可观测行为）**：
+
+| 调用 | 报错 |
+|---|---|
+| `colorOutputIndex` 越界（4 / -1） | `Error #3770: ColorOutputIndex must be in the range [0..3].` —— **先于** profile 检查（baselineExtended + idx4 报的是 #3770 而非 #3779） |
+| `colorOutputIndex > 0` 且非 standard 构建 | `Error #3779: This call requires a Context3D that is created with the standard profile or above` |
+| `setRenderToBackBuffer()` 且 ≥2 slot 活跃 | `Error #3728: When rendering to multiple textures slot 0 must be active. When rendering to the back buffer all render to texture slots must be disabled.`（**单 slot 活跃时允许**回 backbuffer） |
+| 活跃 slot 数 > 程序声明的输出数 | **整笔 draw 静默丢弃，clear 仍生效**（AIR 实测：单 `oc` + 双 slot ⇒ 附件保留 clear 色） |
+
+**三档翻译器**：`oc0..oc3` 在三档都保留寄存器号——HLSL `SV_Target0..3`、MSL
+`struct FSOut { float4 color0 [[color(0)]]; … float4 colorN [[color(N)]]; }`、GLSL
+`layout(location = N) out vec4 as_outColorN`（只声明程序实际用到的输出）。
+
+**三后端**：
+
+- **D3D12**：`rtSlots[4]/rtCount`；PSO 的 `NumRenderTargets` 与逐 slot `RTVFormats[i]` 进缓存键
+  （`|mrt%d|…` 后缀）；`OMSetRenderTargets(n, …)` 一次绑全附件；clear 覆盖全附件；
+  程序输出数从 HLSL 源扫 `SV_Target` 反推（`s3d_fs_ncolor`）。
+- **Metal**：`colorAttachments[0..n-1]` 逐附件配格式/blend，`fmtKey = 2000u + half 位图` 进变体键；
+  输出数从 MSL 源扫 `[[color(` 反推，随 program stash/load 迁移；丢弃前先消费 pending clear。
+- **WebGL2**：逐 slot 纹理挂 `GL_COLOR_ATTACHMENT0+i` 组成 FBO，绑定时重申 `glDrawBuffers`
+  （默认 FBO 与用户 FBO 的 draw-buffer 状态不同）；输出数从 GLSL 源扫 `layout(location = ` 反推；
+  半浮点 RT 能力 = create 时 `EXT_color_buffer_float` 是否启用成功。
+
+**slot 0 走既有单目标路**（`renderOverride`/`overrideRt == rtSlots[0]`）：读回、barrier、depth
+不变；高 slot 只记表。这保证 RT 多 pass（§10.7 的 ping-pong）与单目标消费者零回归。
+
+**验收**：`examples/s3d-mrt.as`（手写 AGAL2 字节码：`oc0`+`oc1` 双输出 ⇒ 采样回读 rt0 红 / rt1 绿；
+单 `oc` + 双 slot ⇒ 保留 clear 蓝；#3770×2 / 纯 C #3779 / #3728 门）+ `unit: stage3d/mrt-attachments`
+14 钉。**像素断言只钉已实机定标的 D3D12**；Mac/WebGL 已实装未实机，示例 trace 报明跳过。
+
+**未定标边界（不臆造）**：逐 slot depth/stencil（depth 跟随 slot 0）、slot 0 缺失而高 slot 活跃
+（D3D/WebGL 降级 backbuffer）、MRT + MSAA、`surfaceSelector`（cube face）仍忽略。另：本后端
+`drawToBitmapData` 直读小尺寸 RT 在 HEAD 上恒 0（**预存边界，非本轮引入**，64×64 可用）⇒
+验收统一走「采样 quad → backbuffer → drawToBitmapData」。
 
 ## 11. 多窗口：Stage3D 合成面是**按窗口**的（阶段四百三十六）
 

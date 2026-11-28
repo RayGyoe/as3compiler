@@ -593,6 +593,13 @@ the real app reached 1.5 GB of bake surfaces after 20 open/close cycles. It now 
   `int()` coercion (native speed preserved); mismatch throws
 - `examples/stage83.as` — Stage3D alignment hardening (CubeTexture/RectangleTexture, render-to-texture pixel assertions, instanced drawing)
 - `examples/vertex-texture.as` — AGAL4 vertex texture fetch: the three translators' vertex sampler declarations, the `tex`/`tld` stage and version gates (#3622/#3803/#3805/#3757, verbatim with `adl`), and on a real Metal device a 2x2 texture's texel mapping, NEAREST vs LINEAR, CLAMP vs REPEAT and per-vertex interpolation. Ships `vertex-texture.build.json` (hand-verified like `stage83.as`)
+- `examples/s3d-mrt.as` — **MRT multiple attachments** (MRT round, v0.4.454): `setRenderToTexture`'s 5th parameter
+  `colorOutputIndex` (AIR's real signature, default 0); hand-written AGAL2 bytecode with `oc0`+`oc1` ⇒ sampled readback
+  of rt0 red / rt1 green (pixel-level on D3D12); a single `oc` with two active slots ⇒ the whole draw is silently dropped
+  while the clear lands; the #3770 (range, before the profile check) / #3779 (pure C) / #3728 (backbuffer with ≥2 slots)
+  gate order matches adl 51.4.1 verbatim. All three translator targets (MSL `[[color(N)]]` / GLSL `layout(location=N)` /
+  HLSL `SV_TargetN`) and all three backends (D3D12/Metal/WebGL2) bind multiple attachments; Metal/WebGL are implemented
+  but not hardware-verified here (reported, not silently skipped). Ships `s3d-mrt.build.json`. See `docs/en/display3d.md` §10.8
 - `examples/s3d-multiwindow.as` — **multi-window Stage3D** (stage four-hundred-thirty-six): each window's `Stage` owns
   its own `stage3Ds` vector and each `Context3D` its own back buffer and device scale; two windows paint one colour each
   and `present()` in the same frame, asserting that each window's `backBufferWidth/Height` follows its own

@@ -391,6 +391,9 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // pixels-views.as（PV，v0.4.453）钉三视图同步契约：live view oracle 走显示列表光栅化，
   // 纯 C 构建 as_skia_* 是空桩 ⇒ live 视图恒空、断言必红，故必须链 Skia。
   'pixels-views.as': ['--manifest', join(dir, 'pixels-views.build.json')],
+  // s3d-mrt.as（MRT，v0.4.454）钉 setRenderToTexture 第 5 参的多附件路由与错误门；
+  // 像素断言只钉 D3D12（Metal/WebGL 已实现但未实机定标，示例内报明跳过）。
+  's3d-mrt.as': ['--manifest', join(dir, 's3d-mrt.build.json')],
   // oom-cxx.as needs a C++ allocation to refuse, i.e. the Skia glue -- the only
   // place C++ enters the link -- so it takes the same manifest shape as bakecrisp.
   'oom-cxx.as': ['--manifest', join(dir, 'oom-cxx.build.json')],

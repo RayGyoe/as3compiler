@@ -227,6 +227,7 @@ typedef struct {
   id<MTLFunction> ffn;
   S3DBlendVariant bvars[S3D_MAX_BLEND_VARIANTS];  // pipelines built for this program
   int nbvars;
+  int ncolor;               // MRT：该片元程序的输出数（stash/load 随迁）
   unsigned long stamp;      // LRU stamp (updated on stash/load/compile)
 } S3DProgramCache;
 
@@ -283,6 +284,10 @@ struct S3DContext {
   id<MTLCommandQueue> queue;
   id<MTLTexture> target;          // offscreen render target (BGRA8Unorm)
   id<MTLTexture> renderOverride;  // render-to-texture target (nil = back buffer)
+  // MRT（阶段四百五十四）：slot 表，renderOverride 恒等于 rtSlots[0]。
+  id<MTLTexture> rtSlots[4];
+  int rtCount;
+  int agalNColor;               // 当前 AGAL 程序声明的 [[color(N)]] 最大+1
   id<MTLTexture> depthStencil;    // depth32+stencil8 attachment (nil unless ASC_RENDER_DEPTH_STENCIL)
   // Depth/stencil for render-to-texture passes. The back-buffer attachment above
   // is sized to the window; a render pass requires the depth attachment to match
@@ -739,6 +744,13 @@ static void s3d_apply_pending_clear(S3DContext* c) {
     }
     rp.colorAttachments[0].loadAction = wantColor ? MTLLoadActionClear : MTLLoadActionLoad;
     rp.colorAttachments[0].clearColor = MTLClearColorMake((double)c->clearR, (double)c->clearG, (double)c->clearB, (double)c->clearA);
+    // MRT：clear 作用于全部活跃附件（adl 实测）。
+    for (int ai = 1; ai < c->rtCount && ai < 4; ai++) {
+      rp.colorAttachments[ai].texture = c->rtSlots[ai];
+      rp.colorAttachments[ai].loadAction = wantColor ? MTLLoadActionClear : MTLLoadActionLoad;
+      rp.colorAttachments[ai].clearColor = MTLClearColorMake((double)c->clearR, (double)c->clearG, (double)c->clearB, (double)c->clearA);
+      rp.colorAttachments[ai].storeAction = MTLStoreActionStore;
+    }
     id<MTLTexture> ds = c->renderOverride != nil ? c->rtDepthStencil
                         : (msaa > 1 ? c->msaaDepthStencil : c->depthStencil);
     if (c->nativeMode && c->nativeDepth != nil) {
@@ -972,6 +984,7 @@ static void s3d_unbind_texture_everywhere(id<MTLTexture> t) {
       for (int i = 0; i < S3D_MAX_TEX; i++)
         if (c->textures[st][i] == t) { c->textures[st][i] = nil; c->texHasMips[st][i] = 0; }
     if (c->renderOverride == t) c->renderOverride = nil;
+    for (int i = 0; i < 4; i++) if (c->rtSlots[i] == t) c->rtSlots[i] = nil;
   }
 }
 
@@ -1104,6 +1117,7 @@ void* s3d_create(int width, int height) {
   if (device == nil) { fprintf(stderr, "stage3d_glue: no Metal device\n"); return NULL; }
   S3DContext* c = new S3DContext();
   c->device = device;
+  c->agalNColor = 1;   // 无程序时单输出（MRT skip 规则的默认）
   // Share Skia's queue when it exists (see the weak declaration above); fall back
   // to a private one only in a build with no Ganesh to race with. Either way the
   // context holds a +1 that s3d_destroy releases.
@@ -1114,6 +1128,8 @@ void* s3d_create(int width, int height) {
   c->height = height > 0 ? height : 1;
   c->target = nil;
   c->renderOverride = nil;
+  for (int i = 0; i < 4; i++) c->rtSlots[i] = nil;
+  c->rtCount = 0;
   c->depthStencil = nil;
   c->rtDepthStencil = nil;
   c->rtDepthStencilW = 0; c->rtDepthStencilH = 0;
@@ -1593,9 +1609,15 @@ static id<MTLRenderPipelineState> s3d_make_pso(S3DContext* c, const char* blendS
     nc = c->nativeNColor > 0 ? c->nativeNColor : 1;
     if (nc > 4) nc = 4;
     if (c->nativeColorFmt[0] != 0) fmt0 = (MTLPixelFormat)c->nativeColorFmt[0];
+  } else if (c->rtCount > 1) {
+    // MRT（AGAL 路）：附件数与逐 slot 格式同 native 路一样烘进 PSO。
+    nc = c->rtCount > 4 ? 4 : c->rtCount;
   }
   for (int ai = 0; ai < nc; ai++) {
-    pd.colorAttachments[ai].pixelFormat = ai == 0 ? fmt0 : (MTLPixelFormat)c->nativeColorFmt[ai];
+    MTLPixelFormat f = ai == 0 ? fmt0
+        : (c->nativeMode ? (MTLPixelFormat)c->nativeColorFmt[ai]
+                         : (c->rtSlots[ai] != nil ? c->rtSlots[ai].pixelFormat : MTLPixelFormatInvalid));
+    pd.colorAttachments[ai].pixelFormat = f;
     pd.colorAttachments[ai].writeMask = writeMask;
     pd.colorAttachments[ai].blendingEnabled = NO;
   }
@@ -1715,6 +1737,13 @@ static void s3d_select_pso(S3DContext* c) {
   if (c->nativeMode) {
     fmtKey = 1000u + (unsigned int)(c->nativeColorFmt[0] != 0 ? c->nativeColorFmt[0] : (int)MTLPixelFormatBGRA8Unorm);
     ncolor = c->nativeNColor > 0 ? (c->nativeNColor > 4 ? 4 : c->nativeNColor) : 1;
+  } else if (c->rtCount > 1) {
+    // MRT：附件数 + 逐 slot 半浮点位图进变体键（AGAL slot 只有 BGRA8/RGBA16F）。
+    ncolor = c->rtCount > 4 ? 4 : c->rtCount;
+    unsigned int hb = 0;
+    for (int i = 0; i < ncolor; i++)
+      if (c->rtSlots[i] != nil && c->rtSlots[i].pixelFormat == MTLPixelFormatRGBA16Float) hb |= 1u << i;
+    fmtKey = 2000u + hb;
   }
   for (int i = 0; i < c->nbvars; i++) {
     if (strcmp(c->bvars[i].sf, sf) == 0 && strcmp(c->bvars[i].df, df) == 0 &&
@@ -1804,6 +1833,7 @@ static void s3d_prog_stash(S3DContext* c) {
   e->ffn = c->ffn;
   memcpy(e->bvars, c->bvars, sizeof(e->bvars));
   e->nbvars = c->nbvars;
+  e->ncolor = c->agalNColor;
   e->srcHash = c->progHash;
   e->stamp = ++c->progstamp;
   c->vfn = nil;
@@ -1822,6 +1852,7 @@ static void s3d_prog_load(S3DContext* c, int idx) {
   c->ffn = e->ffn;
   memcpy(c->bvars, e->bvars, sizeof(c->bvars));
   c->nbvars = e->nbvars;
+  c->agalNColor = e->ncolor;
   e->vfn = nil;
   e->ffn = nil;
   e->nbvars = 0;
@@ -1849,6 +1880,16 @@ static unsigned long long s3d_src_hash(const char* vs, const char* fs) {
 // pipeline for the blend factors in effect right now. `key` is the Program3D
 // identity the caller wants current (NULL = compile without caching).
 // Returns 1 on success, 0 on failure (errbuf receives a truncated message).
+// MRT：片元 MSL 里最大的 [[color(N)]]+1（翻译器保证 color0 恒在）。
+static int s3d_msl_ncolor(const char* src) {
+  int n = 1;
+  if (src == NULL) return n;
+  for (const char* p = src; (p = strstr(p, "[[color(")) != NULL; p += 8) {
+    if (p[8] >= '0' && p[8] <= '3') { int k = p[8] - '0' + 1; if (k > n) n = k; }
+  }
+  return n;
+}
+
 int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_msl, char* errbuf, int errbuf_size) {
   if (ctx == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
@@ -1914,6 +1955,7 @@ int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_msl, ch
   // program from the cache or moved the previous one into its slot.
   c->vfn = vfn;
   c->ffn = ffn;
+  c->agalNColor = s3d_msl_ncolor(fs_msl);
   // MRC: the libraries are +1 and no longer needed once the functions are
   // created; the functions themselves stay retained on the context so a later
   // setBlendFactors can build another variant of the same program.
@@ -2191,6 +2233,12 @@ int s3d_draw(void* ctx, int numTriangles) {
             }
             drp.colorAttachments[0].loadAction = MTLLoadActionClear;
             drp.colorAttachments[0].clearColor = MTLClearColorMake((double)c->clearR, (double)c->clearG, (double)c->clearB, (double)c->clearA);
+            for (int ai = 1; ai < c->rtCount && ai < 4; ai++) {
+              drp.colorAttachments[ai].texture = c->rtSlots[ai];
+              drp.colorAttachments[ai].loadAction = MTLLoadActionClear;
+              drp.colorAttachments[ai].clearColor = MTLClearColorMake((double)c->clearR, (double)c->clearG, (double)c->clearB, (double)c->clearA);
+              drp.colorAttachments[ai].storeAction = MTLStoreActionStore;
+            }
             id<MTLRenderCommandEncoder> e = [c->batch renderCommandEncoderWithDescriptor:drp];
             if (e != nil) [e endEncoding];
             c->clearPending = 0;
@@ -2204,6 +2252,9 @@ int s3d_draw(void* ctx, int numTriangles) {
   // this is what makes setBlendFactors observable after the program was compiled.
   s3d_select_pso(c);
   if (c->pso == nil) return 0;
+  // AIR 实测（temp/mrtprobe/air）：活跃 slot 数超过程序输出数 ⇒ 整笔 draw 静默
+  // 丢弃，clear 仍生效（先 settle pending clear 再退）。
+  if (!c->nativeMode && c->rtCount > c->agalNColor) { s3d_apply_pending_clear(c); return 0; }
   if (asc_s3d_dump()) {
     int ntex = 0; for (int i = 0; i < S3D_MAX_TEX; i++) if (c->samplerStateSet[S3D_STAGE_FS][i]) ntex++;
     fprintf(stderr, "S3DDRAW tris=%d streams=%d depth=(%s,w=%d) cull=%s blend=(%s,%s) cmask=%d%d%d%d samplers=%d\n",
@@ -2280,6 +2331,14 @@ int s3d_draw(void* ctx, int numTriangles) {
     for (int ai = 1; ai < nn; ai++) {
       rp.colorAttachments[ai].texture = c->nativeColor[ai];
       rp.colorAttachments[ai].loadAction = MTLLoadActionLoad;
+      rp.colorAttachments[ai].storeAction = MTLStoreActionStore;
+    }
+  } else if (!c->nativeMode && c->rtCount > 1) {
+    // MRT（AGAL 路）：高 slot 与 slot0 同清同累（AIR 一个 clear 色作用于全部附件）。
+    for (int ai = 1; ai < c->rtCount && ai < 4; ai++) {
+      rp.colorAttachments[ai].texture = c->rtSlots[ai];
+      rp.colorAttachments[ai].loadAction = (c->clearPending && c->clearColor) ? MTLLoadActionClear : MTLLoadActionLoad;
+      rp.colorAttachments[ai].clearColor = MTLClearColorMake((double)c->clearR, (double)c->clearG, (double)c->clearB, (double)c->clearA);
       rp.colorAttachments[ai].storeAction = MTLStoreActionStore;
     }
   }
@@ -2585,7 +2644,42 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
     }
   }
   c->renderOverride = (id<MTLTexture>)tex;
+  c->rtSlots[0] = (id<MTLTexture>)tex;
+  int hi = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != nil) hi = i + 1;
+  c->rtCount = hi;
 }
+
+// MRT（阶段四百五十四）：第 5 参 colorOutputIndex 的 slot 表入口（同 D3D 口径）。
+void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {
+  if (ctx == NULL) return;
+  if (colorIndex < 0 || colorIndex > 3) return;
+  S3DContext* c = (S3DContext*)ctx;
+  if (colorIndex == 0) { s3d_set_render_target(ctx, tex, enableDepthAndStencil); return; }
+  if (tex != NULL) {
+    id<MTLTexture> t = (id<MTLTexture>)tex;
+    if ((t.usage & MTLTextureUsageRenderTarget) == 0) {
+      fprintf(stderr, "stage3d_glue: setRenderToTexture(slot %d): texture has no render-target usage -- pass ignored\n", colorIndex);
+      return;
+    }
+  }
+  if (c->rtSlots[colorIndex] != (id<MTLTexture>)tex) s3d_apply_pending_clear(c);
+  c->rtSlots[colorIndex] = (id<MTLTexture>)tex;
+  int hi = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != nil) hi = i + 1;
+  c->rtCount = hi;
+}
+
+int s3d_rt_active_count(void* ctx) {
+  if (ctx == NULL) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  int n = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != nil) n++;
+  return n;
+}
+
+int s3d_supports_mrt(void) { return 1; }
+int s3d_supports_half_rt(void) { return 1; }
 
 // Bind an existing render-target texture as a fragment sampler fs{unit} (no
 // ARGB pixel upload — the texture already holds rendered content).

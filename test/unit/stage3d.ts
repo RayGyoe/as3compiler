@@ -951,7 +951,10 @@ function checkStage3dAgalHlsl(): string[] {
   check('the HLSL register names are all three-way',
     runtime.includes('else if (target == 2) sprintf(out, "input.a%d", num);')
     && runtime.includes('else if (agal_is_frag && target == 2) sprintf(out, "input.v%d", num);')
-    && runtime.includes('else if (target == 2 && num != 0) sprintf(out, "oc%d", num);')
+    // MRT（阶段四百五十四）：ocN 在 MSL/HLSL 共用保留寄存器号的臂，GLSL 单独映射
+    // as_outColorN（旧 pin 的 target==2 限定是 MRT 落地前的两档形态）。
+    && runtime.includes('else if (num != 0) sprintf(out, "oc%d", num);')
+    && runtime.includes('if (target == 1 && num != 0) sprintf(out, "as_outColor%d", num);')
     // `iid` is a system value on D3D/Metal and, on the GLSL target, an int
     // gl_InstanceID that this arm does not broadcast to the register's float4: HLSL
     // and MSL get the uint broadcast, and the GLSL target never reaches this name
@@ -1418,6 +1421,10 @@ function checkStage3dRequestContextProfile(): string[] {
     iProfile > 0
     && profileBody.includes('as_s3d_max_texture_size() >= 4096 ? "baselineExtended" : "baseline"')
     && !profileBody.includes('return (char*)"baseline";'));
+  // MRT（阶段四百五十四）：GPU 构建的声明升到 standard*，且与半浮点/MRT 能力门
+  // 共用同一个 as_s3d_profile_standard()——承诺与限制不得漂移。
+  check('MRT: GPU builds claim standard* from the same capability gate as half-float RT',
+    profileBody.includes('if (as_s3d_profile_standard()) return (char*)(as_s3d_max_texture_size() >= 4096 ? "standard" : "standardConstrained");'));
 
   console.log(`     [stage3d] ${ok} check(s) passed`);
   return bad;
@@ -1937,7 +1944,7 @@ function checkStage3dTextureFormats(): string[] {
   // 3. The profile claim and the #3759 gate must read ONE switch, or the app can
   //    create a format the profile it was told about does not allow.
   check('the profile getter and the half-float gate share as_s3d_profile_standard',
-    /if \(as_s3d_profile_standard\(\)\) return \(char\*\)"standard";/.test(emitted)
+    /if \(as_s3d_profile_standard\(\)\) return \(char\*\)\(as_s3d_max_texture_size\(\) >= 4096 \? "standard" : "standardConstrained"\);/.test(emitted)
     && /as_tex_fmt_half\(format\) && !as_s3d_profile_standard\(\)/.test(emitted));
 
   // 4. Half float is a 16-bit channel everywhere, never narrowed on upload.
@@ -2263,5 +2270,81 @@ registerGroup('video/decode-cursor', () => {
   ck('glue cursor mode queues all', glue.includes('if (!v->cursor_mode && pts <= now_s + 0.001)'));
   ck('glue step pops min pts (B-frame order)', glue.includes('if (v->qpts[i] < v->qpts[mi]) mi = i;'));
   ck('glue resume clears cursor mode', glue.includes('v->cursor_mode = 0;   // E:'));
+  return out;
+});
+
+// MRT（阶段四百五十四 / v0.4.454）：setRenderToTexture 第 5 参 colorOutputIndex。
+// 语义全部来自 adl 51.4.1 实测（temp/mrtprobe/air/oracle-*.txt）：范围检查先于
+// profile 检查；≥2 slot 活跃时回 backbuffer 报 #3728；活跃 slot 数超过程序输出数
+// ⇒ 整笔 draw 静默丢弃但 clear 仍生效。行为钉在 examples/s3d-mrt.as（D3D12 像素级）；
+// 这里钉源级契约：错误门顺序/文案、三档翻译器 ocN 映射、三后端 skip 规则与能力门。
+registerGroup('stage3d/mrt-attachments', () => {
+  const sym = readFileSync(join(root, 'src', 'symbols.ts'), 'utf8');
+  const emit = readFileSync(join(root, 'src', 'emit.ts'), 'utf8');
+  const rt = readFileSync(join(root, 'src', 'runtime.ts'), 'utf8');
+  const d3d = readFileSync(join(root, 'vendor', 'stage3d_d3d.cc'), 'utf8');
+  const mtl = readFileSync(join(root, 'vendor', 'stage3d_glue.mm'), 'utf8');
+  const web = readFileSync(join(root, 'vendor', 'stage3d_webgl.cc'), 'utf8');
+  const out: string[] = [];
+  const ck = (name: string, cond: boolean): void => { if (!cond) out.push(name); };
+  // 入口形状：AIR 的真实签名是第 5 参，不是独立的 setRenderTargets。
+  ck('symbols: colorOutputIndex is the 5th param, default 0',
+    sym.includes("{ name: 'colorOutputIndex', type: 'int', defaultValue: { kind: 'Num', value: 0, isInt: true }, isRest: false },"));
+  // 错误门顺序：#3770 范围检查必须在 #3779 profile 检查之前（adl 实测）。
+  const iSrt = emit.indexOf('void Context3D_setRenderToTexture');
+  const srtBody = emit.slice(iSrt, emit.indexOf('void Context3D_setRenderToBackBuffer', iSrt));
+  ck('emit: #3770 range gate precedes #3779 profile gate',
+    srtBody.indexOf('Error #3770: ColorOutputIndex must be in the range [0..3].') > 0
+    && srtBody.indexOf('Error #3770') < srtBody.indexOf('Error #3779'));
+  ck('emit: #3779 fires only for index>0 on a non-standard build',
+    srtBody.includes('colorOutputIndex > 0 && !as_s3d_profile_standard()'));
+  ck('emit: routes through the per-slot seam',
+    srtBody.includes('as_s3d_set_render_target_at(o->gpu, (tex2d != NULL) ? tex2d->gpu : NULL, enableDepthAndStencil ? 1 : 0, colorOutputIndex);'));
+  const iBb = emit.indexOf('void Context3D_setRenderToBackBuffer');
+  const bbBody = emit.slice(iBb, iBb + 2000);
+  ck('emit: #3728 only when >=2 slots active (single slot may return to backbuffer)',
+    bbBody.includes('if (as_s3d_rt_active_count(((Context3D*)_this)->gpu) > 1)')
+    && bbBody.includes('Error #3728: When rendering to multiple textures slot 0 must be active. When rendering to the back buffer all render to texture slots must be disabled.'));
+  // 能力单点门：profile 声明与 #3759/#3779 共用同一谓词。
+  ck('runtime/emit: profile_standard = half-RT AND MRT capability',
+    emit.includes('static bool as_s3d_profile_standard(void) {')
+    && emit.includes('return as_s3d_supports_half_rt() != 0 && as_s3d_supports_mrt() != 0;'));
+  ck('runtime: seam externs + non-Stage3D stubs exist',
+    rt.includes('extern void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex);')
+    && rt.includes('extern int s3d_rt_active_count(void* ctx);')
+    && rt.includes('extern int s3d_supports_mrt(void);')
+    && rt.includes('extern int s3d_supports_half_rt(void);'));
+  // 三档翻译器的 ocN 映射（MSL [[color(N)]] / GLSL location=N / HLSL SV_TargetN）。
+  ck('translator: MSL FSOut carries [[color(N)]] for oc1..3',
+    rt.includes('float4 color%d [[color(%d)]]'));
+  ck('translator: GLSL emits layout(location = N) outs',
+    rt.includes('layout(location = %d) out vec4 as_outColor%d;'));
+  ck('translator: HLSL emits SV_TargetN members',
+    rt.includes('float4 color%d : SV_Target%d;'));
+  // 三后端：程序输出数反推 + AIR 的静默丢弃规则 + 能力声明。
+  ck('d3d: ncolor parsed from SV_Target, skip rule after clear',
+    d3d.includes('static int s3d_fs_ncolor(const char* src)')
+    && d3d.includes('if (c->rtCount > pr->ncolor) return 0;'));
+  ck('d3d: PSO bakes attachment count + per-slot formats',
+    d3d.includes('int nrt = c->rtCount > 0 ? c->rtCount : 1;')
+    && d3d.includes('pd.RTVFormats[i] = (st != NULL) ? (DXGI_FORMAT)st->format : DXGI_FORMAT_UNKNOWN;')
+    && d3d.includes('c->list->OMSetRenderTargets(wn, rtvs, FALSE, NULL);'));
+  ck('d3d: claims both capabilities',
+    d3d.includes('int s3d_supports_mrt(void) { return 1; }')
+    && d3d.includes('int s3d_supports_half_rt(void) { return 1; }'));
+  ck('metal: ncolor travels with the program cache, skip applies pending clear first',
+    mtl.includes('static int s3d_msl_ncolor(const char* src)')
+    && mtl.includes('e->ncolor = c->agalNColor;')
+    && mtl.includes('if (!c->nativeMode && c->rtCount > c->agalNColor) { s3d_apply_pending_clear(c); return 0; }'));
+  ck('metal: claims both capabilities',
+    mtl.includes('int s3d_supports_mrt(void) { return 1; }')
+    && mtl.includes('int s3d_supports_half_rt(void) { return 1; }'));
+  ck('webgl: combined FBO uses glDrawBuffers, skip rule after deferred clear',
+    web.includes('glDrawBuffers(hi, bufs);')
+    && web.includes('glDrawBuffers(c->overrideRt->ncolors, bufs);')
+    && web.includes('if (!c->nativeMode && c->rtCount > c->agalNColor) return 0;'));
+  ck('webgl: MRT core, half-RT gated on the extension actually enabled',
+    web.includes('int s3d_supports_mrt(void) { return 1; }')
+    && web.includes('int s3d_supports_half_rt(void) { return g_webgl_half_rt; }'));
   return out;
 });

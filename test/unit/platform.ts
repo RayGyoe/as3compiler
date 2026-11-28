@@ -2615,12 +2615,13 @@ function checkDeviceLost(): string[] {
   // pointing at a removed device: the 8-bit upload region (s3d_upload_region), the
   // 16-bit upload region rgbaHalfFloat added (s3d_upload_region_half, stage
   // three-hundred-fifty-one), s3d_generate_mips, setRenderToTexture's target and
-  // bind_texture's sampler. The count is deliberately exact: a new use site has to
-  // either add a revive or be caught here.
+  // bind_texture's sampler. 阶段四百五十四（MRT）加第六处：per-slot 的
+  // s3d_set_render_target_at 同样是一次纹理 USE。The count is deliberately exact:
+  // a new use site has to either add a revive or be caught here.
   check('the composite and later texture uses reject or revive previous-device resources',
     /res->GetDevice\(IID_PPV_ARGS\(&owner\)\)/.test(d3d) &&
     /owner.get\(\) != g_device.get\(\)/.test(d3d) &&
-    (s3d.match(/s3d_revive_texture\(c,\s*/g) ?? []).length === 5);
+    (s3d.match(/s3d_revive_texture\(c,\s*/g) ?? []).length === 6);
 
   // ---- the teardown branches on "is the device actually gone", and parks ----
   check('the GPU-state drop takes "the device is gone" as an argument',

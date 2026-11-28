@@ -19805,13 +19805,14 @@ static void agal_reg_name(char* out, int type, int num, int target) {
             break;
         case AGAL_VT: // temporary: vt in vertex, ft in fragment
             sprintf(out, agal_is_frag ? "ft%d" : "vt%d", num); break;
-        case AGAL_OP: // output: op in vertex, oc in fragment (ocN = MRT, HLSL only)
-            // MSL/GLSL keep the single-output shape they have always had
-            // (oc -> one 'oc' / one declared ES 3.00 out); HLSL maps oc0..oc3 onto
-            // SV_Target0..3, so the register number has to survive here.
+        case AGAL_OP: // output: op in vertex, oc in fragment (ocN = MRT)
+            // MRT（阶段四百五十四）：三个 target 都保留寄存器号——HLSL 映射
+            // SV_Target0..3、MSL 映射 [[color(N)]]、GLSL 映射 layout(location=N)。
+            // 旧 MSL/GLSL 臂把 ocN 折进单输出，是 MRT 落地前的限制，现已补齐。
             if (agal_is_frag) {
-                if (target == 1) strcpy(out, "as_outColor");
-                else if (target == 2 && num != 0) sprintf(out, "oc%d", num);
+                if (target == 1 && num != 0) sprintf(out, "as_outColor%d", num);
+                else if (target == 1) strcpy(out, "as_outColor");
+                else if (num != 0) sprintf(out, "oc%d", num);
                 else strcpy(out, "oc");
             } else {
                 if (target == 1) strcpy(out, "gl_Position"); else strcpy(out, "op");
@@ -20484,8 +20485,15 @@ static char* as_agal_translate(const unsigned char* bytes, int len, int target) 
             // neither the member nor the local, so 'mov od, ft0' emitted a write to
             // an undeclared identifier: a shader that cannot compile at all.
             int hasOd = agal_is_used(AGAL_OD, 0);
-            if (hasOd) as_json_buf_append_cstr(&b, "struct FSOut {\\n  float4 color0 [[color(0)]];\\n  float depth [[depth(any)]];\\n};\\n");
-            as_json_buf_append_cstr(&b, hasOd ? "fragment FSOut fs_main(\\n" : "fragment float4 fs_main(\\n");
+            // MRT：oc1..oc3 需要 [[color(N)]] 成员，与 od 一样走 FSOut 结构体。
+            int hasMrt = 0; for (int i = 1; i < 4; i++) if (agal_is_used(AGAL_OP, i)) { hasMrt = 1; break; }
+            if (hasOd || hasMrt) {
+                as_json_buf_append_cstr(&b, "struct FSOut {\\n  float4 color0 [[color(0)]];\\n");
+                for (int i = 1; i < 4; i++) if (agal_is_used(AGAL_OP, i)) { char t[64]; sprintf(t, "  float4 color%d [[color(%d)]];\\n", i, i); as_json_buf_append_cstr(&b, t); }
+                if (hasOd) as_json_buf_append_cstr(&b, "  float depth [[depth(any)]];\\n");
+                as_json_buf_append_cstr(&b, "};\\n");
+            }
+            as_json_buf_append_cstr(&b, (hasOd || hasMrt) ? "fragment FSOut fs_main(\\n" : "fragment float4 fs_main(\\n");
             int needComma = 0;
             if (hasV) { as_json_buf_append_cstr(&b, "  FSIn in [[stage_in]]"); needComma = 1; }
             as_json_buf_append_cstr(&b, needComma ? ",\\n  constant float4* fc [[buffer(0)]]" : "  constant float4* fc [[buffer(0)]]");
@@ -20499,6 +20507,7 @@ static char* as_agal_translate(const unsigned char* bytes, int len, int target) 
             // every [[sampler(N)]] the shader declares to have state bound).
             for (int i = 0; i < 256; i++) if (agal_is_used(AGAL_FS, i)) { char t[48]; sprintf(t, ",\\n  sampler smp%d [[sampler(%d)]]", i, i); as_json_buf_append_cstr(&b, t); }
             as_json_buf_append_cstr(&b, "\\n) {\\n  float4 oc;\\n");
+            for (int i = 1; i < 4; i++) if (agal_is_used(AGAL_OP, i)) { char t[32]; sprintf(t, "  float4 oc%d;\\n", i); as_json_buf_append_cstr(&b, t); }
             // 'od' is four components, not a bare float: the write-mask expander
             // emits per-component stores ('od.x = ...') and takes the full-mask
             // path ('od = ft0') for mask 0xF, and AGALMiniAssembler writes 0xF for
@@ -20512,11 +20521,14 @@ static char* as_agal_translate(const unsigned char* bytes, int len, int target) 
             as_json_buf_append_cstr(&b, "  out.position = op;\\n");
             for (int i = 0; i < 256; i++) if (agal_is_used(AGAL_V, i)) { char t[48]; sprintf(t, "  out.varying%d = v%d;\\n", i, i); as_json_buf_append_cstr(&b, t); }
             as_json_buf_append_cstr(&b, "  return out;\\n");
-        } else if (agal_is_used(AGAL_OD, 0)) {
+        } else if (agal_is_used(AGAL_OD, 0) || agal_is_used(AGAL_OP, 1) || agal_is_used(AGAL_OP, 2) || agal_is_used(AGAL_OP, 3)) {
             // Metal reads depth from component 0 of the float4 the program left in
             // 'od'; a 'mov od, ft0.z' therefore lands in od.x through the source
             // swizzle, exactly like the HLSL arm's 'output.depth = od.x;'.
-            as_json_buf_append_cstr(&b, "  FSOut fso;\\n  fso.color0 = oc;\\n  fso.depth = od.x;\\n  return fso;\\n");
+            as_json_buf_append_cstr(&b, "  FSOut fso;\\n  fso.color0 = oc;\\n");
+            for (int i = 1; i < 4; i++) if (agal_is_used(AGAL_OP, i)) { char t[48]; sprintf(t, "  fso.color%d = oc%d;\\n", i, i); as_json_buf_append_cstr(&b, t); }
+            if (agal_is_used(AGAL_OD, 0)) as_json_buf_append_cstr(&b, "  fso.depth = od.x;\\n");
+            as_json_buf_append_cstr(&b, "  return fso;\\n");
         } else {
             as_json_buf_append_cstr(&b, "  return oc;\\n");
         }
@@ -20553,7 +20565,10 @@ static char* as_agal_translate(const unsigned char* bytes, int len, int target) 
         if (!isFragment) for (int i = 0; i < 256; i++) if (agal_is_used(AGAL_V, i)) { char t[40]; sprintf(t, "out vec4 v%d;\\n", i); as_json_buf_append_cstr(&b, t); }
         // The fragment output. ES 3.00 has no gl_FragColor, so the register name for
         // 'oc' resolves to this declared variable (see agal_reg_name).
-        if (isFragment) as_json_buf_append_cstr(&b, "out vec4 as_outColor;\\n");
+        if (isFragment) {
+            as_json_buf_append_cstr(&b, "layout(location = 0) out vec4 as_outColor;\\n");
+            for (int i = 1; i < 4; i++) if (agal_is_used(AGAL_OP, i)) { char t[64]; sprintf(t, "layout(location = %d) out vec4 as_outColor%d;\\n", i, i); as_json_buf_append_cstr(&b, t); }
+        }
         // Sampler uniforms are declared for BOTH stages: AGAL4's vertex texture
         // fetch ('tld' in this program) reads the same 'uniform sampler2D fsN'.
         // The fragment stage's declaration was gated on isFragment before, so a
@@ -20811,6 +20826,16 @@ extern void* s3d_create_render_texture(void* ctx, int width, int height);
 // D3D12, so it must be known before the first draw into the target.
 extern void* s3d_create_render_texture_fmt(void* ctx, int width, int height, int isHalf);
 extern void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil);
+// MRT（阶段四百五十四）：AIR 的入口是 setRenderToTexture 的第 5 参
+// colorOutputIndex（adl 51.4.1 实测：[0..3]，越界 #3770；非 standard 档用
+// index>0 报 #3779）。tex=NULL 表示禁用该 slot；backbuffer 调用清空全部 slot。
+// active_count 供 setRenderToBackBuffer 的 #3728 门（≥2 个 slot 活跃时拒绝）。
+// supports_mrt / supports_half_rt 是 profile 声明的唯一事实源：profile getter
+// 与 #3759/#3779 门共用，不得各写一套（承诺漂移）。
+extern void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex);
+extern int s3d_rt_active_count(void* ctx);
+extern int s3d_supports_mrt(void);
+extern int s3d_supports_half_rt(void);
 extern int s3d_bind_texture(void* ctx, int unit, void* tex, int hasChain);
 extern int s3d_bind_video(void* ctx, int unit, int ns, void** gpuY, void** gpuUV,
                           int* wOut, int* hOut, int* csOut, int* epochOut);
@@ -21340,6 +21365,35 @@ static inline void as_s3d_set_render_target(void* ctx, void* tex, int enableDept
     s3d_set_render_target(ctx, tex, enableDepthAndStencil);
 #else
     (void)ctx; (void)tex; (void)enableDepthAndStencil;
+#endif
+}
+static inline void as_s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {
+#ifdef ASC_RENDER_STAGE3D
+    s3d_set_render_target_at(ctx, tex, enableDepthAndStencil, colorIndex);
+#else
+    // 纯 C 状态机：emit 侧的 #3779 门已保证 index>0 到不了这里。
+    (void)ctx; (void)tex; (void)enableDepthAndStencil; (void)colorIndex;
+#endif
+}
+static inline int as_s3d_rt_active_count(void* ctx) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_rt_active_count(ctx);
+#else
+    (void)ctx; return 0;
+#endif
+}
+static inline int as_s3d_supports_mrt(void) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_supports_mrt();
+#else
+    return 0;
+#endif
+}
+static inline int as_s3d_supports_half_rt(void) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_supports_half_rt();
+#else
+    return 0;
 #endif
 }
 static inline int as_s3d_bind_texture(void* ctx, int unit, void* tex, int hasChain) {

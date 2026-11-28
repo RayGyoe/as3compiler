@@ -8726,6 +8726,9 @@ export class SymbolTable {
             { name: 'enableDepthAndStencil', type: 'Boolean', defaultValue: { kind: 'Bool', value: false }, isRest: false },
             { name: 'antiAlias', type: 'int', defaultValue: { kind: 'Num', value: 0, isInt: true }, isRest: false },
             { name: 'surfaceSelector', type: 'int', defaultValue: { kind: 'Num', value: 0, isInt: true }, isRest: false },
+            // MRT（阶段四百五十四）：AIR 14+ 的第 5 参。adl 51.4.1 实测：[0..3]
+            // 越界 #3770；非 standard 档 index>0 报 #3779；null texture = 禁用该 slot。
+            { name: 'colorOutputIndex', type: 'int', defaultValue: { kind: 'Num', value: 0, isInt: true }, isRest: false },
           ])],
           ['setRenderToBackBuffer', c3m({ kind: 'void' }, [])],
           // setStencilActions: 5 params, all trailing three default to "keep"

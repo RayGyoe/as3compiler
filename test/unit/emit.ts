@@ -2635,7 +2635,9 @@ function checkBuiltinArity(): string[] {
     shapeOf('Context3D', 'setProgramConstantsFromMatrix') === 'programType,firstRegister,matrix,transposedMatrix?'
     && defOf('Context3D', 'setProgramConstantsFromMatrix', 'transposedMatrix') === JSON.stringify({ kind: 'Bool', value: false }));
   check('Context3D.setRenderToTexture / setVertexBufferAt / setProgramConstantsFromVector match AIR',
-    shapeOf('Context3D', 'setRenderToTexture') === 'texture,enableDepthAndStencil?,antiAlias?,surfaceSelector?'
+    // MRT（阶段四百五十四）：AIR 51.4.1 的真实签名带第 5 参 colorOutputIndex=0。
+    shapeOf('Context3D', 'setRenderToTexture') === 'texture,enableDepthAndStencil?,antiAlias?,surfaceSelector?,colorOutputIndex?'
+    && defOf('Context3D', 'setRenderToTexture', 'colorOutputIndex') === JSON.stringify({ kind: 'Num', value: 0, isInt: true })
     && shapeOf('Context3D', 'setVertexBufferAt') === 'index,buffer,bufferOffset?,format?'
     && shapeOf('Context3D', 'setProgramConstantsFromVector') === 'programType,firstRegister,data,numRegisters?');
   // AIR declares BOTH parameters: requestContext3D(context3DRenderMode = "auto",

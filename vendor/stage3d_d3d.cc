@@ -230,6 +230,9 @@ typedef struct {
   unsigned long long srcHash;   // hash of the HLSL this slot was compiled from
   ID3DBlob* vs;
   ID3DBlob* ps;
+  // MRT（阶段四百五十四）：片元声明的最大 SV_TargetN+1。AIR 实测：活跃 slot 数
+  // 超过程序输出数时整笔 draw 被静默丢弃（clear 仍生效）。
+  int ncolor;
   S3DPsoVar pso[S3D_MAX_PSOVAR];
   int npso;
   unsigned long stamp;
@@ -343,6 +346,9 @@ typedef struct S3DContext {
   // --- render targets ---
   S3DTexture* target;              // offscreen back buffer (BGRA8, RENDER_TARGET)
   S3DTexture* renderOverride;      // render-to-texture target (NULL = back buffer)
+  // MRT slot 表：renderOverride 恒等于 rtSlots[0]（既有读回/barrier 路径不变）。
+  S3DTexture* rtSlots[4];
+  int rtCount;                     // 最高活跃 slot+1（0 = backbuffer）
   S3DTexture* depth;               // depth/stencil for `target`
   S3DTexture* rtDepth;             // depth/stencil for `renderOverride`
   int rtDepthW, rtDepthH;
@@ -373,6 +379,8 @@ typedef struct S3DContext {
   S3DProg keyless;
   unsigned long progstamp;
   S3DTexture* boundRT;             // render target currently bound on the list
+  S3DTexture* boundRTs[4];         // MRT：本 batch 绑定的全部 color attachment
+  int boundN;
   int boundDs;                     // whether a DSV is bound with it
 
   S3DStream streams[S3D_MAX_STREAMS];
@@ -455,6 +463,8 @@ static void s3d_unbind_texture_everywhere(S3DTexture* t) {
     for (int i = 0; i < S3D_MAX_TEX; i++)
       if (c->textures[i] == t) { c->textures[i] = NULL; c->texHasMips[i] = 0; }
     if (c->renderOverride == t) { c->renderOverride = NULL; c->boundRT = NULL; }
+    for (int i = 0; i < 4; i++) if (c->rtSlots[i] == t) { c->rtSlots[i] = NULL; }
+    for (int i = 0; i < 4; i++) if (c->boundRTs[i] == t) { c->boundRTs[i] = NULL; }
     if (c->depth == t) c->depth = NULL;
     if (c->rtDepth == t) c->rtDepth = NULL;
   }
@@ -586,6 +596,8 @@ static int s3d_batch_begin(S3DContext* c) {
   c->lastSmpTable.ptr = 0;
   c->lastDescKey = 0;
   c->boundRT = NULL;
+  c->boundN = 0;
+  for (int i = 0; i < 4; i++) c->boundRTs[i] = NULL;
   c->boundDs = -1;
   c->listOpen = 1;
   c->statFrames++;
@@ -597,16 +609,23 @@ static int s3d_batch_begin(S3DContext* c) {
 // PIXEL_SHADER_RESOURCE -- the invariant sk_gpu_draw_texture relies on.
 static void s3d_batch_end(S3DContext* c, int wait) {
   if (!c->listOpen) { if (wait) s3d_wait_idle(c); return; }
-  if (c->boundRT != NULL && c->boundRT->state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
-    D3D12_RESOURCE_BARRIER b = {};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = c->boundRT->res;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    c->list->ResourceBarrier(1, &b);
-    c->boundRT->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  // MRT：本 batch 绑定的每个 color attachment 都要 barrier 回 SRV。
+  for (int i = 0; i < c->boundN; i++) {
+    S3DTexture* bt = c->boundRTs[i];
+    if (bt != NULL && bt->state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+      D3D12_RESOURCE_BARRIER b = {};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = bt->res;
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      c->list->ResourceBarrier(1, &b);
+      bt->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+    c->boundRTs[i] = NULL;
   }
+  c->boundN = 0;
+  c->boundRT = NULL;
   const int idx = c->slot;
   c->listOpen = 0;
   c->boundRT = NULL;
@@ -1135,6 +1154,16 @@ static S3DProg* s3d_live_prog(S3DContext* c) {
   return NULL;
 }
 
+// MRT：片元源里最大的 SV_TargetN+1（翻译器保证 oc0 恒在）。
+static int s3d_fs_ncolor(const char* src) {
+  int n = 1;
+  if (src == NULL) return n;
+  for (const char* p = src; (p = strstr(p, "SV_Target")) != NULL; p += 9) {
+    if (p[9] >= '0' && p[9] <= '3') { int k = p[9] - '0' + 1; if (k > n) n = k; }
+  }
+  return n;
+}
+
 static void s3d_prog_release(S3DProg* e) {
   if (e->vs) { e->vs->Release(); e->vs = NULL; }
   if (e->ps) { e->ps->Release(); e->ps = NULL; }
@@ -1183,6 +1212,14 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
   // the view the pass binds.
   const S3DTexture* tgt = s3d_cur_target(c);
   const int rtfFmt = (tgt != NULL) ? (int)tgt->format : 0;
+  // MRT（阶段四百五十四）：附件数与逐 slot 格式都烘进 PSO。程序输出数超过
+  // 绑定数时 PSO 仍须声明够（多余输出丢弃）；绑定数超过输出数时 draw 被丢
+  // （AIR 实测，见 s3d_draw）。
+  int nrt = c->rtCount > 0 ? c->rtCount : 1;
+  if (pr != NULL && pr->ncolor > nrt) nrt = pr->ncolor;
+  const int rtfFmt1 = (c->rtCount > 1 && c->rtSlots[1] != NULL) ? (int)c->rtSlots[1]->format : 0;
+  const int rtfFmt2 = (c->rtCount > 2 && c->rtSlots[2] != NULL) ? (int)c->rtSlots[2]->format : 0;
+  const int rtfFmt3 = (c->rtCount > 3 && c->rtSlots[3] != NULL) ? (int)c->rtSlots[3]->format : 0;
   // The depth attachment's format is baked into the PSO too (DSVFormat). The
   // back buffer's depth is D24_UNORM_S8_UINT, but createDepthTexture can make a
   // D32_FLOAT / D16_UNORM attachment for an offscreen pass; a hardcoded D24 here
@@ -1215,6 +1252,13 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
            streamSig,
            rtfFmt,
            dsvFmt);
+  // MRT 扩展键：nrt + 逐 slot 格式 + 程序输出数（接在主键后，旧键前缀不变）。
+  {
+    char mk[96];
+    snprintf(mk, sizeof mk, "|mrt%d|%d|%d|%d|%d", nrt, rtfFmt1, rtfFmt2, rtfFmt3, pr ? pr->ncolor : 1);
+    size_t l = strlen(sk);
+    if (l + strlen(mk) < sizeof sk) strcpy(sk + l, mk);
+  }
 
   for (int i = 0; i < pr->npso; i++) {
     if (strcmp(pr->pso[i].key, sk) == 0) {
@@ -1331,8 +1375,12 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
   pd.InputLayout.NumElements = nelem;
   pd.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-  pd.NumRenderTargets = 1;
+  pd.NumRenderTargets = (UINT)nrt;
   pd.RTVFormats[0] = (rtfFmt != 0) ? (DXGI_FORMAT)rtfFmt : DXGI_FORMAT_B8G8R8A8_UNORM;
+  for (int i = 1; i < nrt && i < 8; i++) {
+    S3DTexture* st = (i < c->rtCount) ? c->rtSlots[i] : NULL;
+    pd.RTVFormats[i] = (st != NULL) ? (DXGI_FORMAT)st->format : DXGI_FORMAT_UNKNOWN;
+  }
   pd.DSVFormat = dsNeeded ? (DXGI_FORMAT)dsvFmt : DXGI_FORMAT_UNKNOWN;
   pd.SampleDesc.Count = 1;
   pd.NodeMask = 0;
@@ -1391,39 +1439,58 @@ static S3DTexture* s3d_cur_target(S3DContext* c) {
 // emitted exactly once at the batch's end.
 static void s3d_bind_target(S3DContext* c, S3DTexture* t, int dsNeeded) {
   if (t == NULL) return;
-  if (c->boundRT != t) {
-    if (c->boundRT != NULL && c->boundRT->state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
-      D3D12_RESOURCE_BARRIER b = {};
-      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      b.Transition.pResource = c->boundRT->res;
-      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-      b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-      b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-      c->list->ResourceBarrier(1, &b);
-      c->boundRT->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  // MRT：期望绑定集 = rtSlots[0..rtCount-1]；backbuffer 时单目标。
+  // slot0 缺失而高 slot 活跃是未定标边界：降级为 backbuffer 单目标（不静默画错）。
+  S3DTexture* want[4]; int wn = 0;
+  if (c->rtCount > 0 && c->rtSlots[0] != NULL) {
+    for (int i = 0; i < c->rtCount; i++) want[wn++] = c->rtSlots[i];
+  } else {
+    want[wn++] = t;
+  }
+  int same = (wn == c->boundN);
+  if (same) for (int i = 0; i < wn; i++) if (c->boundRTs[i] != want[i]) { same = 0; break; }
+  if (!same) {
+    for (int i = 0; i < c->boundN; i++) {
+      S3DTexture* bt = c->boundRTs[i];
+      if (bt != NULL && bt->state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = bt->res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        c->list->ResourceBarrier(1, &b);
+        bt->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      }
     }
-    if (t->state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-      D3D12_RESOURCE_BARRIER b = {};
-      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      b.Transition.pResource = t->res;
-      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-      b.Transition.StateBefore = t->state;
-      b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-      c->list->ResourceBarrier(1, &b);
-      t->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    for (int i = 0; i < wn; i++) {
+      S3DTexture* wt = want[i];
+      if (wt != NULL && wt->state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = wt->res;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = wt->state;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        c->list->ResourceBarrier(1, &b);
+        wt->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+      }
+      c->boundRTs[i] = wt;
     }
-    c->boundRT = t;
+    c->boundN = wn;
+    c->boundRT = want[0];
     c->boundDs = -1;
   }
   if (c->boundDs != dsNeeded) {
     S3DTexture* ds = dsNeeded ? (c->renderOverride != NULL ? c->rtDepth : c->depth) : NULL;
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv = s3d_rtv_cpu(c, t->rtvSlot);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4];
+    for (int i = 0; i < wn; i++) rtvs[i] = s3d_rtv_cpu(c, want[i]->rtvSlot);
     if (ds != NULL && ds->dsvSlot >= 0) {
       D3D12_CPU_DESCRIPTOR_HANDLE dsv = s3d_dsv_cpu(c, ds->dsvSlot);
-      c->list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+      c->list->OMSetRenderTargets(wn, rtvs, FALSE, &dsv);
       c->boundDs = 1;
     } else {
-      c->list->OMSetRenderTargets(1, &rtv, FALSE, NULL);
+      c->list->OMSetRenderTargets(wn, rtvs, FALSE, NULL);
       c->boundDs = 0;
     }
   }
@@ -2231,6 +2298,7 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
             vs_hlsl, fs_hlsl);
   }
   S3DProg* pr = NULL;
+  const int ncol = s3d_fs_ncolor(fs_hlsl);
   if (key != NULL) {
     int idx = -1;
     for (int i = 0; i < c->nprogs; i++) if (c->progs[i].used && c->progs[i].key == key) { idx = i; break; }
@@ -2238,6 +2306,7 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
       // Already compiled from exactly this source: bind it instead of rebuilding.
       c->live = idx;
       c->progs[idx].stamp = ++c->progstamp;
+      c->progs[idx].ncolor = ncol;
       return 1;
     }
     if (idx < 0) {
@@ -2264,6 +2333,7 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
     c->live = S3D_LIVE_KEYLESS;
   }
 
+  pr->ncolor = ncol;
   c->statCompiles++;
   if (!s3d_compile_stage(vs_hlsl, "vs_main", "vs_5_1", &pr->vs, errbuf, errbuf_size)) {
     c->live = S3D_LIVE_NONE;
@@ -2517,6 +2587,9 @@ int s3d_draw(void* ctx, int numTriangles) {
           s3d_bind_target(c, t, 0);
           const float cc[4] = { c->clearR, c->clearG, c->clearB, c->clearA };
           c->list->ClearRenderTargetView(s3d_rtv_cpu(c, t->rtvSlot), cc, 0, NULL);
+          for (int i = 1; i < c->rtCount; i++)
+            if (c->rtSlots[i] != NULL && c->rtSlots[i]->rtvSlot >= 0)
+              c->list->ClearRenderTargetView(s3d_rtv_cpu(c, c->rtSlots[i]->rtvSlot), cc, 0, NULL);
         }
         c->clearColor = 0;
         c->clearPending = 0;
@@ -2551,8 +2624,16 @@ int s3d_draw(void* ctx, int numTriangles) {
   if (c->clearPending && c->clearColor) {
     const float cc[4] = { c->clearR, c->clearG, c->clearB, c->clearA };
     c->list->ClearRenderTargetView(s3d_rtv_cpu(c, t->rtvSlot), cc, 0, NULL);
+    // MRT：clear 作用于全部活跃附件（adl 实测：双 slot clear 蓝后单 oc draw
+    // 被丢，rt1 保留蓝）。
+    for (int i = 1; i < c->rtCount; i++)
+      if (c->rtSlots[i] != NULL && c->rtSlots[i]->rtvSlot >= 0)
+        c->list->ClearRenderTargetView(s3d_rtv_cpu(c, c->rtSlots[i]->rtvSlot), cc, 0, NULL);
     c->clearColor = 0;
   }
+  // AIR 实测（temp/mrtprobe/air）：活跃 slot 数超过程序输出数 ⇒ 整笔 draw 静默
+  // 丢弃（clear 已生效）。放在 clear 消费之后，保证目标留下 clear 色。
+  if (c->rtCount > pr->ncolor) return 0;
   if (dsNeeded && (c->clearDepth || c->clearStencil)) {
     S3DTexture* ds = (c->renderOverride != NULL) ? c->rtDepth : c->depth;
     if (ds != NULL && ds->dsvSlot >= 0) {
@@ -3355,7 +3436,49 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
   // targets' barriers never interleave inside one command list.
   if (c->renderOverride != (S3DTexture*)tex && c->boundRT != NULL) s3d_batch_end(c, 1);
   c->renderOverride = (S3DTexture*)tex;
+  c->rtSlots[0] = (S3DTexture*)tex;
+  int hi = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != NULL) hi = i + 1;
+  c->rtCount = hi;
 }
+
+// MRT（阶段四百五十四）：AIR 入口是 setRenderToTexture 的第 5 参 colorOutputIndex。
+// tex=NULL 禁用该 slot；slot0 走既有单目标路（depth/barrier/读回不变），高 slot
+// 只记表。depth/stencil 仍跟随 slot0（逐 slot depth 未定标，不臆造）。
+void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {
+  if (ctx == NULL) return;
+  if (colorIndex < 0 || colorIndex > 3) return;  // emit 侧 #3770 已挡
+  S3DContext* c = (S3DContext*)ctx;
+  if (colorIndex == 0) {
+    s3d_set_render_target(ctx, tex, enableDepthAndStencil);
+    return;
+  }
+  if (tex != NULL) {
+    S3DTexture* t = (S3DTexture*)tex;
+    if (!s3d_revive_texture(c, t)) return;
+    if (!t->isRT) {
+      fprintf(stderr, "stage3d_d3d: setRenderToTexture(slot %d): texture %dx%d has no render-target "
+                      "usage -- pass ignored\n", colorIndex, t->width, t->height);
+      return;
+    }
+  }
+  if (c->rtSlots[colorIndex] != (S3DTexture*)tex && c->boundRT != NULL) s3d_batch_end(c, 1);
+  c->rtSlots[colorIndex] = (S3DTexture*)tex;
+  int hi = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != NULL) hi = i + 1;
+  c->rtCount = hi;
+}
+
+int s3d_rt_active_count(void* ctx) {
+  if (ctx == NULL) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  int n = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != NULL) n++;
+  return n;
+}
+
+int s3d_supports_mrt(void) { return 1; }
+int s3d_supports_half_rt(void) { return 1; }
 
 // Bind an existing render-target texture as fragment sampler fs{unit} (no pixel
 // upload -- the texture already holds rendered content).

@@ -202,6 +202,7 @@ struct S3DProgramCache {
   GLuint prog;            // owned by the slot while it is STASHED
   int uniVC[256];         // constant-register uniform locations (per program!)
   int uniFC[256];
+  int ncolor;             // MRT：该片元程序的输出数（stash/load 随迁）
   unsigned long stamp;    // LRU stamp
 };
 
@@ -214,6 +215,9 @@ struct S3DRt {
   GLuint depthStencil;
   int width, height;
   int isHalf;     // color attachment is RGBA16F (readback must narrow it)
+  // MRT（阶段四百五十四）：组合 FBO 的附件表（ncolors=1 时即单目标旧路）。
+  GLuint colors[4];
+  int ncolors;
 };
 
 struct S3DContext {
@@ -225,6 +229,11 @@ struct S3DContext {
   // Current render override (rendering into a render texture); nil when drawing
   // to the back buffer.
   S3DRt* overrideRt;
+  // MRT slot 表（GL texture name，0 = 空）；overrideRt 是活跃集的组合 FBO。
+  GLuint rtSlots[4];
+  int rtCount;
+  int agalNColor;
+  int halfRtOk;
   // The LIVE program: borrowed from the cache slot named c->progKey (see
   // s3d_prog_load), or owned here while key == NULL. s3d_prog_stash hands this
   // state back to its slot before any switch, so exactly one place owns it.
@@ -545,9 +554,12 @@ static int s3d_alloc_target(S3DContext* c, int width, int height) {
 
 // ---- lifecycle -------------------------------------------------------------
 
+static int g_webgl_half_rt = 0;
+
 void* s3d_create(int width, int height) {
   S3DContext* c = new S3DContext();
   memset(c, 0, sizeof(S3DContext));
+  c->agalNColor = 1;
   c->clearA = 1.0f;
   c->clearPending = 1;  // the first draw must clear the fresh target
   c->clearColorBit = c->clearDepthBit = c->clearStencilBit = 1;
@@ -580,7 +592,7 @@ void* s3d_create(int width, int height) {
   // here rather than a lazily-guarded call in create_texture_fmt -- a failed
   // allocation must be attributable to the format, not to whether the first call
   // happened to win a race with the context.
-  emscripten_webgl_enable_extension(emscripten_webgl_get_current_context(), "EXT_color_buffer_float");
+  g_webgl_half_rt = emscripten_webgl_enable_extension(emscripten_webgl_get_current_context(), "EXT_color_buffer_float") ? 1 : 0;
   emscripten_webgl_enable_extension(emscripten_webgl_get_current_context(), "EXT_color_buffer_half_float");
   emscripten_webgl_enable_extension(emscripten_webgl_get_current_context(), "OES_texture_float_linear");
   if (!s3d_alloc_target(c, width, height)) { delete c; return NULL; }
@@ -938,6 +950,8 @@ void* s3d_create_render_texture_fmt(void* ctx, int width, int height, int isHalf
 static S3DRt* s3d_rt_for(S3DContext* c, GLuint color, int width, int height) {
   S3DRt* rt = new S3DRt();
   rt->color = color;
+  rt->colors[0] = color;
+  rt->ncolors = 1;
   rt->width = width; rt->height = height;
   rt->isHalf = 0;   // s3d_set_render_target records the real format below
   glGenFramebuffers(1, &rt->fbo);
@@ -960,16 +974,38 @@ static S3DRt* s3d_rt_for(S3DContext* c, GLuint color, int width, int height) {
   return rt;
 }
 
+// MRT：片元 GLSL 里最大的 layout(location = N) out+1（翻译器保证 location 0 恒在）。
+static int s3d_glsl_ncolor(const char* src) {
+  int n = 1;
+  if (src == NULL) return n;
+  for (const char* p = src; (p = strstr(p, "layout(location = ")) != NULL; p += 18) {
+    if (p[18] >= '0' && p[18] <= '3') { int k = p[18] - '0' + 1; if (k > n) n = k; }
+  }
+  return n;
+}
+
 // Bind the render override. tex == NULL restores the back buffer. (The Metal glue
 // also checks for missing render-target usage; GL has no such flag, and the same
 // texture is always created through s3d_create_render_texture.)
 void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
+  s3d_set_render_target_at(ctx, tex, enableDepthAndStencil, 0);
+}
+void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex);
+
+// MRT（阶段四百五十四）：slot 表 + 组合 FBO。slot0 缺失而高 slot 活跃是未定标
+// 边界：降级为 backbuffer（与 D3D 同口径，不静默画错）。
+void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {
   if (ctx == NULL) return;
+  if (colorIndex < 0 || colorIndex > 3) return;
   S3DContext* c = (S3DContext*)ctx;
   (void)enableDepthAndStencil;  // the attachment is always allocated (see the header)
-  if (tex == NULL) { c->overrideRt = NULL; return; }
-  GLuint t = (GLuint)(uintptr_t)tex;
-  if (c->overrideRt != NULL && c->overrideRt->color == t) return;
+  GLuint t = (tex != NULL) ? (GLuint)(uintptr_t)tex : 0;
+  if (c->rtSlots[colorIndex] == t) return;
+  c->rtSlots[colorIndex] = t;
+  int hi = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != 0) hi = i + 1;
+  if (c->rtSlots[0] == 0) hi = 0;
+  c->rtCount = hi;
   if (c->overrideRt != NULL) {
     S3DRt* old = c->overrideRt;
     glDeleteFramebuffers(1, &old->fbo);
@@ -977,18 +1013,46 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
     delete old;
     c->overrideRt = NULL;
   }
+  if (hi == 0) { sk_gr_reset_context(); return; }
   int w = 0, h = 0, isHalf = 0;
   for (int i = 0; i < c->rtTexN; i++) {
-    if (c->rtTex[i].id == t) {
+    if (c->rtTex[i].id == c->rtSlots[0]) {
       w = c->rtTex[i].width; h = c->rtTex[i].height; isHalf = c->rtTex[i].isHalf; break;
     }
   }
   if (w <= 0 || h <= 0) return;
-  c->overrideRt = s3d_rt_for(c, t, w, h);
-  // The format is what makes drawToBitmapData narrow instead of memcpy.
-  if (c->overrideRt != NULL) c->overrideRt->isHalf = isHalf;
+  c->overrideRt = s3d_rt_for(c, c->rtSlots[0], w, h);
+  if (c->overrideRt == NULL) return;
+  c->overrideRt->isHalf = isHalf;
+  if (hi > 1) {
+    glBindFramebuffer(GL_FRAMEBUFFER, c->overrideRt->fbo);
+    GLenum bufs[4];
+    for (int i = 0; i < hi; i++) {
+      c->overrideRt->colors[i] = c->rtSlots[i];
+      bufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
+      if (i > 0) glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, c->rtSlots[i], 0);
+    }
+    c->overrideRt->ncolors = hi;
+    glDrawBuffers(hi, bufs);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+      fprintf(stderr, "stage3d_webgl: MRT FBO incomplete (0x%x)\n", (unsigned)st);
+    }
+  }
   sk_gr_reset_context();
 }
+
+int s3d_rt_active_count(void* ctx) {
+  if (ctx == NULL) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  int n = 0;
+  for (int i = 0; i < 4; i++) if (c->rtSlots[i] != 0) n++;
+  return n;
+}
+
+int s3d_supports_mrt(void) { return 1; }   // WebGL2 glDrawBuffers 是核心
+int s3d_supports_half_rt(void) { return g_webgl_half_rt; }  // EXT_color_buffer_float 在 create 时启用
 
 // The current render target's color texture (render override if set, else the
 // back buffer) — the GPU-direct composite path may sample it instead of readback.
@@ -1035,6 +1099,7 @@ static void s3d_prog_stash(S3DContext* c) {
   }
   S3DProgramCache* e = &c->progs[idx];
   e->prog = c->prog;
+  e->ncolor = c->agalNColor;
   memcpy(e->uniVC, c->uniVC, sizeof(e->uniVC));
   memcpy(e->uniFC, c->uniFC, sizeof(e->uniFC));
   e->srcHash = c->progHash;
@@ -1049,6 +1114,7 @@ static void s3d_prog_stash(S3DContext* c) {
 static void s3d_prog_load(S3DContext* c, int idx) {
   S3DProgramCache* e = &c->progs[idx];
   c->prog = e->prog;
+  c->agalNColor = e->ncolor;
   memcpy(c->uniVC, e->uniVC, sizeof(c->uniVC));
   memcpy(c->uniFC, e->uniFC, sizeof(c->uniFC));
   e->prog = 0;
@@ -1143,6 +1209,7 @@ int s3d_compile(void* ctx, void* key, const char* vs_glsl, const char* fs_glsl, 
     return 0;
   }
   c->prog = prog;
+  c->agalNColor = s3d_glsl_ncolor(fs_glsl);
   // Record the live program's identity + source hash, so the next switch away
   // stashes it under the right slot and a re-upload is detected.
   c->progKey = key;
@@ -2129,6 +2196,12 @@ int s3d_draw(void* ctx, int numTriangles) {
     th = c->height;
   }
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  // MRT：组合 FBO 的 draw buffers 须每次绑定重申（默认 FBO 与用户 FBO 不同）。
+  if (c->overrideRt != NULL && fbo == c->overrideRt->fbo && c->overrideRt->ncolors > 1) {
+    GLenum bufs[4];
+    for (int i = 0; i < c->overrideRt->ncolors; i++) bufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
+    glDrawBuffers(c->overrideRt->ncolors, bufs);
+  }
   glViewport(0, 0, tw, th);
 
   // Deferred clear (only the first draw after clear() clears; the rest accumulate).
@@ -2169,6 +2242,9 @@ int s3d_draw(void* ctx, int numTriangles) {
     c->clearPending = 0;
     c->clearColorBit = c->clearDepthBit = c->clearStencilBit = 0;
   }
+  // AIR 实测（temp/mrtprobe/air）：活跃 slot 数超过程序输出数 ⇒ 整笔 draw 静默
+  // 丢弃（clear 已生效）。放在 deferred clear 之后，与 mip-drop 同口径。
+  if (!c->nativeMode && c->rtCount > c->agalNColor) return 0;
 
   // AIR fidelity: a mip-filtered sampler (miplinear/mipnearest) on a texture
   // that has NO mip chain makes AIR drop the whole draw (temp/sampprobe A6: a

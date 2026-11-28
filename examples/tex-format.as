@@ -22,10 +22,11 @@
 //   * 尺寸先于压缩下限：3x3 compressed 报 #3682（不是 2 的幂）而不是 #3745，
 //     而 2x2 compressed 通过了尺寸检查才报 #3745。
 //
-// RGBA_HALF_FLOAT 归 `standard` 档：本 build 报的是 baselineExtended（float 纹理已就绪，
-// 但 standard 档还要求 MRT，那个还没有，而档位声明是全有全无），所以在默认构建里它一律
-// 报 #3759 —— 与 AIR 在 baseline/baselineExtended 下的行为逐字一致。编译时加
-// -DASC_S3D_HALF_TEXTURES 会把档位声明抬到 standard 并放行这条路径（诊断/硬件验证用途）。
+// RGBA_HALF_FLOAT 归 `standard` 档：本示例跑在纯 C 状态机（无 GPU 后端），报 baselineExtended，
+// 所以对它一律报 #3759 —— 与 AIR 在 baseline/baselineExtended 下的行为逐字一致。GPU 构建
+// （MRT 轮 v0.4.454 起）同时具备半浮点 RT 与多附件 ⇒ 报 standard/standardConstrained 并放行
+// 这条路径；门控谓词 as_s3d_profile_standard() 与 profile 回读同源（旧 ASC_S3D_HALF_TEXTURES
+// 编译开关已撤）。
 import flash.display.Stage;
 import flash.display.Stage3D;
 import flash.display3D.Context3D;

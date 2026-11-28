@@ -29139,16 +29139,11 @@ void FileStream_writeObject(void* _this, as_value v) {
     // claim is all-or-nothing.
     //
     // This predicate is the single switch, read by BOTH the #3759 gate below and
-    // (indirectly) by what this build is allowed to claim. ASC_S3D_HALF_TEXTURES
-    // forces it on: that is a diagnostics/verification switch for exercising the
-    // RGBA16F path on real hardware before the profile claim can move, not a
-    // compatibility mode (an app that needs half float needs `standard` anyway).
+    // (indirectly) by what this build is allowed to claim. 阶段四百五十四（MRT）起
+    // 它由后端能力查询合成（半浮点 RT ∧ 多附件），不再读 ASC_S3D_HALF_TEXTURES
+    // 编译开关：三个后端都实装了这两项，承诺与限制共用同一来源才不会漂移。
     this.line('static bool as_s3d_profile_standard(void) {');
-    this.line('#ifdef ASC_S3D_HALF_TEXTURES');
-    this.line('  return true;');
-    this.line('#else');
-    this.line('  return false;');
-    this.line('#endif');
+    this.line('  return as_s3d_supports_half_rt() != 0 && as_s3d_supports_mrt() != 0;');
     this.line('}');
     // #2008 unknown format string. Not an ArgumentError by accident: measured, AIR
     // rejects "rgba" (a value this runtime used to accept) with exactly this.
@@ -30356,10 +30351,16 @@ void FileStream_writeObject(void* _this, as_value v) {
     // (render-to-texture). drawTriangles then renders into that MTLTexture; the
     // texture can later be sampled via setTextureAt (s3d_bind_texture) or read
     // back with drawToBitmapData (s3d_readback_render).
-    this.line('void Context3D_setRenderToTexture(void* _this, TextureBase* texture, bool enableDepthAndStencil, int antiAlias, int surfaceSelector) {');
+    this.line('void Context3D_setRenderToTexture(void* _this, TextureBase* texture, bool enableDepthAndStencil, int antiAlias, int surfaceSelector, int colorOutputIndex) {');
     this.indent++;
     this.line('Context3D* o = (Context3D*)_this;');
     this.line('(void)antiAlias; (void)surfaceSelector;');
+    // MRT（阶段四百五十四，adl 51.4.1 定标 temp/mrtprobe/air）：colorOutputIndex
+    // 范围检查先于 profile 检查（baselineExtended + idx4 实测报 #3770 而非 #3779）。
+    this.line('if (colorOutputIndex < 0 || colorOutputIndex > 3)');
+    this.line('  as_throw(Error_new((char*)"Error #3770: ColorOutputIndex must be in the range [0..3].", 3770));');
+    this.line('if (colorOutputIndex > 0 && !as_s3d_profile_standard())');
+    this.line('  as_throw(Error_new((char*)"Error #3779: This call requires a Context3D that is created with the standard profile or above", 3779));');
     // The parameter is AIR's TextureBase, so the concrete payload has to be
     // recovered by class, not by a blind cast: Texture and RectangleTexture share
     // Texture's layout (see setRectangleTextureAt), while a cube or video target
@@ -30376,11 +30377,15 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('  as_throw(Error_new((char*)"Error #3746: Rendering to compressed textures is not allowed.", 3746));');
     // enableDepthAndStencil asks for a depth/stencil surface matching the render
     // target (Metal rejects a pass whose depth attachment has a different size).
-    this.line('as_s3d_set_render_target(o->gpu, (tex2d != NULL) ? tex2d->gpu : NULL, enableDepthAndStencil ? 1 : 0);');
+    this.line('as_s3d_set_render_target_at(o->gpu, (tex2d != NULL) ? tex2d->gpu : NULL, enableDepthAndStencil ? 1 : 0, colorOutputIndex);');
     this.indent--;
     this.line('}');
     this.line('void Context3D_setRenderToBackBuffer(void* _this) {');
     this.indent++;
+    // adl 实测：≥2 个 slot 活跃时回 backbuffer 报 #3728；单 slot 活跃则允许
+    // （调用后全部 slot 禁用）。文案逐字。
+    this.line('if (as_s3d_rt_active_count(((Context3D*)_this)->gpu) > 1)');
+    this.line('  as_throw(Error_new((char*)"Error #3728: When rendering to multiple textures slot 0 must be active. When rendering to the back buffer all render to texture slots must be disabled.", 3728));');
     this.line('as_s3d_set_render_target(((Context3D*)_this)->gpu, NULL, 0);');
     this.indent--;
     this.line('}');
@@ -30442,12 +30447,13 @@ void FileStream_writeObject(void* _this, as_value v) {
     // (above) is what accepts RGBA_HALF_FLOAT, and it is what moves the claim to
     // `standard` here. Reporting baselineExtended while accepting half float would
     // be a claim and a limit that disagree, the exact drift the derivation below
-    // exists to prevent. `standard` is still not the DEFAULT because it also
-    // promises MRT (#3779), which this build does not have.
+    // exists to prevent. 阶段四百五十四（MRT）后三个后端都实现了多附件与半浮点
+    // 渲染目标，故 GPU 构建默认声明 standard（2048 上限的设备声明
+    // standardConstrained）；纯 C 状态机两者皆无，仍声明 baseline*。
     this.line('char* Context3D_get_profile(void* _this) {');
     this.indent++;
     this.line('(void)_this;');
-    this.line('if (as_s3d_profile_standard()) return (char*)"standard";');
+    this.line('if (as_s3d_profile_standard()) return (char*)(as_s3d_max_texture_size() >= 4096 ? "standard" : "standardConstrained");');
     this.line('return (char*)(as_s3d_max_texture_size() >= 4096 ? "baselineExtended" : "baseline");');
     this.indent--;
     this.line('}');

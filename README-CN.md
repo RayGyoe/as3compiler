@@ -652,18 +652,24 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
   `capacity` 对照 `createVertexBuffer3D` 的尺寸而不是本次长度；`data.endian` 实测被 AIR 忽略）
 - `examples/stage3d-profile.as` — `Stage3D.requestContext3D(context3DRenderMode, profile)` 两参签名与 7 个 `Context3DProfile`
   常量（含 `ENHANCED`）；非法 `renderMode`/`profile` 是**同步** `#2008`（AIR 文案逐字，且 `renderMode` 先于 `profile`
-  校验）；回读 `profile` 报本构建真正能兑现的最高档（现为 `"baselineExtended"`），外加 `createTexture`/
+  校验）；回读 `profile` 报本构建真正能兑现的最高档（GPU 构建现为 `"standard"`/`"standardConstrained"`，纯 C 为 `"baselineExtended"`），外加 `createTexture`/
   `createCubeTexture`/`createRectangleTexture` 的尺寸校验（`#3681` 零尺寸 → `#3682` 非 2 的幂 → `#3683`/`#3705`/`#3766` 超上限，
   AIR 文案逐字；对 `adl` 51.4.1 实测）；`Context3D.ignoreResourceLimits`（AIR 50.0+）关时与 AIR 逐字一致；**开时上限不动**（`adl` 实测：
   上限仍是 profile 的 2048/4096，只是超限改报 `Error #3684`，`#3681`/`#3682` 照旧），`#3684` 另有创建点
   显存预检（`as_tex_check_budget`）与分配失败翻译两条来源。`Context3DTextureFormat` 是 AIR 的**六个**
   常量（`bgra`/`bgrPacked565`/`bgraPacked4444`/`compressed`/`compressedAlpha`/`rgbaHalfFloat`，**没有** `RGBA`：
   `"rgba"` 抛 `#2008`），六种格式的上传字节数、565 四舍五入与 4444 ×17 解码、DXT 解码、以及 `rgbaHalfFloat`
-  的 16 位通道（`RGBA16Float` 渲染目标 + 按格式分 PSO）全部落地；`rgbaHalfFloat` 属 `standard` 档（编译开关
-  `ASC_S3D_HALF_TEXTURES`，与 `profile` 回读共用同一开关），默认构建对它报 `#3759`。见
+  的 16 位通道（`RGBA16Float` 渲染目标 + 按格式分 PSO）全部落地；`rgbaHalfFloat` 属 `standard` 档（门控谓词
+  `as_s3d_profile_standard()` = 后端半浮点 RT ∧ 多附件能力，与 `profile` 回读共用同一谓词），纯 C 构建对它报 `#3759`。见
   `docs/zh-cn/display3d.md` §9.16。
   **未链接 Stage3D 后端的构建**（纯 C 状态机）也报 `"baselineExtended"`：AIR 的 `software` 渲染模式在这里会直接
   异步抛 `#3702`（它锁死在 `baseline`），这是我们刻意保留的差异，登记为增强 E17，见 `docs/zh-cn/display3d.md` §9.14
+- `examples/s3d-mrt.as` — **MRT 多附件**（MRT 轮 v0.4.454）：`setRenderToTexture` 第 5 参 `colorOutputIndex`
+  （AIR 真实签名，默认 0）；手写 AGAL2 字节码的 `oc0`+`oc1` 双输出 ⇒ 采样回读 rt0 红 / rt1 绿（D3D12 像素级）；
+  单 `oc` + 双 slot ⇒ 整笔 draw 静默丢弃但 clear 保留；`#3770`（范围，先于 profile 检查）/ `#3779`（纯 C）/
+  `#3728`（≥2 slot 活跃时回 backbuffer）门序逐字对齐 adl 51.4.1。三档翻译器（MSL `[[color(N)]]` / GLSL
+  `layout(location=N)` / HLSL `SV_TargetN`）+ D3D12/Metal/WebGL2 三后端多附件；Mac/WebGL 已实装未实机（报明）。
+  见 `docs/zh-cn/display3d.md` §10.8
 - `examples/s3d-multiwindow.as` — **多窗口 Stage3D**（阶段四百三十六）：每个窗口的 `Stage` 各有自己的 `stage3Ds`、
   每个 `Context3D` 有独立后缓冲与独立设备倍率；两窗同帧各画一色并 `present()`，断言两窗的 `backBufferWidth/Height`
   各自跟随自己的 `configureBackBuffer`、`drawToBitmapData` 各取到自己的颜色、`Stage3D.x/y` 的 `[-8191, 8191]` 边界
