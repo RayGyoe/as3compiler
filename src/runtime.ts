@@ -9263,6 +9263,12 @@ static void as_sock_mark_roots(void);
 static void as_ws_mark_roots(void);
 static void as_mic_mark_roots(void);
 static void as_audio_mark_roots(void);
+// Playing Lottie animations (flash.display.Lottie, E2 --features lottie). Same
+// shape as the MovieClip pool above: a playing instance is a permanent root, so
+// an animation the app stopped referencing still advances until it is stopped or
+// collected. Defined in the Lottie section at the end of the preamble, in BOTH
+// the backend and the stub branch, so the declaration stays unconditional.
+static void as_lottie_mark_roots(void);
 // Native-extension roots: the AS3 ExtensionContext objects a live FREContext
 // points at, plus every FREObject handle the running extension call created.
 // Defined in the FRE preamble (fre.ts), which is emitted after this file, so it
@@ -9289,6 +9295,7 @@ static void gc_mark_internal_roots(void) {
     as_ws_mark_roots();
     as_mic_mark_roots();
     as_audio_mark_roots();
+    as_lottie_mark_roots();
     as_fre_mark_ctx_roots();
     if (as_exception_boxed) gc_mark_value(as_exception_v);
     else gc_mark_ptr(as_exception);
@@ -9417,12 +9424,17 @@ static void gc_mark_drain(void) {
 #define ASC_FINAL_SLOTS_INIT 1024
 static void** ASC_final_owner = NULL;
 static void** ASC_final_res = NULL;
-static int*   ASC_final_kind = NULL;   // 0 = SkImage, 1 = SkSurface
+static int*   ASC_final_kind = NULL;   // 0 = SkImage, 1 = SkSurface, 2 = Lottie handle
 static int ASC_final_cap = 0;
 static int ASC_final_used = 0;
 static int ASC_final_released_n = 0;
 static void as_skia_image_delete(void* img);
 static void as_skia_surface_delete(void* s);
+// E2: a Lottie owns a C++ Skottie Animation through an int handle in the glue's
+// table. The handle is registered as (h + 1) cast to void* -- +1 because handle 0
+// is valid and as_final_register ignores a NULL resource. Defined in the Lottie
+// section (both branches) so the finalizer dispatch below is unconditional.
+static void as_lottie_final_free(void* res);
 // Doubling growth. The three columns are realloc'd together; a NULL from realloc
 // leaves the old tables intact, so the only failure mode is "cannot grow", which
 // is reported once and degrades to the old fixed-table behaviour (drop the
@@ -9453,6 +9465,12 @@ static void as_final_register_kind(void* owner, void* res, int kind) {
 }
 static void as_final_register(void* owner, void* res) { as_final_register_kind(owner, res, 0); }
 static void as_final_register_surface(void* owner, void* res) { as_final_register_kind(owner, res, 1); }
+// E2: register a Lottie's glue handle. h is the int the glue returned; +1 keeps
+// handle 0 non-NULL (as_final_register drops a NULL resource). The cast goes
+// through uintptr_t so a 32-bit target does not truncate a pointer-shaped value.
+static void as_final_register_lottie(void* owner, int h) {
+    as_final_register_kind(owner, (void*)(uintptr_t)(h + 1), 2);
+}
 // Release ONE resource of an owner (a rebuild replaces an image): the caller has
 // already deleted it, this only forgets the registration so the owner's death
 // does not delete it a second time.
@@ -9500,7 +9518,9 @@ static void as_final_on_free(void* owner) {
             ASC_final_res[i] = ASC_final_res[ASC_final_used - 1];
             ASC_final_kind[i] = ASC_final_kind[ASC_final_used - 1];
             ASC_final_used--;
-            if (kind == 1) as_skia_surface_delete(res); else as_skia_image_delete(res);
+            if (kind == 1) as_skia_surface_delete(res);
+            else if (kind == 2) as_lottie_final_free(res);
+            else as_skia_image_delete(res);
             ASC_final_released_n++;
         } else {
             i++;
@@ -22406,6 +22426,115 @@ static double as_video_step(int id, void* grctx, double now_ms) { (void)id; (voi
 static void as_video_close(int id) { (void)id; }
 static const char* as_video_error(int id) { (void)id; return ""; }
 #endif
+
+// ---------- flash.display.Lottie (E2, --features lottie) ----------
+// The backend is the Skottie block in vendor/skia_glue.cc, reached through the
+// flat sk_lottie_* ABI below. AIR has no vector-animation player, so this whole
+// channel is an AIR-superset enhancement: without ASC_USE_LOTTIE the AS3 class is
+// not registered at all (symbols.ts gates it) and every entry point here is an
+// honest stub, so a build that does not link Skia stays link-clean.
+//
+// Skottie paints VECTOR ops into the canvas it is handed, so the AS3 face draws
+// straight into the display canvas -- the Shape/Graphics category, not the raster
+// SkImage path Bitmap/Video use. Bouncing through a BitmapData would force CPU
+// rasterization (the bake surface is ALWAYS CPU raster) and lose resolution
+// independence. See docs/zh-cn/lottie.md §3.
+#ifdef ASC_USE_LOTTIE
+extern int sk_lottie_make(const void* json, size_t len, const char* base, char* err, size_t errcap);
+extern void sk_lottie_free(int h);
+extern int sk_lottie_valid(int h);
+extern void sk_lottie_seek_frame(int h, double t);
+extern void sk_lottie_seek_time(int h, double sec);
+extern void sk_lottie_render(int h, void* canvas, double x, double y, double w, double hh);
+extern double sk_lottie_duration(int h);
+extern double sk_lottie_fps(int h);
+extern double sk_lottie_in_point(int h);
+extern double sk_lottie_out_point(int h);
+extern double sk_lottie_width(int h);
+extern double sk_lottie_height(int h);
+extern int sk_lottie_version(int h, char* buf, size_t cap);
+#else
+static int sk_lottie_make(const void* json, size_t len, const char* base, char* err, size_t errcap) {
+    (void)json; (void)len; (void)base;
+    if (err != NULL && errcap > 0)
+        snprintf(err, errcap, "Lottie requires a Skia-linked build with --features lottie (docs/zh-cn/lottie.md)");
+    return -1;
+}
+static void sk_lottie_free(int h) { (void)h; }
+static int sk_lottie_valid(int h) { (void)h; return 0; }
+static void sk_lottie_seek_frame(int h, double t) { (void)h; (void)t; }
+static void sk_lottie_seek_time(int h, double sec) { (void)h; (void)sec; }
+static void sk_lottie_render(int h, void* canvas, double x, double y, double w, double hh) {
+    (void)h; (void)canvas; (void)x; (void)y; (void)w; (void)hh;
+}
+static double sk_lottie_duration(int h) { (void)h; return 0.0; }
+static double sk_lottie_fps(int h) { (void)h; return 0.0; }
+static double sk_lottie_in_point(int h) { (void)h; return 0.0; }
+static double sk_lottie_out_point(int h) { (void)h; return 0.0; }
+static double sk_lottie_width(int h) { (void)h; return 0.0; }
+static double sk_lottie_height(int h) { (void)h; return 0.0; }
+static int sk_lottie_version(int h, char* buf, size_t cap) {
+    (void)h; if (buf != NULL && cap > 0) buf[0] = 0; return 0;
+}
+#endif
+
+// The playing-instance pool. Same shape as the MovieClip pool (as_mcs): the
+// preamble precedes the generated Lottie struct, so an entry stores a raw object
+// pointer plus the advance callback emitted later. Every live entry is a GC root
+// (as_lottie_mark_roots), which is what keeps an animation playing after the app
+// dropped its own reference -- and what makes stop() the point where it becomes
+// collectable again.
+typedef struct {
+    void* obj;
+    void (*on_frame)(void*);
+    int alive;
+} as_lottie_ent;
+
+static as_lottie_ent* as_lotties = NULL;
+static int as_lottie_count = 0;
+static int as_lottie_cap = 0;
+
+static void as_lottie_add(void* obj, void (*on_frame)(void*)) {
+    // Re-registering a playing instance updates the callback in place instead of
+    // growing the pool with a duplicate slot (play() while already playing).
+    for (int i = 0; i < as_lottie_count; i++) {
+        if (as_lotties[i].alive && as_lotties[i].obj == obj) { as_lotties[i].on_frame = on_frame; return; }
+    }
+    if (as_lottie_count == as_lottie_cap) {
+        as_lottie_cap = as_lottie_cap == 0 ? 8 : as_lottie_cap * 2;
+        as_lotties = (as_lottie_ent*)realloc(as_lotties, (size_t)as_lottie_cap * sizeof(as_lottie_ent));
+    }
+    as_lottie_ent* e = &as_lotties[as_lottie_count++];
+    e->obj = obj; e->on_frame = on_frame; e->alive = 1;
+}
+
+static void as_lottie_cancel(void* obj) {
+    for (int i = 0; i < as_lottie_count; i++) {
+        if (as_lotties[i].obj == obj) { as_lotties[i].alive = 0; return; }
+    }
+}
+
+static void as_lottie_mark_roots(void) {
+    for (int i = 0; i < as_lottie_count; i++) {
+        if (as_lotties[i].alive) gc_mark_ptr(as_lotties[i].obj);
+    }
+}
+
+// Frame-boundary advance. The callback only mutates the instance's own fields and
+// seeks the glue, so in-place iteration is safe (same argument as as_mc_tick).
+static void as_lottie_tick(void) {
+    for (int i = 0; i < as_lottie_count; i++) {
+        as_lottie_ent* e = &as_lotties[i];
+        if (e->alive) e->on_frame(e->obj);
+    }
+}
+
+// Finalizer kind 2: release the glue handle when the owner is collected. The
+// resource was registered as (h + 1); see as_final_register_lottie.
+static void as_lottie_final_free(void* res) {
+    int h = (int)(uintptr_t)res - 1;
+    if (h >= 0) sk_lottie_free(h);
+}
 
 // ---------- flash.data engine ABI (SQLite) ----------
 // The AS3 flash.data layer (SQLConnection/SQLStatement/SQLResult) is emitted for

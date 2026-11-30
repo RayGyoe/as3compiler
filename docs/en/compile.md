@@ -369,7 +369,9 @@ as-aot app.as --air-app app.xml --features none     # clear (see below: this cle
 | `formats` | `ASC_ALLOW_EXTRA_FORMATS=1` | `native` / `wasm` | extra image formats WebP / BMP / ICO (AIR reports `#2124` for them, hence **denied by default** — see §3.4.3.1) |
 | `raw` | `ASC_ALLOW_RAW_FORMATS=1` | `native` only | camera RAW / DNG (denied by default — see §3.4.3.1; the web-side Skia has no piex/dng_sdk archive, so it errors when the target is unsupported) |
 | `tray` | `ASC_USE_TRAY=1` | `native` only, **and the host must be macOS** | `SystemTrayIcon` behind a real `NSStatusItem` (see §3.4.5). AIR on macOS has no system tray at all (`supportsSystemTrayIcon=false`, `#2012`), hence off by default |
-| `native-shader` | `ASC_USE_NATIVE_SHADER=1` | `native` only | Registers `flash.display3D.Context3DNative` / `NativeProgram3D` (author GLSL ES 3.00 → glslang + SPIRV-Cross → MSL) and links the 14 static archives under `vendor/shader`. AIR only has the AGAL register language, hence off by default — **those two classes do not exist in a default build**, and `getDefinitionByName` throws `#1065` exactly as `adl` does. See [`native-shader.md`](native-shader.md) |
+| `native-shader` | `ASC_USE_NATIVE_SHADER=1` | `native` + `wasm` | Registers `flash.display3D.Context3DNative` / `NativeProgram3D`. The native side cross-compiles the author's GLSL ES 3.00 → glslang + SPIRV-Cross → MSL and links the 14 static archives under `vendor/shader`; **the wasm side is a passthrough** — the same ES 3.00 text goes straight to WebGL2 for compilation and driver reflection, so neither `shader_compiler.cc` nor those two archives are built. AIR only has the AGAL register language, hence off by default — **those two classes do not exist in a default build**, and `getDefinitionByName` throws `#1065` exactly as `adl` does. See [`native-shader.md`](native-shader.md) |
+| `yuv420` | `ASC_USE_YUV420=1` | `native` + `wasm` | `BitmapData.setYuv420(rect, inputByteArray)`: store compact I420 planar YUV and render it as a GPU texture (BT.601 video range). AIR's `BitmapData` has no such member, hence off by default — **with it off the symbol surface is byte-for-byte AIR**. GPU backends (Metal / D3D12 / WGL / WebGL2) render directly; the CPU backend keeps the method but **renders black with one warning** (loud, not silent). See [`yuv-direct-render.md`](yuv-direct-render.md) |
+| `lottie` | `ASC_USE_LOTTIE=1` | `native` + `wasm` | Registers `flash.display.Lottie`: a Skottie-backed Bodymovin JSON vector-animation player. AIR has no vector-animation player, hence off by default — **with it off the class does not exist at all** (whole-class gate, same as `native-shader`). Vector ops are **painted straight into the display canvas**, with no BitmapData detour; embedded base64 image assets and text layers are supported. The web arm needs an injected font (`font-urls`) and gates its three archives on this switch. See [`lottie.md`](lottie.md) |
 
 This table is the **complete** list of named enhancement switches: `--features` only registers "AIR-superset
 capabilities" — off by default, and turning one on changes what the artifact means. The window GPU backend is
@@ -389,11 +391,13 @@ Rules (all three exist to **not be silent**, AGENTS.md §1.5):
 - **All off by default**: when not enabled the artifact is **byte-for-byte identical** to before and
   isomorphic with `adl`. When enabled it prints a line
   `== enhancements: svg (-D ASC_USE_SVG=1) ==` and states in the hint that it is an AIR superset.
-- **An unknown name errors**, not silently ignored: `--features lottie` reports
-  `unknown feature 'lottie' (known: formats, native-shader, raw, svg, tray)` and exits **before generating any code** (only
+- **An unknown name errors**, not silently ignored: `--features sgg` reports
+  `unknown feature 'sgg' (known: formats, lottie, native-shader, raw, svg, tray, yuv420)` and exits **before generating any code** (only
   capabilities already implemented in the manifest are registered; a registered-but-unimplemented switch
   would give the user something that "looks enabled but was never compiled in"). `--features none` cannot be
-  combined with other names.
+  combined with other names. **Planned but not yet registered names** (`ffi`) are rejected as
+  unknown too — see [`ffi.md`](ffi.md); when it lands it must add a row to the table above
+  **at the same time**.
 - **An unsupported target errors**: `--target wasm --features svg` directly reports
   `feature 'svg' is not available with --target wasm`, rather than leaving `undefined symbol: sk_svg_*` to the
   linker.

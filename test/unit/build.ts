@@ -526,12 +526,15 @@ function checkFeatures(): string[] {
   })());
   // A feature nobody implemented must fail loudly. Listing it and doing nothing
   // would hand the user a switch that reports success and changes no artifact.
+  // The example is a TYPO (`sgg`), not a planned-but-unbuilt name: stage 472
+  // implemented `lottie`, which this pin used to name as the unknown example --
+  // a planned name is a landmine here exactly as it was in compile.md's prose.
   check('an unknown feature throws and names the known ones', (() => {
-    try { validateFeatures(['lottie'], 'native'); return false; }
-    catch (e) { return String(e).includes("unknown feature 'lottie'") && String(e).includes(knownFeatures().join(', ')); }
+    try { validateFeatures(['sgg'], 'native'); return false; }
+    catch (e) { return String(e).includes("unknown feature 'sgg'") && String(e).includes(knownFeatures().join(', ')); }
   })());
   check('only implemented channels are offered as features',
-    knownFeatures().join(',') === 'formats,native-shader,raw,svg,tray,yuv420');
+    knownFeatures().join(',') === 'formats,lottie,native-shader,raw,svg,tray,yuv420');
 
   // (3b-bis) E6 / 阶段三百五十三: `native-shader`. Two claims, both about the DEFAULT
   // direction -- the switch is opt-in, and it is native-only because the archives it
@@ -710,7 +713,7 @@ function checkFeatures(): string[] {
   check('a cleared build is macro-free again',
     !String(runAir().__out).includes('ASC_USE_SVG=1'));
   check('an unknown feature fails the build (nonzero exit)',
-    runAir('--features', 'lottie').__failed === true);
+    runAir('--features', 'sgg').__failed === true);
 
   // (3d) E20 / 阶段三百七十四: `yuv420` — BitmapData.setYuv420(rect, bytes) and
   // the GPU direct-render path behind it. The default/isomorphic claim is the same

@@ -7439,6 +7439,81 @@ export class SymbolTable {
       isFinal: false,
       implements: [],
     });
+    // ---- flash.display.Lottie (E2, --features lottie) ----
+    //
+    // AIR has no vector-animation player at all, so this class is an AIR-superset
+    // enhancement and is registered ONLY when the feature is on -- the same
+    // whole-class gate as Context3DNative below. With it off the name does not
+    // exist, so `new Lottie()` is an ordinary unknown-type compile error and
+    // getDefinitionByName answers exactly as adl does.
+    //
+    // Frame units deliberately DIFFER from MovieClip: Skottie's seekFrame takes a
+    // 0-based FRACTIONAL frame index (0.5 = halfway between the first two frames,
+    // which is meaningful interpolation, not a rounding artifact). MovieClip's
+    // 1-based int would erase that. AIR has no Lottie whose convention could be
+    // copied, so the upstream unit is the honest choice -- and the difference is
+    // documented (docs/zh-cn/lottie.md §4.2) because a MovieClip migrant would
+    // otherwise be off by one frame.
+    if (this.hasFeature('lottie')) {
+      const lm = (ret: CType, params: Param[]): MethodInfo => ({
+        returnType: ret, params, owner: 'Lottie', visibility: 'public',
+        isStatic: false, isFinal: false, isGetter: false, isSetter: false,
+      });
+      const lg = (ret: CType): MethodInfo => ({
+        returnType: ret, params: [], owner: 'Lottie', visibility: 'public',
+        isStatic: false, isFinal: false, isGetter: true, isSetter: false,
+      });
+      const lp = (name: string, type: string, def: Expr | null = null): Param => ({
+        name, type, defaultValue: def, isRest: false,
+      });
+      const lf = (type: CType, vis: 'public' | 'private', init: Expr | null = null): FieldInfo => ({
+        type, init, visibility: vis, owner: 'Lottie', isStatic: false, isConst: false,
+      });
+      const num: CType = { kind: 'number' };
+      this.classMap.set('Lottie', {
+        fields: new Map([
+          ['loop', lf({ kind: 'bool' }, 'public', { kind: 'Bool', value: true })],
+          // The glue's int handle, exactly like NetStream._ns_hv: a C++ Animation
+          // must never reach AS3 as a pointer, or the GC would try to trace it.
+          // -1 means "nothing loaded".
+          ['_h', lf({ kind: 'int' }, 'private')],
+          ['_playing', lf({ kind: 'bool' }, 'private')],
+          ['_frame', lf(num, 'private')],
+          ['_last_ms', lf(num, 'private')],
+        ]),
+        methods: new Map([
+          // source is String (JSON text) or ByteArray (UTF-8 bytes) -- typed *
+          // because those are two different runtime kinds, not one Object subclass.
+          // basePath resolves the relative image/font paths the JSON carries; null
+          // means the application directory.
+          ['load', lm({ kind: 'void' }, [lp('source', 'any'), lp('basePath', 'String', { kind: 'Null' })])],
+          ['play', lm({ kind: 'void' }, [])],
+          ['stop', lm({ kind: 'void' }, [])],
+          ['gotoAndPlay', lm({ kind: 'void' }, [lp('frame', 'Number')])],
+          ['gotoAndStop', lm({ kind: 'void' }, [lp('frame', 'Number')])],
+          ['seekFrame', lm({ kind: 'void' }, [lp('t', 'Number')])],
+          ['seekTime', lm({ kind: 'void' }, [lp('seconds', 'Number')])],
+          ['dispose', lm({ kind: 'void' }, [])],
+        ]),
+        staticFields: new Map(),
+        staticMethods: new Map(),
+        getters: new Map([
+          ['duration', lg(num)],          // seconds (upstream unit)
+          ['fps', lg(num)],
+          ['totalFrames', lg(num)],
+          ['currentFrame', lg(num)],      // 0-based, fractional
+          ['playing', lg({ kind: 'bool' })],
+          ['animationWidth', lg(num)],    // intrinsic size(), NOT the scaled width
+          ['animationHeight', lg(num)],
+          ['version', lg({ kind: 'string' })],
+        ]),
+        setters: new Map(),
+        constructor: { params: [lp('source', 'any', { kind: 'Null' })] },
+        superClass: 'DisplayObject',
+        isFinal: false,
+        implements: [],
+      });
+    }
     // flash.xml.Namespace: E4X namespace objects are transparent in the AOT
     // translation (`ns::member` qualifiers are dropped), so Namespace is modeled
     // as a bare Object subclass whose value is never meaningfully read.

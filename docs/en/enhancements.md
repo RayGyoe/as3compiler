@@ -78,8 +78,8 @@ macro directly:
 
 **Only channels that are truly implemented end-to-end are registered as names.** Registering an unimplemented
 switch is worse than not providing one — it gives the user something that "looks enabled but is not actually
-compiled in". So six are currently registered: `svg` (E1), `formats` (E3), `raw` (E4), `native-shader` (E6), `tray` (E19), `yuv420` (E20); E2
-(Lottie) will be registered once implemented. The table below lists the currently effective names and macros (`--help` and the
+compiled in". So seven are currently registered: `svg` (E1), `formats` (E3), `raw` (E4), `native-shader` (E6), `tray` (E19), `yuv420` (E20), `lottie` (E2, stage 472).
+The table below lists the currently effective names and macros (`--help` and the
 error text both list them):
 
 | Name | Macro | Available compile targets | Channel opened |
@@ -90,6 +90,7 @@ error text both list them):
 | `native-shader` | `ASC_USE_NATIVE_SHADER=1` | native / wasm | E6: GLSL ES 3.00 raw shader passthrough (native cross-compiles MSL/HLSL, wasm hands it to WebGL2 verbatim) |
 | `tray` | `ASC_USE_TRAY=1` | native (**and the host must be macOS**) | E19: `SystemTrayIcon` behind a real `NSStatusItem` (AIR has no system tray on macOS at all) |
 | `yuv420` | `ASC_USE_YUV420=1` | native / wasm | E20: `BitmapData.setYuv420` YUV direct render (GPU texture direct render, CPU warns + black) |
+| `lottie` | `ASC_USE_LOTTIE=1` | native / wasm | E2: `flash.display.Lottie` Skottie vector animation (vector ops painted straight into the display canvas; the class does not exist in a default build) |
 
 **The window GPU backend is not an enhancement and is not in this table**: `--gpu-backend`
 ([`compile.md`](compile.md) §3.4.6) changes *which native API draws the same semantics*; it changes no API
@@ -132,7 +133,8 @@ be `Error #2124: Loaded file is an unknown type.`, so "supporting SVG" is an enh
 
 ## 3. Enhancement backlog
 
-> **9 items completed**: E1 SVG (native half), E3 multi-format decoding, E4 RAW/DNG (native half), E9 64-bit
+> **10 items completed**: E1 SVG (native half), E2 Lottie vector animation (both ends, opt-in `--features lottie`),
+> E3 multi-format decoding, E4 RAW/DNG (native half), E9 64-bit
 > integers, E13 LTO/PGO, E16 refresh-rate query, E18 exit-with-status (`System.exit`), E19 the macOS menu-bar
 > status item (`SystemTrayIcon`), E20 `BitmapData.setYuv420` YUV direct render (opt-in `--features yuv420`).
 >
@@ -156,7 +158,7 @@ be `Error #2124: Loaded file is an unknown type.`, so "supporting SVG" is an enh
 | # | Enhancement | AIR status | Our status | Target ends | Cost |
 |---|--------|---------|-----------|--------|------|
 | E1 | **SVG runtime decoding** (`Loader.load("*.svg")` → `Bitmap`) | ✗ never supported (measured `#2124`) | ✅ **native implemented (opt-in)**: with `--features svg` (= `ASC_USE_SVG=1`) all four decode entry points support it; web has no svg/sksg/expat libraries and is **not supported** | native done / web needs rebuild | native **done** |
-| E2 | **Lottie vector animation** (Skottie playing `.json`) | ✗ no counterpart | native: `libskottie.a` already built + linked, missing player API | native ready / web needs rebuild | medium |
+| E2 | **Lottie vector animation** (Skottie playing `.json`) | ✗ no counterpart | ✅ **implemented on both ends, opt-in** (`--features lottie`): `flash.display.Lottie`, vector ops painted straight into the display canvas; native zero link-layer change, web's Skia rebuilt this stage to add the three archives | both | **done (stage 472)** |
 | E3 | **Multi-format image decoding** (WebP / BMP / ICO) | partial: only JPG / PNG / GIF (measured: `adl 51.4.1` reports `#2124` for BMP/WebP/ICO) | ✅ **implemented, opt-in named switch `--features formats`**: the default build **reports `#2124` just like AIR**; once the switch is on, both ends measured to **decode correctly** (see §4.3); `QOI` is **not** included (no `SkQoiCodec` compiled in) | both ends | **done (default-refuse + switch)** |
 | E4 | **Camera RAW / DNG decoding** | ✗ (measured: `adl 51.4.1` reports `#2124` for `.dng`; `BitmapData.loadFile` **does not even exist**, `#1069`) | ✅ **implemented, opt-in named switch `--features raw`**: the default build reports `#2124` just like AIR; once the switch is on, all four native decode entry points decode DNG 600×338 (see §4.5); the web-side wasm Skia has **no** piex/dng_sdk archives (measured `nm`: 0 `SkRawDecoder` symbols) ⇒ the switch is **pre-rejected** on wasm, naming the missing archive | native done / web isomorphic to AIR | **done (default-refuse + switch)** |
 | E5 | **Vector graphics straight to screen** (`Shape` via `SkPath`, infinite resolution) | ✗ (`BitmapData` is bitmap-only) | Skia is already there, the AS3 surface is missing | both ends | medium |
@@ -273,13 +275,34 @@ examples entry in the regression suite runs on a **bare manifest (pure-C mode)**
 `temp/codec-probe/svg-probe.as` (evidence) + `test.ts`'s `[svg]` 8 structural nails (including 4 reverse-control
 mutations, all caught).
 
-### 4.2 E2 — Lottie vector animation
+### 4.2 E2 — Lottie vector animation — ✅ **done (stage 472, opt-in `--features lottie`)**
 
-AIR has no counterpart at all (there is no vector-animation player in `flash.display`). Skia's Skottie
-(`libskottie.a` + `libskresources.a`) is already built on native and already in the link table; all that is
-missing is an AS3 surface (e.g. a `LottieSprite extends DisplayObject`, or making `Loader.load("*.json")`
-recognize Lottie). Likewise an "beyond AIR" enhancement, and likewise with a native / web asymmetry (web needs
-a rebuild).
+AIR has no counterpart at all (there is no vector-animation player in `flash.display`).
+`flash.display.Lottie` is implemented and verified on real hardware on **both native and web**
+(`examples/lottie.as` passes 36 assertions; the web arm passes the same 36/36 in a browser).
+
+- **native: zero link-layer change** — `src/air-app.ts:745–746`'s `linkLibs` already carried
+  `skottie`/`sksg`/`skresources`.
+- **web: this stage rebuilt the wasm Skia** (`skia_enable_skottie=true`, 1637/1637 steps, exit=0); the
+  three archives are vendored into `vendor/skia/lib/wasm/` and **gated on the feature** (a wasm payload
+  is downloaded, so it must not sit in every default build).
+
+**The full account, the measured record and the four implementation traps are in [`lottie.md`](lottie.md).**
+Two key decisions:
+
+- **Presentation paints vector ops straight into the display canvas, with no `BitmapData` detour.**
+  Lottie is vector content; its category is `Shape` (`as_graphics_paint`), not `Bitmap`/`Video` (raster
+  SkImage). A BitmapData layer would force CPU rasterization (`runtime.ts:12384` states the bake surface
+  is always CPU raster) and throw away resolution independence. Users who want pixels use the existing
+  `BitmapData.draw(lottie)` at zero extra code.
+- **The `Loader.load("*.json")` route does not work**: `Loader` produces a static `Bitmap` and cannot
+  hold per-frame advance. A new display-object class is therefore unavoidable (whole-class gate, after
+  `Context3DNative`) — which is also why it **costs an order of magnitude more than SVG (E1)**: SVG rode
+  the existing `Loader → Bitmap` surface and changed neither `symbols.ts` nor `emit.ts`.
+
+**The acceptance baseline is not `adl`** (AIR has no oracle) but **Skottie's own reference rendering**,
+reconciled frame by frame. The text bbox is byte-identical on both ends; coverage pixels are 263 native
+vs 259 web (FreeType vs CoreText anti-aliasing, a measured ±6 tolerance).
 
 ### 4.3 E3 — Multi-format image decoding — ✅ **done (default-refuse + `--features formats`)**
 
@@ -420,6 +443,13 @@ This is the dividend **unique** to "generating C directly": the output is in the
 host program, so a metadata declaration + a generated `extern` declaration suffices to call directly. A
 bytecode interpreter (including AIR) structurally cannot do this. A typical enhancement, but **only holds on
 native** (web is sandbox-limited and must explicitly report "this backend does not support FFI" per §1.2c).
+
+**The detailed design plan is [`ffi.md`](ffi.md)** (status: not scheduled / zero implementation): three
+measured `mxmlc 51.4.1` probes, the **three-way routing** against ANE/FRE and manifest linking, the
+proposed contract (including structs / callbacks / varargs), the hard constraints imposed by
+header-free and C99, the safety boundaries that cannot be backstopped, four milestones and the
+to-be-measured list. **This document does not copy that contract**; it keeps only the criterion and the
+positioning.
 
 ### 4.7 E9 — 64-bit integers `int64` / `uint64` — ✅ **done (opt-in)**
 

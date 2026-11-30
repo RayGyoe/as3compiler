@@ -354,6 +354,8 @@ as-aot app.as --air-app app.xml --features none     # 清空（见下：会把�
 | `raw` | `ASC_ALLOW_RAW_FORMATS=1` | 仅 `native` | 相机 RAW / DNG（默认拒绝——见 §3.4.3.1；web 侧 Skia 无 piex/dng_sdk 归档，故目标不支持时就报错） |
 | `tray` | `ASC_USE_TRAY=1` | 仅 `native`，**且宿主须为 macOS** | `SystemTrayIcon` 背后是真 `NSStatusItem`（见 §3.4.5）。AIR 在 macOS 上根本没有托盘（`supportsSystemTrayIcon=false`、`#2012`），故默认关闭 |
 | `native-shader` | `ASC_USE_NATIVE_SHADER=1` | `native` + `wasm` | 注册 `flash.display3D.Context3DNative` / `NativeProgram3D`。native 侧走作者 GLSL ES 3.00 → glslang + SPIRV-Cross → MSL 并链上 `vendor/shader` 的 14 个静态库；**wasm 侧是直通**：同一份 ES 3.00 直接交给 WebGL2 编译、驱动反射，不编 `shader_compiler.cc` 也不链那两个库。AIR 只有 AGAL 寄存器语言，故默认关闭——**默认构建里这两个类不存在**，`getDefinitionByName` 与 `adl` 同形抛 `#1065`。见 [`native-shader.md`](native-shader.md) |
+| `yuv420` | `ASC_USE_YUV420=1` | `native` + `wasm` | `BitmapData.setYuv420(rect, inputByteArray)`：存紧凑 I420 平面 YUV 并当 GPU 纹理直渲（BT.601 video range）。AIR 的 `BitmapData` 无此成员，故默认关闭——**不开时符号面与 AIR 逐字同构**。GPU 后端（Metal / D3D12 / WGL / WebGL2）直渲；CPU 后端保留方法但**渲染黑色并警告一次**（响亮，不静默）。见 [`yuv-direct-render.md`](yuv-direct-render.md) |
+| `lottie` | `ASC_USE_LOTTIE=1` | `native` + `wasm` | 注册 `flash.display.Lottie`：Skottie 驱动的 Bodymovin JSON 矢量动画播放器。AIR 无矢量动画播放器，故默认关闭——**不开时这个类根本不存在**（整类闸门，同 `native-shader`）。矢量指令**直接 paint 进显示 canvas**，不经 BitmapData 中转；支持内嵌 base64 图片资产与文字层。web 侧需注入字体（`font-urls`）且三个归档按本开关 gated。见 [`lottie.md`](lottie.md) |
 
 这张表是**全部**的具名增强开关：`--features` 只登记「AIR 超集能力」——默认关、开后改变产物语义。
 窗口 GPU 后端**不在**表里：`--features gl` 会按未知名字报错。后端是**独立开关** `--gpu-backend`
@@ -370,9 +372,11 @@ as-aot app.as --air-app app.xml --features none     # 清空（见下：会把�
 
 - **默认全关**：不开时产物与以前**逐字节相同**，与 `adl` 同构。开了会打印一行
   `== enhancements: svg (-D ASC_USE_SVG=1) ==`，并在提示里写明它是 AIR 超集。
-- **未知名字报错**，不静默忽略：`--features lottie` 会报 `unknown feature 'lottie' (known: formats, native-shader, raw, svg, tray)`
+- **未知名字报错**，不静默忽略：`--features sgg` 会报 `unknown feature 'sgg' (known: formats, lottie, native-shader, raw, svg, tray, yuv420)`
   并在**生成任何代码之前**退出（清单里也已实现的能力才会被登记，登记了却没实现的开关
   等于给用户一个「看着开了、实际没编进去」的东西）。`--features none` 不能与其它名字同用。
+  **规划中但尚未登记的名字**（`ffi`）同样按未知名字报错——见 [`ffi.md`](ffi.md)；
+  它实装时必须**同时**往上面那张表加行。
 - **目标不支持就报错**：`--target wasm --features svg` 直接报
   `feature 'svg' is not available with --target wasm`，而不是把 `undefined symbol: sk_svg_*` 留给链接器。
   `native` 编的是**本机**可执行文件，所以宿主相关的通道还能再收紧一层：`--features tray` 在非 macOS 宿主上

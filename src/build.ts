@@ -1253,6 +1253,22 @@ const FEATURES: Readonly<Record<string, {
     targets: ['native', 'wasm'],
     why: '',
   },
+  // `lottie` (E2): flash.display.Lottie -- a Bodymovin JSON vector-animation
+  // player backed by Skottie. AIR has no vector-animation player at all, so the
+  // class is an AIR-superset enhancement: without the macro it is NOT REGISTERED
+  // (same whole-class gate as Context3DNative), keeping a default build's symbol
+  // surface byte-for-byte AIR.
+  //
+  // BOTH targets. The archives (skottie/sksg/skresources) were already built and
+  // linked on native; stage 472 rebuilt the wasm Skia with skia_enable_skottie=true
+  // and vendored the three archives, so the web arm links them too. Skottie emits
+  // Skia VECTOR draw ops, so the same code path paints into a Ganesh/WebGL2 canvas
+  // on web and a Metal/CPU canvas on native -- no backend-specific translation.
+  'lottie': {
+    macro: 'ASC_USE_LOTTIE=1',
+    targets: ['native', 'wasm'],
+    why: '',
+  },
 };
 
 // Resolve feature names to their macros, failing loudly on anything unknown.
@@ -1349,6 +1365,25 @@ export function effectiveDefines(cfg: BuildConfig): string[] {
   // cache is cold or warm -- a no-warning test pin must not depend on cache state.
   if (process.platform === 'win32' && cfg.target === 'native' && !defs.includes('_CRT_SECURE_NO_WARNINGS')) {
     defs.push('_CRT_SECURE_NO_WARNINGS');
+  }
+  // Skia's debug/release configuration MUST match the vendored archives. Every
+  // archive under vendor/skia/lib is built with is_official_build=true, which
+  // defines SK_RELEASE. Skia's headers pick SK_DEBUG by DEFAULT when neither
+  // SK_DEBUG nor SK_RELEASE nor NDEBUG is set (SkLoadUserConfig.h), so a glue TU
+  // compiled without this define disagrees with the archives about whether
+  // SkRefCntBase::internal_dispose() restores the refcount to 1 before deleting.
+  // That function is an inline VIRTUAL: the linker keeps ONE copy across the
+  // archive/TU boundary, so the release version (no restore) can win while the
+  // glue's own destructor still asserts refcount == 1 -- an ODR violation that
+  // aborts with "assertf(this->getRefCnt() == 1): fRefCnt was 0".
+  //
+  // Latent until stage 472: the existing glue only ever called Skia factories, so
+  // no glue-defined SkRefCnt subclass was ever destroyed. Lottie's custom
+  // ResourceProvider (E2 M2) is the first one, and it aborted on the first load.
+  // Aligning the whole build is the fix, not suppressing the assert.
+  const linksSkia = defs.includes('ASC_USE_SKIA=1') || cfg.linkLibs.includes('skia');
+  if (linksSkia && !defs.includes('SK_RELEASE') && !defs.includes('SK_RELEASE=1')) {
+    defs.push('SK_RELEASE=1');
   }
   return defs;
 }

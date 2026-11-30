@@ -1,0 +1,177 @@
+// Unit checks: E2 Lottie vector animation (--features lottie, 阶段四百七十二).
+//
+// examples/lottie.as pins the RUNTIME half against Skottie's own reference rendering
+// (AIR has no vector-animation player, so there is no adl oracle). What an example
+// cannot assert is the GATE and the wiring that only breaks at link time or as silent
+// memory corruption:
+//
+//   * a default build must not have the class at all (that absence is what keeps the
+//     symbol surface AIR-identical, enhancements.md §1.2d);
+//   * the glue must seek frame 0 at construction -- Skottie.h:213 says render() before
+//     any seek() is UNDEFINED BEHAVIOUR, and the symptom is garbage/crash, not an error;
+//   * the deprecated normalized seek() must not be used;
+//   * the playing-instance pool must be a GC root set, and the glue handle must be
+//     finalized when the owner dies (otherwise every dropped animation leaks a C++
+//     scene graph);
+//   * the ByteArray test must walk the SUPER CHAIN: an [Embed] binary asset is a class
+//     that EXTENDS ByteArray, so an exact vtable compare rejects every embedded JSON
+//     (this was a real failure during implementation);
+//   * SK_RELEASE must be aligned with the vendored archives -- the inline virtual
+//     SkRefCntBase::internal_dispose() is emitted in both the archive and the glue TU,
+//     and a SK_DEBUG/SK_RELEASE disagreement aborts with "fRefCnt was 0" (also real).
+//
+//   node --test --test-name-pattern='lottie/' test/unit/*.ts
+
+import { join } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { parse } from '../../src/parser.ts';
+import { generateC } from '../../src/codegen.ts';
+import { RUNTIME_PREAMBLE } from '../../src/runtime.ts';
+import { knownFeatures, validateFeatures, effectiveDefines, defaultBuildConfig } from '../../src/build.ts';
+import { registerGroup, root, readNorm } from '../harness.ts';
+
+const SRC = `
+package {
+  import flash.display.Lottie;
+  public class Probe {
+    public function Probe() { var lt:Lottie = new Lottie(); lt.play(); }
+  }
+}
+`;
+
+export function checkLottie(): string[] {
+  const fails: string[] = [];
+  let n = 0;
+  const ok = (cond: boolean, label: string): void => {
+    n++;
+    if (cond) { console.log(`PASS  [lottie] ${label}`); } else { fails.push(label); console.log(`FAIL  [lottie] ${label}`); }
+  };
+
+  const glue = readNorm(join(root, 'vendor', 'skia_glue.cc'));
+  const emitSrc = readNorm(join(root, 'src', 'emit.ts'));
+  const symbolsSrc = readNorm(join(root, 'src', 'symbols.ts'));
+  const airSrc = readNorm(join(root, 'src', 'air-app.ts'));
+  // Assert on what the emitter WRITES OUT, not on comments quoting both forms.
+  const emitted = [...emitSrc.matchAll(/this\.line\('((?:[^'\\]|\\.)*)'\)/g)].map((m) => m[1]).join('\n');
+
+  // ---- the gate exists and is spelled the same everywhere ----
+  ok(knownFeatures().includes('lottie'), 'lottie must be a known feature');
+  validateFeatures(['lottie'], 'native');   // must not throw
+  validateFeatures(['lottie'], 'wasm');     // stage 472 rebuilt the wasm Skia with skottie
+
+  // ---- default build: the class does not exist ----
+  let threw = false;
+  try { generateC(parse(SRC), [], [], undefined, [], undefined, undefined, [], []); } catch (e) {
+    threw = true;
+    const msg = String((e as Error).message ?? e);
+    ok(/Lottie/.test(msg), `default-build error must name the class, got: ${msg}`);
+  }
+  ok(threw, 'a default build must refuse a reference to Lottie');
+
+  // ---- feature on: the class and its bodies are emitted ----
+  const on = generateC(parse(SRC), [], [], undefined, [], undefined, undefined, [], ['lottie']).c;
+  ok(on.includes('Lottie_vt'), 'the vtable must be emitted with the feature on');
+  ok(on.includes('Lottie_play'), 'play body must be emitted with the feature on');
+  ok(on.includes('as_lottie_tick()'), 'the frame boundary must advance playing animations');
+  ok(on.includes('sk_lottie_render'), 'the render dispatch must paint through the glue');
+
+  // ---- and a default build names none of it ----
+  const plainSrc = SRC.replace(/import[^\n]*\n/, '').replace(/var lt:Lottie = new Lottie\(\); lt\.play\(\);/, 'var n:int = 0;');
+  const plain = generateC(parse(plainSrc), [], [], undefined, [], undefined, undefined, [], []).c;
+  ok(!plain.includes('Lottie_vt'), 'a default build must not emit a Lottie vtable');
+  ok(!plain.includes('as_lottie_tick()'), 'a default build must not call the Lottie tick');
+  // The seam's STUB branch is unconditional by design (a Skia-less build stays
+  // link-clean), so the name sk_lottie_render does appear -- what must NOT appear is
+  // a render-dispatch branch reaching it.
+  ok(!plain.includes('as_is(o, &Lottie_vt)'), 'a default build must not have a Lottie render branch');
+
+  // ---- the whole-class gate is the symbols.ts shape, not a member gate ----
+  ok(/hasFeature\('lottie'\)/.test(symbolsSrc), 'symbols.ts must gate the class on hasFeature(lottie)');
+  ok(/classMap\.set\('Lottie'/.test(symbolsSrc), 'the class must be registered as Lottie');
+  ok(/superClass: 'DisplayObject'[\s\S]{0,400}implements: \[\][\s\S]{0,80}\}\);\s*\}/.test(symbolsSrc) ||
+     /classMap\.set\('Lottie'[\s\S]*?superClass: 'DisplayObject'/.test(symbolsSrc),
+    'Lottie must extend DisplayObject (it is a display-list citizen, not a BitmapData wrapper)');
+
+  // ---- upstream red line: seek before render ----
+  const makeIdx = glue.indexOf('int sk_lottie_make(');
+  ok(makeIdx > 0, 'sk_lottie_make must exist');
+  const makeBody = glue.slice(makeIdx, glue.indexOf('\nint sk_lottie_valid', makeIdx));
+  const seekIdx = makeBody.indexOf('anim->seekFrame(0)');
+  const storeIdx = makeBody.indexOf('g_lottie_anim.push_back');
+  ok(seekIdx > 0, 'construction MUST seek frame 0 (Skottie.h:213: render before seek is UB)');
+  ok(seekIdx < storeIdx, 'the initial seek must happen before the handle is handed out');
+  // The deprecated normalized seek() is explicitly not used.
+  ok(!/anim->seek\(/.test(glue), 'the deprecated normalized seek() must not be used');
+  ok(/a->seekFrame\(t\)/.test(glue), 'seekFrame must be the frame-index entry point');
+  ok(/a->seekFrameTime\(sec\)/.test(glue), 'seekFrameTime must be the seconds entry point');
+
+  // ---- the seam has both branches, so a Skia-less build stays link-clean ----
+  ok(RUNTIME_PREAMBLE.includes('#ifdef ASC_USE_LOTTIE'), 'the seam must be gated on ASC_USE_LOTTIE');
+  ok(RUNTIME_PREAMBLE.includes('extern int sk_lottie_make('), 'the backend branch must declare the glue');
+  const stubIdx = RUNTIME_PREAMBLE.indexOf('static int sk_lottie_make(');
+  ok(stubIdx > 0, 'the stub branch must define sk_lottie_make (link-clean without Skia)');
+  ok(/Lottie requires a Skia-linked build/.test(RUNTIME_PREAMBLE), 'the stub must report loudly, not return an empty animation');
+
+  // ---- GC: the playing pool is a root set, the handle is finalized ----
+  ok(RUNTIME_PREAMBLE.includes('static void as_lottie_mark_roots(void);'), 'the root walk must be forward-declared');
+  const rootsIdx = RUNTIME_PREAMBLE.indexOf('static void gc_mark_internal_roots(void) {');
+  const rootsBody = RUNTIME_PREAMBLE.slice(rootsIdx, rootsIdx + 1600);
+  ok(rootsBody.includes('as_lottie_mark_roots();'), 'gc_mark_internal_roots must walk the Lottie pool');
+  ok(/ASC_final_kind\[i\] = ASC_final_kind\[ASC_final_used - 1\]/.test(RUNTIME_PREAMBLE), 'finalizer table intact');
+  ok(/else if \(kind == 2\) as_lottie_final_free\(res\);/.test(RUNTIME_PREAMBLE), 'finalizer kind 2 must release the glue handle');
+  ok(/as_final_register_kind\(owner, \(void\*\)\(uintptr_t\)\(h \+ 1\), 2\)/.test(RUNTIME_PREAMBLE),
+    'the handle must be registered as h+1 (handle 0 is valid and a NULL resource is dropped)');
+  ok(/int h = \(int\)\(uintptr_t\)res - 1;/.test(RUNTIME_PREAMBLE), 'the finalizer must decode h+1 back');
+  // dispose must not double-free: it asks as_final_release first.
+  ok(/if \(as_final_release\(o, \(void\*\)\(uintptr_t\)\(o->_h \+ 1\)\)\) sk_lottie_free/.test(emitted),
+    'dispose must release the registration before freeing (double-free guard)');
+
+  // ---- the ByteArray test walks the super chain ([Embed] assets extend ByteArray) ----
+  ok(/as_v_is_inst\(source, \(void\*\)&ByteArray_vt\)/.test(emitted),
+    'load must accept ByteArray SUBCLASSES (an exact vtable compare rejects every [Embed] JSON)');
+  ok(!/\*\(void\*\*\)source\.ptr == \(void\*\)&ByteArray_vt/.test(emitted),
+    'the exact-vtable ByteArray compare must not come back');
+
+  // ---- render/bounds dispatch is feature-gated in the emitter ----
+  const gateCount = (emitSrc.match(/this\.symbols\.features\.includes\('lottie'\)/g) ?? []).length;
+  ok(gateCount >= 5, `every Lottie emission site must be gated (found ${gateCount}, need 5: bodies, tick, bounds_walk, render_bounds, render dispatch)`);
+  ok(/as_is\(o, &Lottie_vt\)/.test(emitted), 'as_render_object_content must have a Lottie branch');
+  ok(/as_is\(\(void\*\)o, &Lottie_vt\)/.test(emitted), 'as_bounds_walk must have a Lottie branch');
+
+  // ---- vector, not raster: the render branch must NOT go through a BitmapData ----
+  const renderBranch = emitted.slice(emitted.indexOf('} else if (as_is(o, &Lottie_vt)) {'));
+  const renderHead = renderBranch.slice(0, 400);
+  ok(/sk_lottie_render\(lt->_h, canvas/.test(renderHead), 'the branch must paint straight into the display canvas');
+  ok(!/BitmapData/.test(renderHead), 'the render branch must not bounce through a BitmapData (forces CPU raster)');
+
+  // ---- SK_RELEASE alignment: the ODR hazard that aborted on the first load ----
+  const skiaCfg = { ...defaultBuildConfig(), defines: ['ASC_USE_SKIA=1'] };
+  ok(effectiveDefines(skiaCfg).includes('SK_RELEASE=1'),
+    'a Skia-linked build must define SK_RELEASE to match the vendored official-build archives');
+  const noSkia = effectiveDefines(defaultBuildConfig());
+  ok(!noSkia.includes('SK_RELEASE=1'), 'a build that does not link Skia must not be touched');
+
+  // ---- web link-libs are gated on the feature (payload is downloaded) ----
+  ok(/features\.includes\('lottie'\) \? \['skottie', 'sksg', 'skresources'\] : \[\]/.test(airSrc),
+    'the web arm must add the three archives only with the feature on');
+
+  // ---- the vendored header closure exists (the build must not need a Skia source tree) ----
+  for (const h of ['modules/skottie/src/SkottieValue.h', 'modules/skottie/src/animator/Animator.h',
+                   'modules/skottie/src/text/TextValue.h', 'modules/skottie/src/text/TextAdapter.h',
+                   'modules/skottie/src/text/Font.h', 'modules/skottie/src/text/TextAnimator.h']) {
+    ok(readNorm(join(root, 'vendor', 'skia', h)).length > 0, `vendored header must exist: ${h}`);
+  }
+  // Both archive sets must carry skottie (native was already there; wasm is stage 472).
+  // Binary archives: existence + non-zero size, not a text read.
+  for (const host of ['macos-arm64', 'wasm']) {
+    for (const a of ['libskottie.a', 'libsksg.a', 'libskresources.a']) {
+      const p = join(root, 'vendor', 'skia', 'lib', host, a);
+      ok(existsSync(p) && statSync(p).size > 0, `${host}/${a} must be vendored`);
+    }
+  }
+
+  console.log(`[lottie] ${n} checks, ${fails.length} failed`);
+  return fails;
+}
+
+registerGroup('lottie/', checkLottie);

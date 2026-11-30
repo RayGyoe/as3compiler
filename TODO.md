@@ -21081,7 +21081,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | 增强项 | AIR 现状 | 目标端 | 成本 | 状态 |
 |--------|---------|--------|------|------|
 | **SVG 运行时解码**（`Loader.load("*.svg")` → `Bitmap`） | ✗ 从不支持（`adl 51.4.1` 实测 `#2124`） | ✅ **native 已实现、opt-in**（具名开关 `--features svg`；四条解码入口全支持，含 `<text>`/相对尺寸）；web 无 svg/sksg/expat 库，不支持 | — | **已完成（八十九·六十五）** |
-| **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | native：`libskottie.a`+`libskresources.a` 已构建+已链接，缺播放器 API；web：需重编 | 中 | 未排期 |
+| **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量指令**直接 paint 进显示 canvas**（不经 BitmapData）；native 链接层零改动，web 本阶段重编 Skia 补三归档且按开关 gated | 两端 | **已完成（阶段四百七十二，v0.4.456）**：M1–M4 一次立项全落地，`examples/lottie.as` 36 断言 + `unit: lottie/` 52 钉，web 浏览器 36/36；口径与实测见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md) |
 | **WebP / BMP / ICO 解码** | 部分：仅 JPG/PNG/GIF（`adl` 对三者报 `#2124`） | ✅ **已实现、opt-in**（默认与 AIR **同报 `#2124`**，`--features formats` 打开后两端实测全部解码正确；`QOI` 未编入 `SkQoiCodec`，不含在内） | 两端 | **已完成（九十四·二十五，默认拒绝 + 开关）** |
 | **相机 RAW / DNG 解码** | ✗（`adl` 对 `.dng` 报 `#2124`；`BitmapData.loadFile` 不存在 → `#1069`） | ✅ **已实现、opt-in**（默认与 AIR 同报 `#2124`，`--features raw` 打开后 native 四条解码入口全部解出 600×338）；web 无 piex/dng_sdk 归档 ⇒ 该开关在 wasm 上被前置拒绝 | native / web 与 AIR 同形 | **已完成（九十四·二十五，默认拒绝 + 开关）** |
 | **矢量图形直接上屏**（`Shape` 走 `SkPath`） | ✗（`BitmapData` 只有位图） | 两端 | 中 | 未排期 |
@@ -21090,7 +21090,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | **无窗口 / 服务端出图** | 半（可离屏，但绑死 AIR 运行时） | 两端 | 已有（headless + `stage.render()` 出 PNG） | 已有 |
 | **64 位整数**（`int64`/`uint64`） | ✗（`int`/`uint` 均 32 位） | ✅ **已实现、opt-in**：类型 + `L`/`UL` 字面量 + `int64()`/`uint64()` 转换 + 64 位算术/位运算/比较 + 独立装箱 tag；纯 C ⇒ **native/web/WASI 同一份代码同一行为**（无胶水依赖） | — | **已完成（阶段九十四·二十四）** |
 | **`Vector.<Number>` 批量 SIMD**（NEON/SSE） | ✗ | 两端 | 中-高 | **不排期（2026-10-22 已实测）**：arm64 上手写 NEON 相对**同形标量 C** 只差 0–8%（元素级 f64）/ ≈0（int32，4 lane）/ 0–4%（L1 常驻除法）；归约要 SIMD 必须重结合，与 AS3「每步一步舍入」冲突 ⇒ 而它**已经与 C 持平**。真正慢的在**逐元素守卫**（已移入上表），且 `-O2` 自己就能向量化。实测表与出处：[`enhancements.md`](docs/zh-cn/enhancements.md) §4.9 |
-| **FFI：声明并直调宿主 C 函数** | ✗ | native（「直接转 C」的独有红利） | 中 | 未排期 |
+| **FFI：声明并直调宿主 C 函数** | ✗ | native（「直接转 C」的独有红利） | 中 | 未排期（**详细设计规划已成文**：[`docs/zh-cn/ffi.md`](docs/zh-cn/ffi.md) —— `mxmlc` 三组探针实测、与 ANE/清单链接的三条选路、拟定契约含结构体/回调/varargs、四个里程碑与待实测清单；**仍零实现**） |
 | **真并发 `Worker`（OS 线程）** | 部分（AIR Worker 受限） | native（已有 4 worker 池，目前只服务异步 IO） | 中 | 未排期 |
 | **LTO / PGO 构建开关** | — | 两端 | 低 | **已完成（八十九·六十四）**：清单 `lto`/`pgo`/`pgo-dir` + CLI `--lto`/`--pgo`/`--pgo-dir`，默认全关；`-flto` 逐步骤断言 + 反向对照（4 变异全捕获） |
 | **帧录制 / 确定性重放** | ✗ | 两端 | 中 | 未排期 |
@@ -24969,3 +24969,91 @@ additive 预乘 alpha=1、billboard 纹理垂直翻转、自检须在淡入完�
 （`emit/StringAccumulator`、`build/Yuv420HostManifest`）钉的是 git-clean 的 `emit.ts`/`build.ts`，
 属并发会话的 host-state，与本阶段 4 个改动文件（`vendor/{stage3d_d3d,d3d_glue,shader_compiler}.cc`、
 `test/unit/stage3d.ts`）无关。
+
+---
+
+### 阶段四百七十二：Lottie 矢量动画（E2）—— M1–M4 一次立项全部落地（v0.4.455 → v0.4.456）✅ 已完成
+
+**判据**：AIR 完全没有矢量动画播放器（`flash.display` 无对应物）⇒ 增强，不是欠账。
+**不与任何既有能力重叠**，也**不走 FFI**：走 `vendor/skia_glue.cc` + 自定窄 ABI，与 SVG/Video/SQLite 同路。
+
+**上屏口径（用户定）：矢量指令直接 paint 进显示 canvas，不经 `BitmapData` 中转。**
+依据：Lottie 属矢量，同类是 `Shape`（`as_graphics_paint`，`emit.ts:23921`）而非 `Bitmap`/`Video`（光栅 SkImage）；
+而 `runtime.ts:12384` 明文「bake 面**恒 CPU raster**，与窗口后端无关」⇒ 垫 BitmapData 会强制 CPU 光栅
+并丢掉分辨率无关性。像素出口走既有 `BitmapData.draw(IBitmapDrawable)`，零额外代码。
+
+**四个里程碑一次做完**：
+
+| | 范围 | 验收 |
+|---|---|---|
+| M1 | 标量元信息 + 纯形状 + 线性插值 + alpha + play/stop/goto/seek + dispose | 三图层逐帧像素命中 Skottie 参考图（alpha 255/128/64/2 **精确相等**） |
+| M2 | 图片资产：内嵌 base64（`DataURIResourceProviderProxy`）+ 相对路径（自写 provider）+ 缓存 | 4×4 红 PNG 放大 10 倍定位正确；远程 URL **拒绝并报明**（封顶 5 条） |
+| M3 | 文字层：`setFontManager` + Skottie Shaper | 白色字形包围盒 **60…139 / 83…99 与参考图逐字相同** |
+| M4 | web：重编 wasm Skia 补三归档 + 浏览器实跑 | `--target wasm --package web` 构建成功，浏览器 **36/36、stderr 空** |
+
+**改动面**：`src/build.ts`（FEATURES 加 `lottie` + **`effectiveDefines` 补 `SK_RELEASE=1`**）、
+`src/symbols.ts`（`hasFeature('lottie')` 整类闸门）、`src/emit.ts`（方法体 + `Lottie_new/ctor` +
+`as_render_object_content`/`as_bounds_walk`/`as_render_bounds` 三处分支 + 帧边界 tick，**五处全 gated**）、
+`src/runtime.ts`（seam 双分支 + 播放池 `as_lotties` + `as_lottie_mark_roots` + 终结器 kind 2）、
+`vendor/skia_glue.cc`（`ASC_USE_LOTTIE` 块：句柄表 + 13 个 `sk_lottie_*` + 文件 provider + Logger）、
+`src/air-app.ts`（web 三归档**按开关 gated**）。**AST/lexer/parser 零改动**（不新增语法）。
+**native 链接层零改动**（`air-app.ts:745` 早已含三归档）。
+
+**本阶段修掉的一个既有潜在缺陷（ODR）**：第一次 `new Lottie()` 就 abort
+`SkRefCnt.h:41: assertf(getRefCnt() == 1): fRefCnt was 0`。根因：归档是 `is_official_build=true`（`SK_RELEASE`），
+而 Skia 头在三个宏都没设时**默认挑 `SK_DEBUG`**（`SkLoadUserConfig.h:36–42`）；
+`SkRefCntBase::internal_dispose()` 是**内联虚函数**，release 版直接 delete（refcnt 0）、debug 版先恢复成 1，
+链接器跨归档/TU **只留一份**，release 版胜出时胶水自己的析构断言就炸。
+**以前没炸**是因为既有胶水从不定义自己的 `SkRefCnt` 子类；Lottie 的自写 `ResourceProvider` 是第一个。
+修法是让整份构建与归档同配置（`SK_RELEASE=1`），**不是压制断言**。
+
+**实装踩到的四个坑（都已钉住或写进示例注释）**：
+1. **`[Embed]` 二进制资产是 ByteArray 的子类**，vtable 不是 `ByteArray_vt` ⇒ 精确 vtable 比较会拒绝每一份内嵌 JSON。修：`as_v_is_inst` 走 super 链。
+2. **文字层需要 JSON 的 `fonts.list`**（`fName` 必须等于文字层的 `f`），缺了它 Skottie 报 `Unknown font` 并**丢掉整个文字层**（画面看着正常，只是没字）。
+3. **`BitmapData.draw` 忽略源对象自身 placement 变换**（AIR 口径）⇒ 设 `scaleX=2` 再 draw 不会放大，缩放必须走 `matrix` 参数。
+4. **`BitmapData.draw` 是 SourceOver 合成**，不擦上一帧 ⇒ 逐帧取像素前必须 `fillRect(rect, 0)`。
+
+**上游红线（头文件明写，已钉）**：`Skottie.h:213` **render 前必须先 seek，否则 UB** ⇒ 胶水 `make` 成功后立刻 `seekFrame(0)`，
+钉「seek 在交出手柄之前」；`:224` 归一化 `seek()` **已废弃** ⇒ 只用 `seekFrame`/`seekFrameTime`，钉 `anim->seek(` 不得出现。
+
+**跨端实测差异**：文字包围盒两端**逐字相同**；覆盖像素 native **263** / web **259**（FreeType vs CoreText 抗锯齿），
+故包围盒钉精确值、像素数钉 **±6**（实测定的容差，不是拍的）。web 文字需 `font-urls` 注入 TTF（沙箱无系统字体），
+素材刻意选 Arial：macOS CoreText 有它、仓库有 `examples/web/fonts/Arial.ttf` 可注入 ⇒ 同一份素材两端都渲染。
+
+**wasm Skia 重编**：`out/wasm/args.gn` 的 `skia_enable_skottie` false→true（sksg/skresources 由 gn deps 自动带出），
+`bin/gn gen out/wasm` + `ninja`，**1637/1637 步 exit=0**；三归档 vendored 进 `vendor/skia/lib/wasm/`。
+另 vendored **6 个 skottie src 头**（`Skottie.h`→`SlotManager.h`→`src/SkottieValue.h` 闭包，用 `clang -H` 求出），
+使构建**不需要 Skia 源码树**。
+
+**验收基准不是 `adl`**（AIR 无对照物），而是 **Skottie 自己的参考渲染**：`temp/lottie-probe/ref.cc`
+直接驱动 `Animation` 逐帧出 PNG，我们的产物在同帧号取像素对账。
+
+**新增**：`examples/lottie.as`（**36 断言**）+ `examples/lottie.build.json` + 三份素材
+（`anim.json` / `anim-image.json` / `anim-text.json`）；`test/unit/lottie.ts` → **`unit: lottie/` 52 钉**
+（含默认构建类不存在、seek 时序、ByteArray super 链、SK_RELEASE 对齐、web 归档 gated、6 个 vendored 头、两端三归档）。
+
+**文档**：`docs/{zh-cn,en}/lottie.md`（10 节、**35/35 标题对齐**，从设计规划改写为已实现口径 + 实测记录）；
+`compile.md` §3.4.2 **开关表加 `lottie` 行**、报错例 `known:` 列表同步（实跑核对逐字一致）；
+`enhancements.md` §1.4 登记六→**七个**、§3 已完成 9→**10 项**、§4.2 改写为已完成；两份 README。
+
+**如实报明**：Windows native **未实机**（代码两端同构、web 已浏览器验收）；Lottie 表达式 /
+`SlotManager` 动态槽位 / `SkottieProperty` 运行期改属性 / `MarkerObserver` / `PrecompInterceptor` /
+`inPoint`-`outPoint` 暴露 **均未做**；远程 URL 作为动画源**不做**（属传输面）。
+
+**回归**：`node test.ts` 全量 **764 tests / 762 pass / 2 fail / 0 skip**，604731 ms
+（`temp/node-test-s472b.log`）。`example: lottie.as` **PASS**（9376 ms），`unit: lottie/` **52/52**，
+`unit: build/Features` 48/48。
+
+**两个红都是既有基线，与本阶段无关**（已逐条核实输入文件）：`stage3d/d3d-glue` 的
+「all four Stage3D composite paths draw with kSrc」断言的是 `vendor/{stage3d_glue.mm,metal_glue.mm,gl_glue.cc}`；
+`unit: platform/WindowSystemLimitsAndGestures` 的「every app-caused geometry write is counted」断言的是
+`vendor/window_glue.cc`。**这四个文件 `git status` 全空**（本阶段一个字没改）。
+
+**第一轮全量作废并重跑（如实记）**：第一次运行（`temp/node-test-s472.log`，5 红）期间我仍在改
+`package.json`（17:18 版本号）与 `test/unit/build.ts`（17:29 钉子），**运行中改状态污染了结果**——
+`cli/Version`、`cli/UpdateCheck` 单独复跑均 12/12 与全绿。教训：**全量回归期间不得再改任何文件**，
+收尾编辑必须在起跑前做完。重跑即上面的 762/764。
+
+**顺带修掉的同类地雷**：`test/unit/build.ts` 的 `build/Features` 原本也拿 **`lottie` 当「未知名字」的例子**
+（与 `compile.md` 正文同一处坑），实装后那 3 条钉必红。已改用打错字例 `sgg`，并把 `knownFeatures()`
+期望列表补上 `lottie`。**规划中的名字不能当「未实现」的反例**——这条已写进 `lottie.md` §8 与钉子注释。

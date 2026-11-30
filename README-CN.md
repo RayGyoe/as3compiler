@@ -494,7 +494,7 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
 编到 native/WASI/web，故可在 AIR **未定义 / 不支持 / 没有对应物**的地方做增强（增强必须 opt-in、
 绝不静默）。判据：同一输入 `adl` 能跑对我们跑不出 ⇒ 遗留缺陷；`adl` 本来就报错或 API 不存在 ⇒ 才是增强。
 
-**已实现（9 / 20）**：
+**已实现（10 / 20）**：
 
 - **显示器刷新率查询** — `VsyncStateChangeAvailabilityEvent` 增加只读 `refreshRate:Number`（AIR 无任何刷新率 API，只读 `available` 实测恒 `false`）
 - **多格式图片解码** — WebP / BMP / ICO（`--features formats`；默认与 AIR 同报 `#2124`）
@@ -505,11 +505,12 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
 - **带状态码的退出** — `System.exit(code)`（AIR 运行时抛 `#2018`）
 - **macOS 菜单栏状态项** — `SystemTrayIcon` 背后是真 `NSStatusItem`（`--features tray`；AIR 在 macOS 上 `supportsSystemTrayIcon=false`、构造抛 `#2012`）
 - **BitmapData YUV 直渲** — `BitmapData.setYuv420(rect, bytes)` 存一段 I420 帧并直接从 GPU 纹理上屏（`--features yuv420`；AIR 的 `BitmapData` 无此方法）。GPU 后端（Metal / D3D12 / WGL / WebGL2）走 `SkImages::TextureFromYUVAPixmaps` 直渲；CPU 后端保留数据但警告一次 + 黑屏。字节读入契约见 `examples/yuv420-probe.as`，CPU 黑屏 / Skia 链接见 `examples/yuv420-render.as`；GPU 真机验色待补（见 [`docs/zh-cn/yuv-direct-render.md`](docs/zh-cn/yuv-direct-render.md)）
+- **Lottie 矢量动画** — `flash.display.Lottie` 播放 Bodymovin JSON（`--features lottie`，**native + web**；AIR 无矢量动画播放器，默认构建里这个类**不存在**）。Skottie 的矢量指令**直接 paint 进显示 canvas**，不经 BitmapData 中转（同类是 `Shape` 而非 `Bitmap`/`Video`），故分辨率无关；支持内嵌 base64 图片资产与文字层。验收基准是 **Skottie 自己的参考渲染**（AIR 无对照物）：`examples/lottie.as` 36 断言全绿，web 浏览器里同样 36/36。见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md)
 **进行中（1 / 20）**：
 
 - **原生着色器直通**（E6）— `Context3DNative` 吃 GLSL ES 3.00 源码，经 glslang + SPIR-V + SPIRV-Cross 出 MSL（`--features native-shader`；AIR 只有 AGAL 寄存器语言，默认构建里这几个类**不存在**，`getDefinitionByName` 与 `adl` 同形抛 `#1065`）。**通路已真机验收**（`asaot3d/apps/shader-m30`：作者一对 GLSL 画四边形，读回中心 `#804020` 与表达式逐位相符；默认构建/`adl` 打印 `NO-CHANNEL` 并拒画）。**Web 直通已落地**（同一份 GLSL ES 3.00 直接交给 WebGL2 编译、用驱动反射，wasm 侧不链接 glslang/SPIRV-Cross，见同文档 §6.11）；**D3D12 臂已落地**（HLSL：同一份 GLSL 经 SPIRV-Cross 出 HLSL 交给 `D3DCompile`，反射 `$Globals` 偏移；Windows AOT 下同一个 demo 读回中心 `#804020`，见同文档 §6.12）；**尚未完成**：深度纹理的 `sampler2DShadow` 比较采样，以及本后端的离屏 MSAA / `generateMipmaps`（后两者如实报明；清单见 [`docs/zh-cn/native-shader.md`](docs/zh-cn/native-shader.md) §11）。离屏目标可**逐目标**多重采样（`Context3DNative.setRenderTargetSamples(tex, 1|2|4|8)`，默认 1＝AIR 等价路径；绘制进 companion、读取前惰性 resolve，见同文档 §6.10）
 
-完整 20 项清单（余 Lottie、FFI、服务端出图…）与五条判定标准见
+完整 20 项清单（余 FFI、服务端出图…）与五条判定标准见
 [`docs/zh-cn/enhancements.md`](docs/zh-cn/enhancements.md)。
 
 ## 示例
@@ -664,6 +665,12 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
   `docs/zh-cn/display3d.md` §9.16。
   **未链接 Stage3D 后端的构建**（纯 C 状态机）也报 `"baselineExtended"`：AIR 的 `software` 渲染模式在这里会直接
   异步抛 `#3702`（它锁死在 `baseline`），这是我们刻意保留的差异，登记为增强 E17，见 `docs/zh-cn/display3d.md` §9.14
+- `examples/lottie.as` — **Lottie 矢量动画**（E2，阶段四百七十二，`--features lottie`）：`flash.display.Lottie`
+  播放 Bodymovin JSON。**36 断言**：元信息（duration 秒 / fps / totalFrames / version）、三图层逐帧像素
+  （静态形状 / 线性位置插值 / 线性 alpha，含**小数帧** 59.5）、`seekTime` 秒↔帧换算、**2 倍矩阵 draw 仍锐利**
+  （矢量分辨率无关）、play/stop/gotoAndPlay/gotoAndStop 状态机、`dispose` 幂等、内嵌 base64 图片资产、
+  文字层包围盒与覆盖、三条失败路径（非法 JSON / 错类型 / 空实例）。期望值来自 **Skottie 自己的参考渲染**
+  （AIR 无对照物）；web 侧浏览器实跑同样 36/36。附 `lottie.build.json` 与三份素材。见 `docs/zh-cn/lottie.md`
 - `examples/s3d-mrt.as` — **MRT 多附件**（MRT 轮 v0.4.454）：`setRenderToTexture` 第 5 参 `colorOutputIndex`
   （AIR 真实签名，默认 0）；手写 AGAL2 字节码的 `oc0`+`oc1` 双输出 ⇒ 采样回读 rt0 红 / rt1 绿（D3D12 像素级）；
   单 `oc` + 双 slot ⇒ 整笔 draw 静默丢弃但 clear 保留；`#3770`（范围，先于 profile 检查）/ `#3779`（纯 C）/

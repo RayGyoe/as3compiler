@@ -65,8 +65,8 @@ as-aot app.as --air-app app.xml --features svg     # 等于 -D ASC_USE_SVG=1
 | 集合语义 | 只能追加 | `--features` **替换**整个集合（`-D` 才是追加），故「只留 X」可表达；`--features none` 清空 |
 
 **只有真正端到端实现过的通道才会登记为名字**。登记一个没实现的开关，等于给用户一个「看着开了、
-实际没编进去」的东西——比不提供开关更坏。故当前登记六个：`svg`（E1）、`formats`（E3）、`raw`（E4）、`native-shader`（E6）、`tray`（E19）、`yuv420`（E20）；
-E2（Lottie）实现后才登记。下表是当前生效的名字与宏（`--help` 与报错文案都列它）：
+实际没编进去」的东西——比不提供开关更坏。故当前登记七个：`svg`（E1）、`formats`（E3）、`raw`（E4）、`native-shader`（E6）、`tray`（E19）、`yuv420`（E20）、`lottie`（E2，阶段四百七十二）。
+下表是当前生效的名字与宏（`--help` 与报错文案都列它）：
 
 | 名字 | 宏 | 可用的编译目标 | 开的通道 |
 |---|---|---|---|
@@ -76,6 +76,7 @@ E2（Lottie）实现后才登记。下表是当前生效的名字与宏（`--hel
 | `native-shader` | `ASC_USE_NATIVE_SHADER=1` | native / wasm | E6：GLSL ES 3.00 原生着色器直通（native 交叉编译 MSL/HLSL、wasm 直交 WebGL2） |
 | `tray` | `ASC_USE_TRAY=1` | native（**且宿主须为 macOS**） | E19：`SystemTrayIcon` 背后是真 `NSStatusItem`（AIR 在 macOS 上根本没有托盘） |
 | `yuv420` | `ASC_USE_YUV420=1` | native / wasm | E20：`BitmapData.setYuv420` YUV 直渲（GPU 纹理直渲，CPU 警告黑屏） |
+| `lottie` | `ASC_USE_LOTTIE=1` | native / wasm | E2：`flash.display.Lottie` Skottie 矢量动画（矢量直接 paint 进显示 canvas；默认构建里类不存在） |
 
 **窗口 GPU 后端不是增强，也不在这张表里**：`--gpu-backend`（[`compile.md`](compile.md) §3.4.6）换的是
 「同一套语义画在哪套原生 API 上」，不改变任何 API 行为、不解锁任何 AIR 拒绝的能力，因此不落在 §1.2 的
@@ -112,7 +113,7 @@ codec，于是**默认产物比 AIR 宽**：AIR 对 BMP/WebP/ICO/DNG 一律报 `
 
 ## 3. 增强待做清单
 
-> **已完成 9 项**：E1 SVG（native 半）、E3 多格式解码、E4 RAW/DNG（native 半）、E9 64 位整数、E13 LTO/PGO、E16 刷新率查询、E18 带状态码退出（`System.exit`）、E19 macOS 菜单栏状态项（`SystemTrayIcon`）、E20 `BitmapData.setYuv420` YUV 直渲（opt-in `--features yuv420`）。
+> **已完成 10 项**：E1 SVG（native 半）、E2 Lottie 矢量动画（两端，opt-in `--features lottie`）、E3 多格式解码、E4 RAW/DNG（native 半）、E9 64 位整数、E13 LTO/PGO、E16 刷新率查询、E18 带状态码退出（`System.exit`）、E19 macOS 菜单栏状态项（`SystemTrayIcon`）、E20 `BitmapData.setYuv420` YUV 直渲（opt-in `--features yuv420`）。
 > **进行中 1 项**：**E6 原生着色器直通**——通路（作者 GLSL ES 3.00 → glslang → SPIR-V → MSL →
 > 管线 → draw → 像素）已真机验收，M3 的浮点 RT / MRT 读回 / 深度纹理三项也已补验，**M4 Web 直通已落地**
 > （wasm 直接吃 ES 3.00 源，五个 demo 真浏览器自检绿）；**仍未做** M5 D3D12/HLSL 与深度纹理的
@@ -133,7 +134,7 @@ codec，于是**默认产物比 AIR 宽**：AIR 对 BMP/WebP/ICO/DNG 一律报 `
 | # | 增强项 | AIR 现状 | 我们的现状 | 目标端 | 成本 |
 |---|--------|---------|-----------|--------|------|
 | E1 | **SVG 运行时解码**（`Loader.load("*.svg")` → `Bitmap`） | ✗ 从不支持（实测 `#2124`） | ✅ **native 已实现（opt-in）**：`--features svg`（= `ASC_USE_SVG=1`）时四条解码入口全部支持；web 无 svg/sksg/expat 库，**不支持** | native 已完成 / web 需重编 | native **已完成** |
-| E2 | **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | native：`libskottie.a` 已构建 + 已链接，缺播放器 API | native 现成 / web 需重编 | 中 |
+| E2 | **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量直接 paint 进显示 canvas；native 链接层零改动，web 本阶段重编 Skia 补三归档 | 两端 | **已完成（阶段四百七十二）** |
 | E3 | **多格式图片解码**（WebP / BMP / ICO） | 部分：仅 JPG / PNG / GIF（实测 `adl 51.4.1` 对 BMP/WebP/ICO 报 `#2124`） | ✅ **已实现、opt-in 具名开关 `--features formats`**：默认构建**与 AIR 同报 `#2124`**，开关打开后两端实测**全部解码正确**（见 §4.3）；`QOI` **不在内**（未编入 `SkQoiCodec`） | 两端 | **已完成（默认拒绝 + 开关）** |
 | E4 | **相机 RAW / DNG 解码** | ✗（实测 `adl 51.4.1` 对 `.dng` 报 `#2124`；`BitmapData.loadFile` 更是**不存在**，`#1069`） | ✅ **已实现、opt-in 具名开关 `--features raw`**：默认构建与 AIR 同报 `#2124`；开关打开后 native 四条解码入口全部解出 DNG 600×338（见 §4.5）；web 侧 wasm Skia **无** piex/dng_sdk 归档（`nm` 实测 0 个 `SkRawDecoder` 符号）⇒ 开关在 wasm 上被**前置拒绝**并点名缺哪个归档 | native 已完成 / web 与 AIR 同形 | **已完成（默认拒绝 + 开关）** |
 | E5 | **矢量图形直接上屏**（`Shape` 走 `SkPath`，无限分辨率） | ✗（`BitmapData` 只有位图） | Skia 已在，缺 AS3 面 | 两端 | 中 |
@@ -242,11 +243,27 @@ GC 空闲链（正是 `BitmapData_dispose` 早已注明的规则）。**实测 `
 examples 条目都是**裸清单（纯 C 模式）**运行的，故覆盖落在 `temp/codec-probe/svg-probe.as`（证据）
 + `test.ts` 的 `[svg]` 8 项结构钉子（含 4 个反向对照变异，全部被捕获）。
 
-### 4.2 E2 — Lottie 矢量动画
+### 4.2 E2 — Lottie 矢量动画 —— ✅ **已完成（阶段四百七十二，opt-in `--features lottie`）**
 
-AIR 完全没有对应物（`flash.display` 里没有矢量动画播放器）。Skia 的 Skottie（`libskottie.a` + `libskresources.a`）
-在 native 已构建且已在链接表，缺的只是一个 AS3 面（例如一个 `LottieSprite extends DisplayObject` 或让
-`Loader.load("*.json")` 识别 Lottie）。同样是「AIR 之外」的增强，同样存在 native / web 不对称（web 需重编）。
+AIR 完全没有对应物（`flash.display` 里没有矢量动画播放器）。`flash.display.Lottie` 已在 **native 与 web
+两端**实装并实机验收（`examples/lottie.as` 36 断言全绿，web 浏览器里同样 36/36）。
+
+- **native 链接层零改动**：`src/air-app.ts:745–746` 的 `linkLibs` 早已含 `skottie`/`sksg`/`skresources`。
+- **web 侧本阶段重编了 wasm Skia**（`skia_enable_skottie=true`，1637/1637 步 exit=0），三个归档
+  vendored 进 `vendor/skia/lib/wasm/`，且**按开关 gated**（wasm 载荷是下载的，不塑进默认构建）。
+
+**完整口径、实测记录与四个实装踩坑见 [`lottie.md`](lottie.md)**。两条关键口径：
+
+- **上屏走矢量直接 paint 进显示 canvas，不经 `BitmapData` 中转。** Lottie 是矢量，
+  同类是 `Shape`（`as_graphics_paint`）而不是 `Bitmap`/`Video`（光栅 SkImage）；垫一层 BitmapData
+  会强制 CPU 光栅（`runtime.ts:12384` 明文：bake 面恒 CPU raster）并丢掉分辨率无关性。
+  想要像素走既有 `BitmapData.draw(lottie)`，零额外代码。
+- **`Loader.load("*.json")` 这条路不成立**：`Loader` 产出静态 `Bitmap`，装不下逐帧推进。
+  故必须新造一个显示对象类（整类闸门，照 `Context3DNative`）——这也是它**比 SVG（E1）贵一个量级**
+  的原因：SVG 蹭到了现成的 `Loader → Bitmap` 面，在 `symbols.ts`/`emit.ts` 零改动。
+
+**验收基准不是 `adl`**（AIR 无对照物），而是 **Skottie 自己的参考渲染**逐帧对账；
+文字包围盒两端逐字相同，覆盖像素数 native 263 / web 259（FreeType vs CoreText 抗锯齿，已定 ±6 容差）。
 
 ### 4.3 E3 — 多格式图片解码 —— ✅ **已完成（默认拒绝 + `--features formats`）**
 
@@ -362,6 +379,10 @@ web 构建对 DNG 与 AIR **逐字相同**地报 `#2124`，不会静默降级（
 这是「直接生成 C」**独有**的红利：产物与宿主程序在同一个编译单元里，用元数据声明 + 生成 `extern` 声明即可直调。
 字节码解释器（含 AIR）结构上做不到这件事。属于典型增强，但**只在 native 成立**（web 受沙箱限制，
 需按 §1.2c 明确报「本后端不支持 FFI」）。
+
+**详细设计规划见 [`ffi.md`](ffi.md)**（状态：未排期 / 零实现）：`mxmlc 51.4.1` 三组探针实测、
+与 ANE/FRE 及清单链接的**三条选路**、拟定契约（含结构体/回调/varargs）、header-free 与 C99 带来的
+硬约束、不可兜底的安全边界、四个里程碑与待实测清单。**本文不复制那份契约**，只保留判据与定位。
 
 ### 4.7 E9 — 64 位整数 `int64` / `uint64` —— ✅ **已完成（opt-in）**
 

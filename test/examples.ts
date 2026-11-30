@@ -391,6 +391,10 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // pixels-views.as（PV，v0.4.453）钉三视图同步契约：live view oracle 走显示列表光栅化，
   // 纯 C 构建 as_skia_* 是空桩 ⇒ live 视图恒空、断言必红，故必须链 Skia。
   'pixels-views.as': ['--manifest', join(dir, 'pixels-views.build.json')],
+  // lottie.as（E2，阶段四百七十二）钉 Skottie 矢量动画：像素期望值来自 Skottie 自己的
+  // 参考渲染（AIR 无对照物），纯 C 构建没有 Skia ⇒ 必须链 Skia + --features lottie。
+  // web 侧已另行实机验收（浏览器 36/36），不进本并发池：它需要 emsdk 与 HTTP 服务。
+  'lottie.as': ['--manifest', join(dir, 'lottie.build.json')],
   // s3d-mrt.as（MRT，v0.4.454）钉 setRenderToTexture 第 5 参的多附件路由与错误门；
   // 像素断言只钉 D3D12（Metal/WebGL 已实现但未实机定标，示例内报明跳过）。
   's3d-mrt.as': ['--manifest', join(dir, 's3d-mrt.build.json')],

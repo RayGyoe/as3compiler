@@ -17544,6 +17544,95 @@ this.line('AS_bake_pend_n = 0;');
     // frame arrives (AIR also reports 0 before then; measured on adl).
     this.line('int Video_get_videoWidth(void* _this) { Video* o = (Video*)_this; return (o->_ns != NULL) ? o->_ns->_ns_vw : 0; }');
     this.line('int Video_get_videoHeight(void* _this) { Video* o = (Video*)_this; return (o->_ns != NULL) ? o->_ns->_ns_vht : 0; }');
+    // ---- flash.display.Lottie (E2, --features lottie) ----
+    // Emitted ONLY when the feature is on: the class is not registered otherwise
+    // (symbols.ts), so an unconditional body here would reference a Lottie_vt that
+    // a default build never emits. Same gate shape as native-shader/yuv420.
+    if (this.symbols.features.includes('lottie')) {
+      this.line('void Lottie_dispose(void* _this) {');
+      this.indent++;
+      this.line('Lottie* o = (Lottie*)_this;');
+      this.line('as_lottie_cancel(o);');
+      this.line('o->_playing = false;');
+      // as_final_release returns 1 only when THIS caller still owns the registration;
+      // a 0 means the collector already ran the finalizer, so freeing again would be
+      // a double free. Same contract BitmapData.dispose uses for its SkImage.
+      this.line('if (o->_h >= 0) { if (as_final_release(o, (void*)(uintptr_t)(o->_h + 1))) sk_lottie_free(o->_h); o->_h = -1; }');
+      this.line('o->_frame = 0.0;');
+      this.indent--;
+      this.line('}');
+      this.line('void Lottie_load(void* _this, as_value source, char* basePath) {');
+      this.indent++;
+      this.line('Lottie* o = (Lottie*)_this;');
+      this.line('Lottie_dispose(_this);');
+      this.line('const char* json = NULL; size_t len = 0;');
+      // String arrives either as a primitive (tag 3) or boxed in an Object slot
+      // (tag 4 with as_string_vt); ByteArray is a generated class (tag 4). The
+      // ByteArray test walks the SUPER CHAIN (as_v_is_inst), not an exact vtable
+      // compare: an [Embed] binary asset is a class that EXTENDS ByteArray, so its
+      // vtable is its own and an exact compare would reject every embedded JSON.
+      this.line('if (source.tag == 3 && source.ptr != NULL) { json = (const char*)source.ptr; len = strlen(json); }');
+      this.line('else if (source.tag == 4 && source.ptr != NULL && as_is_string_obj(source.ptr)) { json = as_string_obj_val(source.ptr); len = strlen(json); }');
+      this.line('else if (as_v_is_inst(source, (void*)&ByteArray_vt)) { ByteArray* ba = (ByteArray*)source.ptr; json = (const char*)ba->data; len = (size_t)ba->length; }');
+      this.line('if (json == NULL) { as_throw(Error_new((char*)"Lottie.load: source must be a String or ByteArray", 0)); return; }');
+      this.line('char err[256];');
+      this.line('const char* base = (basePath != NULL && basePath[0] != 0) ? basePath : as_app_dir();');
+      this.line('int h = sk_lottie_make(json, len, base, err, sizeof err);');
+      this.line('if (h < 0) { as_throw(Error_new(err[0] != 0 ? err : (char*)"Lottie.load: invalid animation", 0)); return; }');
+      this.line('o->_h = h; o->_frame = 0.0; o->_last_ms = as_now_ms();');
+      // The glue already seeked frame 0 (render-before-seek is upstream UB), so the
+      // instance is drawable immediately even if play() is never called.
+      this.line('as_final_register_lottie(o, h);');
+      this.indent--;
+      this.line('}');
+      this.line('void Lottie_ctor(Lottie* o, as_value source) {');
+      this.indent++;
+      this.line('DisplayObject_ctor((DisplayObject*)o);');
+      this.line('o->loop = true; o->_h = -1; o->_playing = false; o->_frame = 0.0; o->_last_ms = 0.0;');
+      this.line('if (!as_v_is_nullish(source)) Lottie_load(o, source, NULL);');
+      this.indent--;
+      this.line('}');
+      this.line('Lottie* Lottie_new(as_value source) { Lottie* o = (Lottie*)gc_alloc(GCT_CLASS, sizeof(Lottie)); o->vtable = &Lottie_vt; Lottie_ctor(o, source); return o; }');
+      // The frame-boundary advance. Wall-clock driven, NOT one-frame-per-tick:
+      // Stage.frameRate is one application-wide value, so counting ticks would make
+      // the animation speed follow the app's frame rate instead of the JSON's fps.
+      this.line('void Lottie__advance(void* _this) {');
+      this.indent++;
+      this.line('Lottie* o = (Lottie*)_this;');
+      this.line('if (o->_h < 0 || !o->_playing) return;');
+      this.line('double now = as_now_ms();');
+      this.line('double dt = (now - o->_last_ms) / 1000.0;');
+      this.line('o->_last_ms = now;');
+      this.line('if (!(dt > 0.0)) dt = 0.0;');
+      this.line('double fps = sk_lottie_fps(o->_h);');
+      this.line('double total = sk_lottie_duration(o->_h) * fps;');
+      this.line('double f = o->_frame + dt * fps;');
+      this.line('if (total > 0.0 && f >= total) {');
+      this.indent++;
+      this.line('if (o->loop) { f = fmod(f, total); }');
+      this.line('else { f = total; o->_playing = false; as_lottie_cancel(o); }');
+      this.indent--;
+      this.line('}');
+      this.line('o->_frame = f;');
+      this.line('sk_lottie_seek_frame(o->_h, f);');
+      this.indent--;
+      this.line('}');
+      this.line('void Lottie_play(void* _this) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; o->_playing = true; o->_last_ms = as_now_ms(); as_lottie_add(o, Lottie__advance); }');
+      this.line('void Lottie_stop(void* _this) { Lottie* o = (Lottie*)_this; o->_playing = false; as_lottie_cancel(o); }');
+      this.line('void Lottie_seekFrame(void* _this, double t) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; o->_frame = t; sk_lottie_seek_frame(o->_h, t); }');
+      this.line('void Lottie_seekTime(void* _this, double sec) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; sk_lottie_seek_time(o->_h, sec); o->_frame = sec * sk_lottie_fps(o->_h); }');
+      this.line('void Lottie_gotoAndPlay(void* _this, double frame) { Lottie_seekFrame(_this, frame); Lottie_play(_this); }');
+      this.line('void Lottie_gotoAndStop(void* _this, double frame) { Lottie_stop(_this); Lottie_seekFrame(_this, frame); }');
+      this.line('double Lottie_get_duration(void* _this) { Lottie* o = (Lottie*)_this; return o->_h < 0 ? 0.0 : sk_lottie_duration(o->_h); }');
+      this.line('double Lottie_get_fps(void* _this) { Lottie* o = (Lottie*)_this; return o->_h < 0 ? 0.0 : sk_lottie_fps(o->_h); }');
+      this.line('double Lottie_get_totalFrames(void* _this) { Lottie* o = (Lottie*)_this; return o->_h < 0 ? 0.0 : sk_lottie_duration(o->_h) * sk_lottie_fps(o->_h); }');
+      this.line('double Lottie_get_currentFrame(void* _this) { return ((Lottie*)_this)->_frame; }');
+      this.line('bool Lottie_get_playing(void* _this) { return ((Lottie*)_this)->_playing; }');
+      this.line('double Lottie_get_animationWidth(void* _this) { Lottie* o = (Lottie*)_this; return o->_h < 0 ? 0.0 : sk_lottie_width(o->_h); }');
+      this.line('double Lottie_get_animationHeight(void* _this) { Lottie* o = (Lottie*)_this; return o->_h < 0 ? 0.0 : sk_lottie_height(o->_h); }');
+      this.line('char* Lottie_get_version(void* _this) { Lottie* o = (Lottie*)_this; char buf[64]; if (o->_h < 0) return as_str_dup(""); sk_lottie_version(o->_h, buf, sizeof buf); return as_str_dup(buf); }');
+      this.line('');
+    }
     this.line('');
     // ---- flash.net / flash.ui (stage 63): URLRequest / URLLoader / Keyboard / Mouse ----
     //
@@ -30716,6 +30805,10 @@ void FileStream_writeObject(void* _this, as_value v) {
     // broadcast the enterFrame event.
     this.line('as_timer_tick();');
     this.line('as_mc_tick();');
+    // E2: advance playing Lottie animations on the same frame boundary. Wall-clock
+    // driven inside the callback, so the animation keeps its own fps regardless of
+    // Stage.frameRate (which is one application-wide value).
+    if (this.symbols.features.includes('lottie')) this.line('as_lottie_tick();');
     // Then retire finished audio voices. A voice that reached the end of its last
     // pass fires soundComplete here, at the frame boundary, which is the only
     // point where user listeners may run (same contract as the async IO jobs).
@@ -31044,6 +31137,22 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('}');
     this.indent--;
     this.line('}');
+    // E2: a Lottie's display box is its intrinsic animation size, the same box the
+    // render branch paints into. Feature-gated: Lottie_vt does not exist otherwise.
+    if (this.symbols.features.includes('lottie')) {
+      this.line('if (as_is((void*)o, &Lottie_vt)) {');
+      this.indent++;
+      this.line('Lottie* lt = (Lottie*)o;');
+      this.line('if (lt->_h >= 0) {');
+      this.indent++;
+      this.line('double ll = 0.0, tt = 0.0, rr = sk_lottie_width(lt->_h), bb = sk_lottie_height(lt->_h);');
+      this.line('if (!found) { *l = ll; *t = tt; *r = rr; *b = bb; found = 1; }');
+      this.line('else { if (ll < *l) *l = ll; if (tt < *t) *t = tt; if (rr > *r) *r = rr; if (bb > *b) *b = bb; }');
+      this.indent--;
+      this.line('}');
+      this.indent--;
+      this.line('}');
+    }
     this.line('if (as_is((void*)o, &TextField_vt)) {');
     this.indent++;
     this.line('TextField* tf = (TextField*)o;');
@@ -31235,6 +31344,18 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('return 1;');
     this.indent--;
     this.line('}');
+    // E2: the bake/filter surface must be sized to the box the draw will use, which
+    // for a Lottie is its intrinsic animation size (same as the render branch).
+    if (this.symbols.features.includes('lottie')) {
+      this.line('if (as_is(o, &Lottie_vt)) {');
+      this.indent++;
+      this.line('Lottie* lt = (Lottie*)o;');
+      this.line('if (lt->_h < 0) return 0;');
+      this.line('*l = 0.0; *t = 0.0; *r = sk_lottie_width(lt->_h); *b = sk_lottie_height(lt->_h);');
+      this.line('return 1;');
+      this.indent--;
+      this.line('}');
+    }
     this.line('if (as_is(o, &TextField_vt)) {');
     this.indent++;
     this.line('TextField* tf = (TextField*)o;');
@@ -32682,6 +32803,19 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent--;
     this.line('}');
     this.indent--;
+    // E2: Lottie paints VECTOR ops straight into the display canvas -- the same
+    // category as Shape/Graphics above, NOT the raster SkImage path Bitmap/Video
+    // use. dst is the animation's intrinsic box at the origin; the display list's
+    // transform matrix scales it, which is what keeps it crisp at any zoom. Going
+    // through a BitmapData instead would force CPU rasterization (the bake surface
+    // is ALWAYS CPU raster) and fix the resolution. docs/zh-cn/lottie.md §3.
+    if (this.symbols.features.includes('lottie')) {
+      this.line('} else if (as_is(o, &Lottie_vt)) {');
+      this.indent++;
+      this.line('Lottie* lt = (Lottie*)o;');
+      this.line('if (lt->_h >= 0) sk_lottie_render(lt->_h, canvas, 0.0, 0.0, sk_lottie_width(lt->_h), sk_lottie_height(lt->_h));');
+      this.indent--;
+    }
     this.line('} else if (as_is(o, &TextField_vt)) {');
     this.indent++;
     this.line('TextField* tf = (TextField*)o;');

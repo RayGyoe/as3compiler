@@ -391,7 +391,7 @@ Our product is a readable C file handed to `clang -O2`, able to link Skia/libcur
 and compile to native/WASI/web — so we can add enhancements where AIR **does not define / does not support / has no counterpart** (enhancements must be opt-in
 and never silent). The criterion: the same input that `adl` runs correctly but we cannot ⇒ a legacy defect; something `adl` already errors on or an API that does not exist ⇒ an enhancement.
 
-**Implemented (9 / 20)**:
+**Implemented (10 / 20)**:
 
 - **Display refresh-rate query** — `VsyncStateChangeAvailabilityEvent` gains a read-only `refreshRate:Number` (AIR has no refresh-rate API at all; the read-only `available` is measured to be constantly `false`)
 - **Multi-format image decoding** — WebP / BMP / ICO (`--features formats`; default reports `#2124` just like AIR)
@@ -402,11 +402,12 @@ and never silent). The criterion: the same input that `adl` runs correctly but w
 - **Exit with a status code** — `System.exit(code)` (AIR's runtime throws `#2018`)
 - **macOS menu-bar status item** — `SystemTrayIcon` behind a real `NSStatusItem` (`--features tray`; AIR on macOS has `supportsSystemTrayIcon=false` and throws `#2012` on construction)
 - **BitmapData direct YUV rendering** — `BitmapData.setYuv420(rect, bytes)` stores an I420 frame and renders it straight from GPU textures (`--features yuv420`; AIR's `BitmapData` has no such method). GPU backends (Metal / D3D12 / WGL / WebGL2) render directly via `SkImages::TextureFromYUVAPixmaps`; the CPU backend keeps the data but warns once and renders black. Byte-read contract in `examples/yuv420-probe.as`, CPU-black / Skia link in `examples/yuv420-render.as`; on-device GPU colour check still pending (see [`docs/zh-cn/yuv-direct-render.md`](docs/zh-cn/yuv-direct-render.md))
+- **Lottie vector animation** — `flash.display.Lottie` plays Bodymovin JSON (`--features lottie`, **native + web**; AIR has no vector-animation player, and in a default build the class **does not exist**). Skottie's vector ops are **painted straight into the display canvas** with no BitmapData detour (its category is `Shape`, not `Bitmap`/`Video`), so it is resolution-independent; embedded base64 image assets and text layers are supported. The acceptance baseline is **Skottie's own reference rendering** (AIR has no oracle): `examples/lottie.as` passes 36 assertions, and the web arm passes the same 36/36 in a browser. See [`docs/en/lottie.md`](docs/en/lottie.md)
 **In progress (1 / 20)**:
 
 - **Native shader passthrough** (E6) — `Context3DNative` takes GLSL ES 3.00 source and runs it through glslang + SPIR-V + SPIRV-Cross to MSL (`--features native-shader`; AIR has only the AGAL register language, and in a default build these classes **do not exist** at all, so `getDefinitionByName` throws `#1065` exactly as `adl` does). **The path is verified on device** (`asaot3d/apps/shader-m30`: an author GLSL pair draws a quad and the readback centre `#804020` matches the expression bit for bit; a default build / `adl` prints `NO-CHANNEL` and refuses). **Web passthrough has landed** (the same GLSL ES 3.00 goes straight to WebGL2 with driver reflection; the wasm build links neither glslang nor SPIRV-Cross, see §6.11 of the same doc); **the D3D12 arm has landed** (HLSL: the same GLSL crosses to HLSL via SPIRV-Cross and goes to `D3DCompile`, with `$Globals` offsets taken from reflection; the same demo reads back a centre of `#804020` in an AOT Windows build, see §6.12); **not finished**: `sampler2DShadow` compare sampling, plus offscreen MSAA and `generateMipmaps` on this backend (both rejected loudly; checklist in [`docs/zh-cn/native-shader.md`](docs/zh-cn/native-shader.md) §11). An offscreen target can be **per-target** multisampled (`Context3DNative.setRenderTargetSamples(tex, 1|2|4|8)`, default 1 = the AIR-equivalent path; passes render into a companion and a lazy resolve settles it before any read, see §6.9 of the same doc)
 
-The full 20-item list (the rest being Lottie, FFI, server-side rendering…) and the five criteria are in
+The full 20-item list (the rest being FFI, server-side rendering…) and the five criteria are in
 [`docs/en/enhancements.md`](docs/en/enhancements.md).
 
 ## Rendering performance
@@ -593,6 +594,14 @@ the real app reached 1.5 GB of bake surfaces after 20 open/close cycles. It now 
   `int()` coercion (native speed preserved); mismatch throws
 - `examples/stage83.as` — Stage3D alignment hardening (CubeTexture/RectangleTexture, render-to-texture pixel assertions, instanced drawing)
 - `examples/vertex-texture.as` — AGAL4 vertex texture fetch: the three translators' vertex sampler declarations, the `tex`/`tld` stage and version gates (#3622/#3803/#3805/#3757, verbatim with `adl`), and on a real Metal device a 2x2 texture's texel mapping, NEAREST vs LINEAR, CLAMP vs REPEAT and per-vertex interpolation. Ships `vertex-texture.build.json` (hand-verified like `stage83.as`)
+- `examples/lottie.as` — **Lottie vector animation** (E2, stage 472, `--features lottie`): `flash.display.Lottie`
+  plays Bodymovin JSON. **36 assertions**: metadata (duration in seconds / fps / totalFrames / version), three layers'
+  per-frame pixels (static shape / linear position interpolation / linear alpha, including the **fractional frame** 59.5),
+  `seekTime` seconds↔frame conversion, **still crisp under a 2× matrix draw** (vector resolution independence), the
+  play/stop/gotoAndPlay/gotoAndStop state machine, idempotent `dispose`, an embedded base64 image asset, the text layer's
+  bbox and coverage, and three failure paths (invalid JSON / wrong type / empty instance). Expected values come from
+  **Skottie's own reference rendering** (AIR has no oracle); the web arm passes the same 36/36 in a browser. Ships
+  `lottie.build.json` and three assets. See `docs/en/lottie.md`
 - `examples/s3d-mrt.as` — **MRT multiple attachments** (MRT round, v0.4.454): `setRenderToTexture`'s 5th parameter
   `colorOutputIndex` (AIR's real signature, default 0); hand-written AGAL2 bytecode with `oc0`+`oc1` ⇒ sampled readback
   of rt0 red / rt1 green (pixel-level on D3D12); a single `oc` with two active slots ⇒ the whole draw is silently dropped

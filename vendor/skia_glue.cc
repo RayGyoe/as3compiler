@@ -83,6 +83,31 @@
 #include "modules/svg/include/SkSVGDOM.h"
 #include "modules/svg/include/SkSVGSVG.h"
 #endif
+// E2 (opt-in): Lottie vector animation. Skottie parses a Bodymovin JSON into a
+// scene graph of Skia draw ops, so render() paints VECTOR commands straight into
+// whatever canvas it is handed -- the same category as Shape/Graphics, not the
+// raster SkImage path Bitmap/Video use. That is why the AS3 face draws directly
+// into the display canvas instead of bouncing through a BitmapData (which would
+// force CPU rasterization and throw away resolution independence).
+//
+// Skottie.h pulls SlotManager.h, which includes modules/skottie/src/SkottieValue.h
+// and the text/animator src headers -- those six are vendored under
+// vendor/skia/modules/skottie/src/ so the build needs no Skia source tree.
+#ifdef ASC_USE_LOTTIE
+#include <vector>
+#include "include/core/SkStream.h"
+#include "include/core/SkSize.h"
+#include "include/core/SkString.h"
+#include "include/codec/SkCodec.h"
+#include "include/codec/SkPngDecoder.h"
+#include "include/codec/SkJpegDecoder.h"
+#include "include/codec/SkGifDecoder.h"
+#include "include/codec/SkWebpDecoder.h"
+#include "include/codec/SkBmpDecoder.h"
+#include "include/codec/SkIcoDecoder.h"
+#include "modules/skottie/include/Skottie.h"
+#include "modules/skresources/include/SkResources.h"
+#endif
 // Font backend is the one platform-coupled piece of the whole raster layer:
 // native (macOS) enumerates installed system fonts via CoreText; the wasm/web
 // sandbox has no system fonts to enumerate, so it injects TTF/OTF byte streams
@@ -1960,5 +1985,204 @@ int sk_image_encode_jpeg_mem(void* image, int quality, unsigned char** out, size
 }
 
 void sk_image_delete(void* image) { ((SkImage*)image)->unref(); }
+
+// ---------------------------------------------------------------------------
+// E2 (opt-in, --features lottie): Lottie vector animation through Skottie.
+//
+// AIR has no vector-animation player at all, so this is an AIR-superset
+// enhancement (AGENTS.md §1.5): without ASC_USE_LOTTIE none of the symbols below
+// exist and the AS3 class is not registered either, keeping a default build's
+// symbol surface byte-for-byte AIR.
+//
+// Division of labour (docs/zh-cn/lottie.md §5):
+//   * HERE  -- the C++ Animation objects, a handle table, and a flat C ABI.
+//   * runtime.ts -- the seam (extern + honest stubs), the playing-instance table
+//     that doubles as a GC root set, and the frame-boundary tick.
+//   * emit.ts -- the Lottie class body, its vtable, and the render-dispatch branch.
+//
+// The handle is an int, exactly like NetStream._ns_hv: a C++ object must never be
+// handed to AS3 as a pointer, because the GC would then try to trace it.
+#ifdef ASC_USE_LOTTIE
+
+// One slot per live animation. A freed slot becomes a tombstone (null) and is
+// reused, so a long-running app that loads and drops animations does not grow the
+// table without bound.
+static std::vector<sk_sp<skottie::Animation>> g_lottie_anim;
+
+static skottie::Animation* sk_lottie_at(int h) {
+    if (h < 0 || (size_t)h >= g_lottie_anim.size()) return nullptr;
+    return g_lottie_anim[h].get();
+}
+
+// SkResources requires the image codecs to be registered before an ImageAsset is
+// built. The rest of this file decodes through SkImages::DeferredFromEncodedData,
+// which does not need it, so the registration lives here and runs once.
+static void sk_lottie_register_codecs() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    SkCodecs::Register(SkPngDecoder::Decoder());
+    SkCodecs::Register(SkJpegDecoder::Decoder());
+    SkCodecs::Register(SkGifDecoder::Decoder());
+    SkCodecs::Register(SkWebpDecoder::Decoder());
+    SkCodecs::Register(SkBmpDecoder::Decoder());
+    SkCodecs::Register(SkIcoDecoder::Decoder());
+}
+
+// Collects Builder diagnostics so a malformed JSON reports WHY instead of just
+// returning null. Only the first error is kept: the AS3 side throws one Error.
+class LottieLogger final : public skottie::Logger {
+public:
+    char*  buf;
+    size_t cap;
+    LottieLogger(char* b, size_t c) : buf(b), cap(c) { if (buf && cap) buf[0] = 0; }
+    void log(Level level, const char message[], const char* /*json*/) override {
+        if (level != Level::kError || !buf || cap == 0 || buf[0] != 0) return;
+        snprintf(buf, cap, "%s", message ? message : "unknown parse error");
+    }
+};
+
+// Remote URLs are REFUSED, loudly and capped: fetching them belongs to the
+// transport surface (flash-net.md), not to this enhancement, and silently
+// dropping the asset would render an animation that is missing pieces while
+// looking like it loaded fine (§1.5 forbids exactly that).
+static bool sk_lottie_is_remote(const char* p) {
+    // scheme://... or a protocol-relative //host/...
+    if (p[0] == '/' && p[1] == '/') return true;
+    for (const char* s = p; *s; s++) {
+        if (*s == ':' && s[1] == '/' && s[2] == '/') return true;
+        if (*s == '/' || *s == '\\') break;   // a path separator before any scheme
+    }
+    return false;
+}
+static void sk_lottie_warn_remote(const char* p) {
+    static int warned = 0;
+    if (warned >= 5) return;   // as_shell_unsupported's cap: do not flood per frame
+    warned++;
+    fprintf(stderr, "[as3-aot] lottie: remote asset '%s' is not supported by this build "
+                    "(local paths and embedded data: URIs only)\n", p);
+}
+static SkString sk_lottie_resolve(const SkString& base, const char* rel) {
+    if (rel[0] == '/') return SkString(rel);          // already absolute
+    SkString out(base);
+    if (out.size() && out[out.size() - 1] != '/') out.append("/");
+    out.append(rel);
+    return out;
+}
+
+// Resolves the relative image/font paths a Lottie JSON carries. The base is the
+// directory the AS3 side supplies (the application directory by default).
+class LottieFileResources final : public skresources::ResourceProvider {
+public:
+    explicit LottieFileResources(SkString base) : fBase(std::move(base)) {}
+
+    sk_sp<SkData> load(const char path[], const char* /*name*/) const override {
+        if (!path || !path[0]) return nullptr;
+        if (sk_lottie_is_remote(path)) { sk_lottie_warn_remote(path); return nullptr; }
+        return SkData::MakeFromFileName(sk_lottie_resolve(fBase, path).c_str());
+    }
+
+    sk_sp<skresources::ImageAsset> loadImageAsset(const char path[], const char* /*name*/,
+                                                  const char* /*id*/) const override {
+        auto data = load(path, "image");
+        if (!data) return nullptr;
+        return skresources::MultiFrameImageAsset::Make(std::move(data));
+    }
+
+private:
+    SkString fBase;
+};
+
+extern "C" {
+
+// Build an animation from UTF-8 JSON bytes. `base` resolves relative asset paths
+// (may be null/empty). On failure returns -1 and writes a diagnostic into err.
+//
+// RED LINE (Skottie.h:213): calling render() before any seek() is UNDEFINED
+// BEHAVIOUR. The initial seekFrame(0) below is therefore part of construction,
+// not something the caller may forget -- a missing one shows up as garbage on
+// the first frame or a crash, never as an error.
+int sk_lottie_make(const void* json, size_t len, const char* base, char* err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    if (!json || len == 0) {
+        if (err && errcap) snprintf(err, errcap, "empty animation source");
+        return -1;
+    }
+    sk_lottie_register_codecs();
+    auto logger = sk_make_sp<LottieLogger>(err, errcap);
+    auto fm = sk_platform_fontmgr();
+    // M2: embedded base64 assets (data: URIs) are handled by the Skia proxy; the
+    // file provider underneath handles relative paths. Caching wraps both so a
+    // repeated asset is decoded once.
+    auto files = sk_make_sp<LottieFileResources>(SkString(base ? base : ""));
+    auto dataUri = skresources::DataURIResourceProviderProxy::Make(
+        files, skresources::ImageDecodeStrategy::kLazyDecode, fm);
+    sk_sp<skresources::ResourceProvider> inner = dataUri ? sk_sp<skresources::ResourceProvider>(dataUri)
+                                                         : sk_sp<skresources::ResourceProvider>(files);
+    auto rp = skresources::CachingResourceProvider::Make(inner);
+
+    auto anim = skottie::Animation::Builder()
+                    .setFontManager(fm)          // M3: text layers shape with platform faces
+                    .setResourceProvider(rp)
+                    .setLogger(logger)
+                    .make(static_cast<const char*>(json), len);
+    if (!anim) {
+        if (err && errcap && err[0] == 0) snprintf(err, errcap, "not a valid Lottie animation");
+        return -1;
+    }
+    anim->seekFrame(0);   // see the red line above -- never remove
+
+    for (size_t i = 0; i < g_lottie_anim.size(); i++) {
+        if (!g_lottie_anim[i]) { g_lottie_anim[i] = anim; return (int)i; }
+    }
+    g_lottie_anim.push_back(anim);
+    return (int)g_lottie_anim.size() - 1;
+}
+
+void sk_lottie_free(int h) {
+    if (h < 0 || (size_t)h >= g_lottie_anim.size()) return;
+    g_lottie_anim[h].reset();
+}
+
+int sk_lottie_valid(int h) { return sk_lottie_at(h) != nullptr; }
+
+// Frame index units, fractional allowed (0 = first frame, 0.5 = halfway to the
+// second). The deprecated normalized seek() is deliberately NOT used.
+void sk_lottie_seek_frame(int h, double t) {
+    if (auto* a = sk_lottie_at(h)) a->seekFrame(t);
+}
+
+// Seconds, relative to duration().
+void sk_lottie_seek_time(int h, double sec) {
+    if (auto* a = sk_lottie_at(h)) a->seekFrameTime(sec);
+}
+
+// Paint the current frame's VECTOR ops into the destination canvas. dst is the
+// animation's own intrinsic box placed at (x,y); the display list's transform
+// matrix scales it, which is what keeps a Lottie crisp at any zoom.
+void sk_lottie_render(int h, void* canvas, double x, double y, double w, double hh) {
+    auto* a = sk_lottie_at(h);
+    if (!a || !canvas) return;
+    SkRect dst = SkRect::MakeXYWH((SkScalar)x, (SkScalar)y, (SkScalar)w, (SkScalar)hh);
+    a->render((SkCanvas*)canvas, &dst);
+}
+
+double sk_lottie_duration(int h)  { auto* a = sk_lottie_at(h); return a ? a->duration() : 0.0; }
+double sk_lottie_fps(int h)       { auto* a = sk_lottie_at(h); return a ? a->fps() : 0.0; }
+double sk_lottie_in_point(int h)  { auto* a = sk_lottie_at(h); return a ? a->inPoint() : 0.0; }
+double sk_lottie_out_point(int h) { auto* a = sk_lottie_at(h); return a ? a->outPoint() : 0.0; }
+double sk_lottie_width(int h)     { auto* a = sk_lottie_at(h); return a ? a->size().width() : 0.0; }
+double sk_lottie_height(int h)    { auto* a = sk_lottie_at(h); return a ? a->size().height() : 0.0; }
+
+int sk_lottie_version(int h, char* buf, size_t cap) {
+    auto* a = sk_lottie_at(h);
+    if (!buf || cap == 0) return 0;
+    if (!a) { buf[0] = 0; return 0; }
+    snprintf(buf, cap, "%s", a->version().c_str());
+    return (int)strlen(buf);
+}
+
+}  // extern "C" (lottie)
+#endif  // ASC_USE_LOTTIE
 
 }  // extern "C"
