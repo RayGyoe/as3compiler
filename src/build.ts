@@ -967,8 +967,17 @@ export function exportDynamicFlags(cfg: BuildConfig): string[] {
   // and fails to link outright ("Undefined symbols: _sk_mtl_shared_queue").
   const defines = effectiveDefines(cfg);
   if (!defines.some((d) => d === 'ASC_RENDER_STAGE3D' || d === 'ASC_RENDER_STAGE3D=1')) return [];
-  if (!cfg.sources.some((s) => /(^|[/\\])metal_glue\.mm$/.test(s))) return [];
-  if (process.platform === 'darwin') return ['-Wl,-exported_symbol,_sk_mtl_shared_queue'];
+  const hasMetal = cfg.sources.some((s) => /(^|[/\\])metal_glue\.mm$/.test(s));
+  // MAC-4：stage3d_glue.mm 的 s3d_bind_video 用 dlsym 查 as_video_zc_latest（住 video_glue.c）。
+  // 视频构建需把该符号导出供 RTLD_DEFAULT 命中；无视频构建不导出（dlsym 回 NULL ⇒ 上传回退）。
+  const hasVideo = cfg.sources.some((s) => /(^|[/\\])video_glue\.c$/.test(s));
+  if (process.platform === 'darwin') {
+    const flags: string[] = [];
+    if (hasMetal) flags.push('-Wl,-exported_symbol,_sk_mtl_shared_queue');
+    if (hasVideo) flags.push('-Wl,-exported_symbol,_as_video_zc_latest');
+    return flags;
+  }
+  if (!hasMetal && !hasVideo) return [];
   // ELF's mirror image would be --export-dynamic-symbol, but that only exists in
   // GNU ld >= 2.35 / lld and this host cannot tell which linker a user has, so
   // the universal broad flag stays.

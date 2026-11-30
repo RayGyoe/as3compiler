@@ -583,7 +583,12 @@ static void as_np_close_input(void* obj) {
     ByteArray* in;
     if (s == NULL || !s->running) return;   // measured: silent before start/after exit
     in = ((NativeProcess*)obj)->standardInput;
+    // EP 记账：close 前的 drain 会冲出非阻塞 pipe 的尾段（POSIX 尤甚），这部分
+    // 不经 tick 的 progress 派发 ⇒ 必须在这里补报，否则 flushed < written（Mac 实测）。
+    int before = s->in_sent;
     as_np_close_stdin(s, in);
+    int drained = s->in_sent - before;
+    if (drained > 0) as_np_dispatch_data((NativeProcess*)obj, in, "standardInputProgress", drained);
 }
 
 // Reads what arrived, flushes stdin, then delivers the exit event once the child is

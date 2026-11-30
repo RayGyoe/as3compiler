@@ -144,7 +144,7 @@ if (!gpu) {
   c.drawTriangles(ib, 0, 1);
   var p0:int = readRt(c, rt0, ib, pq);
   var p1:int = 0;
-  if (c.driverInfo.indexOf("Direct3D12") >= 0) {
+  if (c.driverInfo.indexOf("Direct3D12") >= 0 || c.driverInfo.indexOf("Metal") >= 0) {
     check(p0 == 0xFF0000, "MRT oc0 -> rt0 red (got 0x" + p0.toString(16) + ")");
     c.setProgram(pm);
     c.setRenderToTexture(rt0, false, 0, 0, 0);
@@ -154,7 +154,7 @@ if (!gpu) {
     p1 = readRt(c, rt1, ib, pq);
     check(p1 == 0x00FF00, "MRT oc1 -> rt1 green (got 0x" + p1.toString(16) + ")");
   } else {
-    // Metal/WebGL 的 MRT 已实现但未实机定标 ⇒ 像素断言只钉 D3D12，其余报明跳过。
+    // WebGL 的 MRT 已实现但未实机定标 ⇒ 像素断言钉 D3D12/Metal（Mac 实机已定标），WebGL 报明跳过。
     trace("s3d-mrt: pixel assertions skipped on " + c.driverInfo + " (未实机定标)");
   }
   // 单 oc 程序 + 双 slot：draw 静默丢弃，clear 蓝保留（adl 实测）。
@@ -164,7 +164,7 @@ if (!gpu) {
   c.clear(0, 0, 1, 1);
   c.drawTriangles(ib, 0, 1);
   var p2:int = readRt(c, rt0, ib, pq);
-  if (c.driverInfo.indexOf("Direct3D12") >= 0) {
+  if (c.driverInfo.indexOf("Direct3D12") >= 0 || c.driverInfo.indexOf("Metal") >= 0) {
     check(p2 == 0x0000FF, "single-oc + 2 slots keeps clear blue (got 0x" + p2.toString(16) + ")");
   }
   // ≥2 slot 活跃时回 backbuffer ⇒ #3728。

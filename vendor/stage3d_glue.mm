@@ -2699,16 +2699,27 @@ int s3d_bind_texture(void* ctx, int unit, void* tex, int hasChain) {
   return 1;
 }
 
-extern int as_video_zc_latest(int, void**, void**, int*, int*, int*, int*, unsigned long long*)
-    __attribute__((weak_import));
+// as_video_zc_latest 住在 video_glue.c（仅视频构建链接）。用 dlsym 而非 weak_import：
+// 现代 macOS ld 对 weak_import 未定义符号仍报 Undefined symbols（同 sk_mtl_shared_queue
+// 的记载，2026-10-09）——无视频的 Stage3D 示例（examples/s3d-mrt）只链 stage3d_glue.mm
+// 会直接链接失败。dlsym 在没定义时回 NULL ⇒ s3d_bind_video 回 0（上传回退）。
+// 视频构建里该符号由 build.ts exportDynamicFlags 以 -exported_symbol 导出供 RTLD_DEFAULT 命中。
+typedef int (*AsVideoZcLatestFn)(int, void**, void**, int*, int*, int*, int*, unsigned long long*);
+static AsVideoZcLatestFn as_video_zc_latest_lookup(void) {
+  static AsVideoZcLatestFn cached = NULL;
+  static bool probed = false;
+  if (!probed) { probed = true; cached = (AsVideoZcLatestFn)dlsym(RTLD_DEFAULT, "as_video_zc_latest"); }
+  return cached;
+}
 
 int s3d_bind_video(void* ctx, int unit, int ns, void** gpuY, void** gpuUV,
                    int* wOut, int* hOut, int* csOut, int* epochOut) {
-  if (!ctx || !gpuY || !gpuUV || unit < 0 || unit >= S3D_MAX_TEX - 1 || !as_video_zc_latest) return 0;
+  AsVideoZcLatestFn zc = as_video_zc_latest_lookup();
+  if (!ctx || !gpuY || !gpuUV || unit < 0 || unit >= S3D_MAX_TEX - 1 || !zc) return 0;
   S3DContext* c = (S3DContext*)ctx;
   void* planes[2] = {};
   unsigned long long epoch = 0;
-  if (!as_video_zc_latest(ns, &planes[0], &planes[1], wOut, hOut, NULL, csOut, &epoch)) return 0;
+  if (!zc(ns, &planes[0], &planes[1], wOut, hOut, NULL, csOut, &epoch)) return 0;
   if ([(id<MTLTexture>)planes[0] device] != c->device) return 0;
   for (int i = 0; i < 2; i++) {
     id<MTLTexture> plane = [(id<MTLTexture>)planes[i] retain];

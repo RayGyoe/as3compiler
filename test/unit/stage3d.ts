@@ -2225,9 +2225,14 @@ function checkStage3dVideoZcSeam(): string[] {
     /\['binds', \{ type: \{ kind: 'int' \}, init: null, visibility: 'public', owner: 'VideoTexture'/.test(symbols));
   check('WebGL falls back to uploads', /int s3d_bind_video\([^{}]+\)\s*\{[^}]*return 0;/.test(webgl));
   check('Metal binds both planes of the presented frame',
-    metal.includes('as_video_zc_latest(ns, &planes[0], &planes[1]') &&
+    metal.includes('zc(ns, &planes[0], &planes[1]') &&
     metal.includes('s3d_bind_texture(c, unit + i, planes[i], 0)') &&
     vglue.includes('sk_video_mtl_latest(presented_img, y, uv'));
+  // MAC 对齐：as_video_zc_latest 住 video_glue.c，无视频的 Stage3D 示例（s3d-mrt）不链它。
+  // 必须 dlsym 查（weak_import 对现代 macOS ld 仍是未定义符号⇒链接失败），NULL 时上传回退。
+  check('Metal zc symbol is dlsym-looked-up (non-video Stage3D links survive)',
+    metal.includes('dlsym(RTLD_DEFAULT, "as_video_zc_latest")') &&
+    metal.includes('AsVideoZcLatestFn zc = as_video_zc_latest_lookup();'));
   check('D3D12 borrowed textures skip device-lost revive (next bind re-borrows)',
     /if \(t->borrowed\) return 1;/.test(d3d) && /S3DTexture yT, uvT;/.test(d3d));
   check('zero-copy picks the PRESENTED frame slot, never the FIFO latest',
