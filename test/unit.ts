@@ -66,3 +66,4 @@ import './unit/c-warnings.ts';
 import './unit/video.ts';
 import './unit/websocket.ts';
 import './unit/sound-sampledata.ts';
+import './unit/accessibility.ts';

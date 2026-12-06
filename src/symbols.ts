@@ -1760,6 +1760,16 @@ export class SymbolTable {
         // in as_render_object; as_to_stage_matrix consumes them, never the live rect.
         ['_scroll_render_x', { type: { kind: 'number' }, init: null, visibility: 'private', owner: 'DisplayObject', isStatic: false, isConst: false }],
         ['_scroll_render_y', { type: { kind: 'number' }, init: null, visibility: 'private', owner: 'DisplayObject', isStatic: false, isConst: false }],
+        // DisplayObject.accessibilityProperties (flash.accessibility, stage 473).
+        // AIR declares it as a readwrite accessor ON DisplayObject -- measured on
+        // adl 51.4.1 (temp/accprobe/adl/Probe7.as): describeType lists it with
+        // declaredBy="flash.display::DisplayObject" and a Shape (a plain
+        // DisplayObject) has it too. Defaults to null, keeps the assigned instance
+        // by identity, accepts null, and a wrong-typed dynamic write is #1034
+        // (as_v_req_inst through the tag-11 props row). `isAccessor` marks the slot
+        // as AIR's accessor pair; a plain field is observationally identical since
+        // no app class overrides it.
+        ['accessibilityProperties', dof({ kind: 'object', className: 'AccessibilityProperties' })],
       ]),
       methods: new Map([
         ['getBounds', dom({ kind: 'object', className: 'Rectangle' }, [tfTarget()])],
@@ -1868,6 +1878,16 @@ export class SymbolTable {
         // stored pointer would have to be a GC root; 0 = "never/not pressed"
         // because the counter starts at 1. Plain int, no write barrier.
         ['_btn_press_gen', { type: { kind: 'int' }, init: null, visibility: 'private', owner: 'InteractiveObject', isStatic: false, isConst: false }],
+        // InteractiveObject.accessibilityImplementation (flash.accessibility, stage
+        // 473). AIR declares it on INTERACTIVEOBJECT, NOT DisplayObject: measured
+        // on adl 51.4.1 (temp/accprobe/adl/Probe7.as) describeType lists it with
+        // declaredBy="flash.display::InteractiveObject", and a Shape has no such
+        // trait at all -- a typed access is an mxmlc compile error ("Access of
+        // possibly undefined property accessibilityImplementation.") and a dynamic
+        // one is #1069 on read / #1056 on write. Registering it here and nowhere
+        // else reproduces all three. Same null / identity / #1034 contract as
+        // DisplayObject.accessibilityProperties.
+        ['accessibilityImplementation', iof({ kind: 'object', className: 'AccessibilityImplementation' })],
       ]),
       methods: new Map(),
       staticFields: new Map(),
@@ -3830,6 +3850,160 @@ export class SymbolTable {
         superClass: 'Object',
         isFinal: true,
         implements: [],
+      });
+    }
+    // flash.accessibility (stage 473). Every shape below was measured on
+    // adl 51.4.1 with temp/accprobe/adl/Probe{,2..8,10}.as; the published
+    // reference (airsdk.dev) is incomplete for this package, so the runtime is
+    // the oracle -- see docs/zh-cn/accessibility.md.
+    //
+    // Accessibility: a FINAL class whose whole surface is static. `new
+    // Accessibility()` COMPILES under mxmlc and throws ArgumentError #2012 at run
+    // time ("Accessibility$ class cannot be instantiated."), so the constructor is
+    // registered parameterless and emit.ts writes the throwing `_new`. `active` is
+    // a READ-ONLY static getter (a typed write is an mxmlc compile error, a dynamic
+    // one is ReferenceError #1074 "… on class flash.accessibility.Accessibility.").
+    // `sendEvent` is NOT in the published reference (it lists only `active` +
+    // `updateProperties`) but it IS in playerglobal and adl runs it: three required
+    // arguments plus an optional fourth Boolean, and a null `source` is TypeError
+    // #2007. With no screen reader attached neither static method calls back into
+    // any AccessibilityImplementation (0 callbacks measured), which is also what
+    // this build answers -- the platform bridge (Windows UIA / macOS
+    // NSAccessibility) is a separate, still-open item.
+    {
+      const accStatic = (ret: CType, params: Param[]): MethodInfo => ({ returnType: ret, params, owner: 'Accessibility', visibility: 'public', isStatic: true, isFinal: false, isGetter: false, isSetter: false });
+      this.classMap.set('Accessibility', {
+        fields: new Map(),
+        methods: new Map(),
+        staticFields: new Map(),
+        staticMethods: new Map([
+          ['sendEvent', accStatic({ kind: 'void' }, [
+            { name: 'source', type: 'DisplayObject', defaultValue: null, isRest: false },
+            { name: 'eventType', type: 'uint', defaultValue: null, isRest: false },
+            { name: 'childID', type: 'uint', defaultValue: null, isRest: false },
+            { name: 'nonStandard', type: 'Boolean', defaultValue: { kind: 'Bool', value: false }, isRest: false },
+          ])],
+          ['updateProperties', accStatic({ kind: 'void' }, [])],
+        ]),
+        getters: new Map(),
+        setters: new Map(),
+        staticGetters: new Map([
+          ['active', { returnType: { kind: 'bool' }, params: [], owner: 'Accessibility', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
+        ]),
+        constructor: { params: [] },
+        superClass: 'Object',
+        isFinal: true,
+        implements: [],
+        // reflectFqn (not fqn): a genuine built-in, so the class-object branch of
+        // emitClassRegistry wires its factory through emitBuiltinFactories -- that
+        // is what makes `new (Accessibility as Class)()` throw #2012 the way adl
+        // does instead of reporting a generic #1063.
+        reflectFqn: 'flash.accessibility::Accessibility',
+      } as ClassInfo);
+    }
+    // flash.accessibility.AccessibilityProperties: six PUBLIC fields, no methods.
+    // describeType prints all six as <variable> (measured), so they are plain
+    // fields -- NOT isAccessor. Defaults are "" / false; emit.ts's
+    // SHELL_CTOR_EXTRA installs the three empty strings (gc_alloc only zeroes).
+    // Subclassable: a subclass keeps the fields and stays assignable to
+    // DisplayObject.accessibilityProperties (Probe5 §1/§6).
+    {
+      const apf = (t: CType): FieldInfo => ({ type: t, init: null, visibility: 'public', owner: 'AccessibilityProperties', isStatic: false, isConst: false });
+      this.classMap.set('AccessibilityProperties', {
+        fields: new Map([
+          ['name', apf({ kind: 'string' })],
+          ['description', apf({ kind: 'string' })],
+          ['shortcut', apf({ kind: 'string' })],
+          ['silent', apf({ kind: 'bool' })],
+          ['forceSimple', apf({ kind: 'bool' })],
+          // AIR spells it `noAutoLabeling`; `noAutoLabel` does not exist.
+          ['noAutoLabeling', apf({ kind: 'bool' })],
+        ]),
+        methods: new Map(),
+        staticFields: new Map(),
+        staticMethods: new Map(),
+        getters: new Map(),
+        setters: new Map(),
+        constructor: { params: [] },
+        superClass: 'Object',
+        isFinal: false,
+        implements: [],
+        fqn: 'flash.accessibility::AccessibilityProperties',
+        shell: true,
+      } as ClassInfo);
+    }
+    // flash.accessibility.AccessibilityImplementation: two public fields plus the
+    // twelve methods an accessibility client calls. All twelve are OVERRIDABLE
+    // (isFinal: false) -- a subclass overriding every one of them compiles and runs
+    // (Probe3/Probe4 I), and `super.get_accName(0)` reaches the base body
+    // (Probe5 §3) while `super.get_accRole(0)` rethrows the base #2143.
+    //   * `errno` is a **uint**, not the `int` the published reference claims:
+    //     describeType prints type="uint" and `-1` reads back 4294967295
+    //     (Probe8 §1). `stub` is a Boolean and, measured, does NOT change the
+    //     #2143/#2144 throws (Probe4 E).
+    //   * The base bodies are AIR's measured defaults -- null / 0 / false / no-op
+    //     for ten of them, and get_accRole / get_accState THROW Error #2143 /
+    //     #2144. They are emitted explicitly in emit.ts (emitAccessibilityImplMethod)
+    //     rather than as shell stubs: a stub would print the loud
+    //     as_shell_unsupported warning, and AIR's base class is silent here.
+    {
+      const aim = (ret: CType, params: Param[]): MethodInfo => ({ returnType: ret, params, owner: 'AccessibilityImplementation', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false });
+      const aif = (t: CType): FieldInfo => ({ type: t, init: null, visibility: 'public', owner: 'AccessibilityImplementation', isStatic: false, isConst: false });
+      const childID = (): Param => ({ name: 'childID', type: 'uint', defaultValue: null, isRest: false });
+      this.classMap.set('AccessibilityImplementation', {
+        fields: new Map([
+          ['stub', aif({ kind: 'bool' })],
+          ['errno', aif({ kind: 'uint' })],
+        ]),
+        methods: new Map([
+          ['get_accName', aim({ kind: 'string' }, [childID()])],
+          ['get_accValue', aim({ kind: 'string' }, [childID()])],
+          ['get_accRole', aim({ kind: 'uint' }, [childID()])],
+          ['get_accState', aim({ kind: 'uint' }, [childID()])],
+          ['get_accDefaultAction', aim({ kind: 'string' }, [childID()])],
+          ['get_accSelection', aim({ kind: 'array' }, [])],
+          ['get_accFocus', aim({ kind: 'uint' }, [])],
+          ['getChildIDArray', aim({ kind: 'array' }, [])],
+          ['isLabeledBy', aim({ kind: 'bool' }, [{ name: 'rect', type: 'Rectangle', defaultValue: null, isRest: false }])],
+          ['accLocation', aim({ kind: 'any' }, [childID()])],
+          ['accDoDefaultAction', aim({ kind: 'void' }, [childID()])],
+          ['accSelect', aim({ kind: 'void' }, [{ name: 'selectionFlag', type: 'uint', defaultValue: null, isRest: false }, childID()])],
+        ]),
+        staticFields: new Map(),
+        staticMethods: new Map(),
+        getters: new Map(),
+        setters: new Map(),
+        constructor: { params: [] },
+        superClass: 'Object',
+        isFinal: false,
+        implements: [],
+        fqn: 'flash.accessibility::AccessibilityImplementation',
+        shell: true,
+      } as ClassInfo);
+    }
+    // flash.accessibility.ISearchableText / ISimpleTextSelection: read-only
+    // accessor contracts (describeType prints access="readonly" plus
+    // uri="flash.accessibility:<name>"). A typed write through an interface-typed
+    // reference is an mxmlc compile error; a dynamic one is ReferenceError #1074
+    // naming the RECEIVER's class ("… on AccSearch.", Probe6 J).
+    {
+      const ifGet = (owner: string, ret: CType): MethodInfo => ({ returnType: ret, params: [], owner, visibility: 'public', isStatic: false, isFinal: false, isGetter: true, isSetter: false });
+      interfaceNames.add('ISearchableText');
+      this.interfaceMap.set('ISearchableText', {
+        reflectFqn: 'flash.accessibility::ISearchableText',
+        getters: new Map([['searchText', ifGet('ISearchableText', { kind: 'string' })]]),
+        setters: new Map(),
+        methods: new Map(),
+      });
+      interfaceNames.add('ISimpleTextSelection');
+      this.interfaceMap.set('ISimpleTextSelection', {
+        reflectFqn: 'flash.accessibility::ISimpleTextSelection',
+        getters: new Map([
+          ['selectionActiveIndex', ifGet('ISimpleTextSelection', { kind: 'int' })],
+          ['selectionAnchorIndex', ifGet('ISimpleTextSelection', { kind: 'int' })],
+        ]),
+        setters: new Map(),
+        methods: new Map(),
       });
     }
     // flash.filesystem (stage 64; B/C batch of the File gap audit in stage 291):

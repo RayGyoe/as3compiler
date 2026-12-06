@@ -20306,6 +20306,22 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 
 ### 遗留待开发
 
+> **2026-12-06 追加（`flash.accessibility` 整包缺失登记 ⇒ 同阶段立项实施）**：**移出 0 行 / 改写 0 行 / 新登记 1 行** ⇒
+> 主表 **86 → 87 行**（`未开始` 60 → **61** / `部分完成` 18 / `调研完成·实现暂缓` 2 / `已修` 5 / `复核销账` 1，逐行数过）。
+> 登记的是「UI 工具链待定项」里那条**明确写了「本轮按决定不登记进表」**的欠账：`flash.accessibility` 整包
+> （`Accessibility` / `AccessibilityProperties` / `AccessibilityImplementation` / `ISearchableText` /
+> `ISimpleTextSelection` 五个类型 + `DisplayObject` 的 `accessibilityProperties` / `accessibilityImplementation`
+> 两个挂点）。硬判据（`adl` 有该面、我们跑不出）已用 `adl 51.4.1` 逐条定标（`temp/accprobe/`）。
+> **平台无障碍桥**（Windows UIA / macOS NSAccessibility）不是同一件事，另立一行（见下方 2026-12-06 第二条注记）。
+
+> **2026-12-06 追加（阶段四百七十三：`flash.accessibility` API 面落地 ⇒ 销账 1 行 + 新登记 5 行）**：**移出 0 行 / 改写 1 行 / 新登记 5 行** ⇒
+> 主表 **87 → 92 行**（`未开始` 61 → **65** / `部分完成` 18 / `调研完成·实现暂缓` 2 / `已修` 5 → **6** / `复核销账` 1，逐行数过）。
+> 改写的是本节 2026-12-06 第一条注记登记的 `flash.accessibility` 整包行（状态 `未开始` → `已修`），并**纠正该行两处错误实测**：
+> ① 它写「AIR 的 `describeType(DisplayObject)` 不列出两个挂点」，复核 `accprobe7-dt.txt` 后确认 **AIR 列出**（`DisplayObject` 类形态与 `Sprite` 实例形态都有）；
+> ② 它写「参数不足 3 个抛 `#1063`」，复测 `Probe13.as` 后确认**类型化**调用是 `mxmlc` **编译期**错误 `Incorrect number of arguments.  Expected 3`（`#1063` 只在动态调用上，与我们一致）。
+> 新登记 5 行：① 平台无障碍桥（Windows UIA / macOS NSAccessibility）；② `describeType` 与 AIR 的形态差异（静态成员缺席 / 接口形态 / 成员顺序 / 内建 metadata）；③ Class 对象上的动态建属性被编译期拒绝；④ 通过 Class 值动态读静态方法会生成**非法 C**（编译失败级）；⑤ 通过 Class 值动态写只读静态报 `#0` 而非 `#1074`。
+> ②~⑤ 均为**先前存在**的通用缺陷（用户类同样中招），本阶段只是把它们量出来登记；`String === null` 的严格相等折叠已在本阶段**修掉**（见阶段小节），不入表。
+
 > **2026-11-27 追加（阶段四百七十一：`import` 的块作用域 + 自由函数签名按声明作用域解析）**：**移出 0 行 / 改写 0 行 / 新登记 1 行** ⇒
 > 主表 **81 → 82 行**（`未开始` 60 → **61** / `部分完成` 19 / `调研完成·实现暂缓` 2，逐行数过）。本阶段修的是**解析归属**：
 > parser 此前只有一张文件级 import 表（包块内外混用、同名短名后写的赢），且自由函数不带 import 上下文
@@ -21071,6 +21087,12 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | **`DisplayObject.mask` 的非矢量遮罩只有包围盒精度**（`Bitmap`/`TextField` 当遮罩时 AIR 按**像素**模板裁剪，我们退回它的包围盒并 `as_shell_unsupported` 报一次；纯描边遮罩的描边带、遮罩自带 `filters`/`blendMode` 的呈现同样只取几何） | 未开始（2026-10-29 阶段三百一十八 落地二值模板时登记；本阶段把矢量遮罩（含子件并集、离屏遮罩、别的容器）逐条对齐了 adl，这三档 adl 侧未实测、实现上也还没接） | `docs/zh-cn/skia.md` §6.15 的实测表是已对齐的九条；缺的三档分别是「遮罩是 `Bitmap`/`TextField`」「遮罩只有描边」「遮罩自身带滤镜/混合」 | 先按 §6.15 的探针套路（`temp/mask/MaskProbe*.as`）补测这三档的 adl 口径，再把 `as_mask_ink` 的路径收集扩到像素模板（`SkImage` → `SkShader` 裁剪或 `saveLayer` + `kDstIn`），并把报明换成真实现 |
 | **`CubeTexture.uploadFromByteArray` 只报明、不落地**（`as_shell_unsupported`，立方体一个面都传不进去） | 未开始（2026-10-30 阶段三百二十 把六个上传入口的边界契约对齐时分离出来的：`adl` 支持逐面从 ByteArray 上传，本轮**未测**它的字节布局与 `side` 语义，故只登记） | 我们的立方体六面必须**一次性**齐备（`as_s3d_upload_cube_texture` 一次收六个快照），而 `createCubeTexture` 不给 `ctx` 句柄、面上传无法增量落地；`CubeTexture.uploadFromBitmapData` 是**可用**的（away3d 天空盒走它） | 先按 `temp/s3dupload/UploadProbe.as` 的形状补一面探针（六面逐面传 + 只传一面就读），再决定是「逐面快照 + 齐备才上传」还是「单面即时上传」 |
 | `scrollRect` 窗口边与内容边**重合**时，边界列的覆盖率是 `c²` 而不是 AIR 的 `c`（另：非重合的小数边还有 ±1/255 的覆盖率舍入差） | **部分完成**（2026-11-01 阶段三百四十九：**主缺陷已修** —— 尺寸取整与整像素吸附已逐格对齐） | 阶段三百四十九 量定并修好了两条：窗口 `width`/`height` 在**对象坐标**里 `rint`（四舍六入五成双），窗口自己的边按小数设备位置抗锯齿（`temp/clipround` 24 格双端逐像素；`w=100.5→100`、`119.5/120.5→120`、`scaleX=2` 时仍 200 设备像素、`x=20.5` 首列 50% 且不从 21 开始）。**剩下的这一条是覆盖率的组合口径**：对象 `x=20.25/20.5/20.75`、`w=100`、内容铺满窗口时，AIR 首列 alpha 是 `0.75/0.5/0.25`，我们是 `0.5625/0.25/0.0625` —— Skia 的 AA clip 把裁剪覆盖率与图元覆盖率**相乘**，而 AIR 的窗口等效于「按 `rint` 尺寸烘焙、再按小数原点合成一次」（覆盖率取交集而非相乘）。列数、位置、`scale` 口径已逐格相同，差的只是**一个边界列的 alpha**。非重合的小数右边还有 ±1/255 的覆盖率舍入（我们 `0xbf`、AIR `0xc0`） | 消掉乘法要给 `scrollRect` 做窗口烘焙：把内容画进 `rint(w)×rint(h)` 的离屏面，再按小数原点合成一次（与 `cacheAsBitmap` 同一套机械）。代价是每次窗口边落在非整像素就多一次离屏分配 ⇒ 必须只在「边不在整像素」时启用（整数几何零成本，已由本阶段的整像素快路保证）。动手前先量两种未测情形：① 内容**不**铺满窗口（边不重合时我们本来就对，改造不得把它弄错）② 半透明子树跨窗口边（烘焙 vs 逐图元的 alpha 语义不同），两者都进 `temp/clipround` 的格子再加钉子 |
+| **`flash.accessibility` 整包缺失**（`Accessibility` / `AccessibilityProperties` / `AccessibilityImplementation` / `ISearchableText` / `ISimpleTextSelection` 五个类型 + `DisplayObject.accessibilityProperties` / `accessibilityImplementation` 两个挂点） | **已修（阶段四百七十三，v0.4.456）**：五个类型 + 两个挂点的 API 面全量落地（`src/symbols.ts` 声明 / `src/emit.ts` 基类体、静态体与反射），`examples/accessibility.as` 63 条断言 + `test/unit/accessibility.ts` 全绿；**平台桥仍缺**，已按本阶段新登记进主表 | `grep -rn "accessibility" src/*.ts` 除 `Sound`/`Keyboard.isAccessible` 等无关命中外**零结果**。**`adl 51.4.1` 逐条定标**（`temp/accprobe/`，`mxmlc` + `adl` 四轮探针）：`Accessibility` 是**全静态 final 类**（`active` 只读、`sendEvent(source,eventType,childID,nonStandard=false)`、`updateProperties()`；`new Accessibility()` 抛 `#2012`、`extends` 它是编译期错误；`source==null` 抛 `#2007`；**类型化**调用实参不足是**编译期**错误 `Incorrect number of arguments.  Expected 3`（2026-12-06 复测 `temp/accprobe/adl/Probe13.as` 纠正本行原写的「抛 `#1063`」——`#1063` 只出现在**动态**调用上，与我们一致）；`AccessibilityProperties` 六个公开变量（`name`/`description`/`shortcut`/`silent`/`forceSimple`/`noAutoLabeling`，默认 `""`/`false`，可写、给 `null` 也接）；`AccessibilityImplementation` 十二个**可覆写**方法（`get_accRole`/`get_accState` 默认抛 `#2143`/`#2144`，其余回 null/0/false/no-op；`stub`/`errno` 可写且**不影响**行为；抛错不改 `errno`）；两个接口各只读访问器（实现时写抛 `#1074`）；`DisplayObject` 两个挂点可读写、默认 `null`，且 **AIR 的 `describeType(DisplayObject)` / `describeType(Sprite 实例)` 都列出它们**（2026-12-06 复核 `accprobe7-dt.txt` 纠正本行原写的「不列出」；`accessibilityImplementation` 节点还带 `<metadata name="Inspectable"><arg key="environment" value="none"/></metadata>`）；`sendEvent`/`updateProperties` 在无读屏器时**不回调**任何 impl 方法 | 正常阶段 + 版本号，**不给 `--features` 开关**（照 AIR 写就该能跑）；**平台无障碍桥另立一行**（已按阶段四百七十三登记进主表） |
+| **平台无障碍桥缺失**（Windows UIA / macOS NSAccessibility） | 未开始（2026-12-06 阶段四百七十三 落地 API 面时登记） | `flash.accessibility` 的 AS3 面已全量落地，但**没有任何平台桥**：`Accessibility.active` 恒 `false`、`updateProperties()`/`sendEvent()` **不回调**任何 `AccessibilityImplementation`（`adl 51.4.1` 在**无读屏器**时同样 0 回调，实测 `temp/accprobe/`），`Capabilities.hasAccessibility` 如实答 `false`（AIR 桌面端 `true`）。`asaotui` 库侧已有 `role`/`ariaName` 字段但**无消费者**；`adl` 在**有读屏器**时的回调时序本机无法实测 | 两个平台各自是独立工程（Windows UIA 需 provider + 事件；macOS 需 NSAccessibility 树）；先定平台侧可观测契约再动手 |
+| **`describeType` 与 AIR 的形态差异**（静态成员缺席 / 接口形态 / 成员顺序 / 内建 metadata） | 未开始（2026-12-06 阶段四百七十三 实测登记；**先前存在**的通用缺陷） | 实测（`temp/accprobe/`）：① **任何类**的静态成员都不输出（用户类 `U{static var sv; static function sm; static get sg}` 的 `describeType(U)` 三者全缺席；AIR 在类层输出 `<accessor>`/`<method>`/`<variable>`，`Accessibility` 的 `active`/`sendEvent`/`updateProperties` 即如此）；② `describeType(接口)` 打印 type 形态、无 `<factory>`、无成员、无 `uri=`，AIR 是 class-object 形态 + `<factory>` + 只读 accessor（`uri="flash.accessibility:ISearchableText"`）——**`IEventDispatcher`/`IDataInput` 同样中招**；③ 成员顺序是声明顺序，AIR 是哈希顺序（如 `forceSimple, description, shortcut, name, silent, noAutoLabeling`）；④ 内建 metadata 不发射（`Accessibility.sendEvent` 与 `InteractiveObject.accessibilityImplementation` 的 `<metadata name="Inspectable">`） | 修①会改动**所有类**的 `describeType` 输出（现有钉与示例需一并复核）；②③④ 可随后一起收口 |
+| **Class 对象上的动态建属性被编译期拒绝**（`K["zzz"] = 7`） | 未开始（2026-12-06 阶段四百七十三 实测登记；先前存在） | `adl 51.4.1`（`temp/accprobe/adl/Probe6.as` §16）：`Accessibility["zzz"] = 7` 成功且读回 `7`（Class 对象是 dynamic）。本构建对**用户类与内建类**一律 `Codegen error: undefined static field 'zzz' on class 'K'` | 需为 Class 对象补一套与实例 `as_dyn_set` 平行的动态属性槽；影响面是所有类引用 |
+| **通过 Class 值动态读静态方法会生成非法 C**（`K["sm"]` / `File["createTempFile"]` / `Accessibility["updateProperties"]`） | 未开始（2026-12-06 阶段四百七十三 实测登记；**编译失败级**） | 生成的 C 引用未声明的 `K_sm__call` / `File_createTempFile__call`（`cc` 报 `use of undeclared identifier`），即**产出无法编译的 C**——用户类与内建类同样中招。AIR 返回可调用的 Function | 需为静态方法补一条 `*_call` 适配（或复用实例的 `__bound` 通道）；属「生成非法 C」级别，优先于本表其它行 |
+| **通过 Class 值动态写只读静态报 `#0` 而非 `#1074`** | 未开始（2026-12-06 阶段四百七十三 实测登记；先前存在） | 本构建报 `#0 Error: Writing X through a Class value is not supported by this subset`（`File["separator"]`、用户类 `static get ro`、`Accessibility["active"]` 同一形态）；`adl 51.4.1` 是 `ReferenceError #1074: Illegal write to read-only property X on class <FQN>.`（`Probe6` §3、`Probe10`） | 与上面两行同属「Class 值的动态访问」一族，建议一起收口 |
 | **Windows `NativeDragManager.doDrag` 的 `dragImage` 不渲染**（macOS 已实现 RGBA 拖动图像 + offset；Windows 传入 `dragImage` 报明未实现、改用系统光标） | 调研完成·实现暂缓（2026-11-15 阶段四百三十 E3 确认；2026-11-25 阶段四百六十五 实测核实公开协商半段，渲染半段卡私有协议） | OLE 拖动图像走 shell **私有协议**：`IDataObject` 须提供注册格式 `DragImageBits`（`DRAGIMAGEBITS` 结构 = 尺寸 + 光标 offset + 32bpp 预乘 alpha `HBITMAP`），`IDropSource` 须实现 `IDropSourceHelper`（`GiveFeedback` 回 `DRAGDROP_S_USEDEFAULTCURSORS`）。`DRAGIMAGEBITS`/`IDropSourceHelper`/其 IID **都不在公开 Windows SDK 头**（`shlobj.h`/`shobjidl.h`/`shlguid.h` 实测无），属 reverse-engineered 接口。`vendor/native_drag_win.cc` 的 `sk_drag_begin` 已收到 rgba/尺寸/offset 但 `(void)` 忽略，`Data` 是只读快照（私有格式需可变态）。drag-IN（`IDropTarget`）与 drag-OUT（`DoDragDrop`）本身已实测可用，仅缺拖动图像。 | 需先按 Wine/ReactOS 的 `IDropSourceHelper` IID 与 `DRAGIMAGEBITS` 布局核实私有协议，把 `Data` 扩成携带 `DragImageBits` 格式（`HBITMAP` 由 rgba 建 32bpp DIB section、预乘 alpha、随 `Data` 释放），`Source` 增 `IDropSourceHelper`。**必须真机拖出到资源管理器/编辑器目视验收**（本机无法程序化模拟交互拖拽）；协议核实前不盲改，避免崩掉已可用的 drag-OUT 路径。**阶段四百六十五实测（2026-11-25）**：公开 `IDragSourceHelper::InitializeFromBitmap`（`CLSID_DragDropHelper` / IID `DE5BF786-477A-11D2-839D-00C04FD918D0`）返回 `S_OK`，helper 经 `IDataObject::SetData` 写入 `DragImageBits`(fmt 50110)+`DragContext`(fmt 49404)，故 `Data` 须可变、接受 HGLOBAL+ISTREAM 并按请求 tymed 互转供给——此公开协商半段已验证正确。但 `DoDragDrop`/`SHDoDragDrop` 拖动循环**从不**向源 `GetData` 取 `DragImageBits`（`ASC_DRAG_TRACE` 实测仅查 `CF_UNICODETEXT`），DPI-aware 全屏截图像素扫描无 64×64 红块 ⇒ 仅公开 `InitializeFromBitmap` 不渲染源侧图像。WinForms/Avalonia(#18668) 证实源侧图像须在 drop source 实现私有 `IDropSourceHelper` 并在 `GiveFeedback` 驱动 drag-image manager，其 IID/vtable 仍未核实。故回退不渲染的接线、保留显式 unsupported，不交付「接受 dragImage 却不可见」的假绿。当前按 §1.5 报明（`as_shell_unsupported`），不静默降级 |
 
 
@@ -21114,22 +21136,40 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 > [`ui-toolkit-feasibility.md`](../asaotui/ui-toolkit-feasibility.md)（英文镜像 `ui-toolkit-feasibility-en.md`），
 > 结论是「借 GPUI 的作者模型，不借它的每帧重建」。**不占阶段号、不升版本**——只有真进入实施才占。
 >
-> **一句话裁决**：L1 渲染（Skia + Stage3D）与 L2 显示树/事件/命中/文本**已有且对 `adl` 校准过**，
-> **不借**；缺的是 **L3 控件与作者模型**（219 个示例里连一个 Button 都没有）+ L2 的**自动布局**；
-> 焦点/Tab 与快捷键是**形态欠账**而非空白。
+> **⚠️ 2026-12-06 更正：下面 2026-10 的「一句话裁决」与 U1 / U2~U5 两行的「现状」已被隔壁仓库
+> `asaotui/`（独立 git 仓库 `as3compiler-asaotui`）的实测推翻。** 原文的判据是
+> `grep -riE "flexbox|yoga|taffy|layout_engine" src/*.ts` 零命中、以及「219 个示例里连一个 Button 都没有」——
+> 但那是对**本编译器仓库**的 grep，而 UI 工具链**从来不在本仓库实现**：它在
+> `asaotui/seam/asaot/ui/as3/` 下以**纯 AS3** 落地。下表「现状」列已按 2026-12-06 的活树与门禁日志重写。
+> **计数口径**：以**最新门禁日志与活树**为准；`asaotui` 的 `STATUS.md` / `README.md` / `MOBILE.md` 里的散文计数
+> 彼此不一致且已过期（门禁总数在 `README.md` 里还是 71/71，在 `STATUS.md:1449` 已是 **86 道 / 85 PASS**），
+> 引用时必须回到日志本身。
+>
+> **一句话裁决（2026-12-06 现行）**：L1 渲染（Skia + Stage3D）与 L2 显示树/事件/命中/文本**已有且对 `adl`
+> 校准过**，**不借**；**L2 自动布局与 L3 控件/作者模型已在 `asaotui` 落地并量化验收**（不再是缺口）。
+> 真正剩下的是：**① `G35` GC 长暂停把交互帧从 ~2 ms 顶到 22–32 ms（最坏 69 ms/帧）**、**② `frame-arena-design.md`
+> 未实装**（`as_disp_key` 约 39 KB/s ≈ 140 MB/小时）、**③ 采纳路径未证**（`--as-class-path` 只服务 `--air-app`，
+> 普通 `as-aot` 多根 `asaot.ui.*` 编译未验证）、**④ 平台无障碍桥**（Windows UIA / macOS NSAccessibility）与
+> **⑤ 一批库内延后项**（布局动画、overlay 叠放/z-index、按键重复、IME 组合、真触摸输入、文本度量残差、
+> 部分 web/字体/编译器阻塞项）。
 
 | 待定项 | 现状 | 卡在哪 | 入表判据 |
 |---|---|---|---|
-| **U1 布局底座**（`Style` 值表 + flexbox 接缝） | **无任何自动布局**——`grep -riE "flexbox\|yoga\|taffy\|layout_engine"` 于 `src/*.ts` 零命中；x/y/width/height 一律用户手写 | **前置测量未做**：Yoga（C API、MIT）的体积增量、wasm 目标可编性、与现有 `-Wl,-dead_strip` 的相容性。测不过就不做，退回「AS3 侧 flexbox 子集」并如实登记子集边界 | 属**增强**（AIR 无对应物）⇒ 走 `--features` 具名开关，不入两张表 |
-| **U2~U5 元素身份 / 数据流 / 控件 / 键盘优先** | 全无：无 `Observable`/`notify` 重绘调度、无控件集、快捷键仍是 `SDL_KEYDOWN` → `keyCode` 直投（`vendor/window_glue.cc:1360`） | 依赖 U1 的接缝形状先定下来；其中 **U2 的 keyed reconcile 是硬要求**（每帧分配会撞 GC 每帧预算红线，见 [`docs/zh-cn/gc.md`](docs/zh-cn/gc.md)） | 同上（增强） |
-| **`flash.accessibility` 整包缺失** | `grep -rn "accessibility" src/*.ts` 除 `Sound`/`Keyboard.isAccessible` 等无关命中外**零结果**；AIR 有 `Accessibility` / `AccessibilityProperties` / `AccessibilityImplementation` / `ISearchableText` / `ISimpleTextSelection` | 属**欠账**（AIR 有、我们没有），但**本轮按决定不登记进表**；若将来入表：表内项数 **100 → 101**、`未开始` **76 → 77** | 硬判据已成立（`adl` 有该面、我们跑不出）⇒ 可直接入 `遗留待开发` |
-| **Tab 序的 64 个可聚焦对象上限** | `as_tab_scan`（`src/emit.ts:10850`）每次按 Tab **从零重扫全树**、硬上限 **64**（越限「Tab 就不再移动」，代码注释自述），且**无分组**（模态内循环无从做起） | **口径未实测**：`adl` 在 >64 个 tabbable 下的行为还没量过 | §1.5 要求先有 `adl` 实测 ⇒ **暂不入表**，实测后按结果入表或关闭 |
+| **U1 布局底座**（`Style` 值表 + flexbox 接缝） | **已落地（`asaotui`，2026-12-06 活树复核）**：`seam/asaot/ui/as3/As3LayoutEngine.as`（72 KB）是**唯一**布局实现（纯 AS3 flexbox 子集，数值以 Yoga 为准并靠差分测试保持同步）；[`layout-check/`](../asaotui/layout-check/README.md) 文本半边 **133 checks / 0 failures**；[`diff-check/`](../asaotui/diff-check/README.md) **105 行**三条臂（Yoga/C == 我们的 AOT == AIR/`adl`）`GOT` **逐字符相同**；[`README.md`](../asaotui/README.md):323 记 AOT→native 与真 AIR 的 **200×120 BMP 0 字节差**（96054 字节，`differing bytes = 0`）。不支持的语义一律抛 `Error('... 未实现')`（清单在 `seam/README.md`；`Align::Baseline` 在 column 容器降级为 FlexStart、在 row 容器仍抛错）——**抛错而不是给错矩形** | 子集边界已如实登记（抛错即契约）；未接 `frame-arena-design.md`（见下） | 属**增强**（AIR 无对应物）⇒ 不入两张表；库在 `asaot.ui.*`，**不进 `flash.*`** |
+| **U2~U5 元素身份 / 数据流 / 控件 / 键盘优先** | **已落地（`asaotui`，2026-12-06 活树复核）**：keyed reconcile、`Observable`/`Binding`/`Subscription`/`Dirty` 脏传播、自建 Tab ring、焦点陷阱、keymap、overlay、虚拟化列表、真滚动条、主题、动画、文本、图片、i18n、RTL；活树 **52 处 `Widgets.register` 调用点**；有真 `mxmlc → adl` AIR 参考臂（`air-check/`）与 web 臂；`node tools/gates.cjs` 最新全量 **86 道门 / 85 PASS**（唯一红 `widgets/pointer` 为 HEAD 预存环境性失败，`STATUS.md:1449`）。性能（[`reviews/perf-2026-10-27.md`](../asaotui/reviews/perf-2026-10-27.md)，300 个 keyed 按钮、AOT native、10 轮均值）：describe 无变化 **39.3 → 1.0 ms（39×）**、单点文本变化整帧 **13.3 → 1.7~2.0 ms**、全树主题 resolve **40.5 → 1.6 ms**、300 文本全变 layout **47.2 → 9.2 ms**；门禁要求 describe ≤15 ms | **已知上限**：任何 `notify` 仍触发**整树** describe/measure（子树级增量 describe 未实现） | 同上（增强） |
+| **`flash.accessibility` 整包缺失** | **已移出本节**：2026-12-06 登记进 `### 遗留待开发` 主表并**同阶段立项实施**（API 面已按 `adl 51.4.1` 逐条定标，证据 `temp/accprobe/`）；`asaotui` 侧的对应登记是 [`compiler-gaps.md`](../asaotui/compiler-gaps.md) 的 **G2** | **平台无障碍桥**（Windows UIA / macOS NSAccessibility）不在本行范围，已单列为下一行 | 属**欠账**（AIR 有、我们没有）⇒ 正常阶段 + 版本号，**不给 `--features` 开关** |
+| **（新）平台无障碍桥缺失** | `asaotui` 库侧已有 `role`/`ariaName` 字段但**无消费者**；编译器侧 API 面落地后仍无 UIA / NSAccessibility 桥 ⇒ `Accessibility.active` 恒 `false`、`sendEvent`/`updateProperties` **不触发任何 `AccessibilityImplementation` 回调**（`adl 51.4.1` 在**无读屏器**时同样 0 回调，实测 `temp/accprobe/`） | 两个平台的桥各自是独立工程；`adl` 在**有读屏器**时的行为本机无法实测 | 属**欠账**（AIR 有读屏器时会回调）⇒ 已单列进 `### 遗留待开发` 主表 |
+| **（新）`G35` GC 长暂停吞掉交互帧** | [`compiler-gaps.md`](../asaotui/compiler-gaps.md) **G35**（已定位、未立项）：窗口拖拽时 `describe`/`reconcile` 从 **~2 ms 涨到 22–32 ms**，最坏 **69 ms/帧（14 fps）** —— 当前**最强的** UI 性能问题，归因是**运行时 GC 策略**（堆锯齿 + 全量回收），不是语义缺口 | 需先按 [`docs/zh-cn/gc.md`](docs/zh-cn/gc.md) §4.2.1/§6 的现行口径定位：增量标记预算、保守栈扫描、每帧分配红线三者谁在拖长交互帧 | 属**编译器运行时**问题（不是 UI 库）⇒ 走正常阶段 + 版本号；本节只登记，不占阶段号 |
+| **（新）`frame-arena-design.md` 未实装** | 设计文档在 `asaotui/frame-arena-design.md`：它记的 `as_disp_key` **曾经每帧分配**，造成 **~39 KB/s 的静默泄漏（≈140 MB/小时）**，无报错无断言 | 需按设计把每帧 key 分配搬进帧 arena；与 `docs/zh-cn/gc.md` 的每帧预算红线同源 | 属**增强**（AIR 无对应物）⇒ 不入两张表；真实施时按阶段占号 |
+| **（新）`asaot.ui.*` 的采纳路径未证** | `--as-class-path` 在 `src/index.ts:86` 标为 **`--air-app` 专用**（`:341` 对非 `--air-app` 直接报错）；普通 `as-aot` / 构建清单下的**多根 `asaot.ui.*` 编译与打包**（含 `-Wl,-dead_strip` 后的符号面）未验证 | 需要一次「库 + 应用」的最小多根构建实证 | 属**编译器可用性**问题 ⇒ 验证通过后按结果入 `遗留待开发` 或关闭 |
+| **Tab 序的 64 个可聚焦对象上限** | 编译器侧 `as_tab_scan`（`src/emit.ts:14536`/`:14562`/`:14565`，**行号已按 2026-12-06 活树校正**）每次按 Tab **从零重扫全树**、硬上限 **64**（越限「Tab 就不再移动」，代码注释自述），且**无分组**（模态内循环无从做起）；`asaotui` 自带 Tab ring / 焦点陷阱，库内自洽、不依赖编译器这条扫描 | **口径未实测**：`adl` 在 >64 个 tabbable 下的行为还没量过 | §1.5 要求先有 `adl` 实测 ⇒ **暂不入表**，实测后按结果入表或关闭 |
 | **窗口后端不转发触摸事件** | `grep FINGER\|TOUCH` 于 `vendor/window_glue.cc` 零命中；`TouchEvent` 类完整（`src/emit.ts:11987`，阶段九十三）但**输入源不存在**，`Multitouch.maxTouchPoints` 恒 `0` | 与 UI 库同一条路（滚动/拖拽到手势），但也影响 AIR 基线本身 | **口径未实测**（AIR 在支持触摸的宿主上会派发 `TouchEvent`）⇒ 暂不入表 |
 
 > **明确不做**（防范围蔓延，全文见文档 §4.3 / §8 / §9）：不新增第三条 GPU 渲染管线（已有 Skia 与 Stage3D
 > 两条）；不换文本引擎（[`docs/zh-cn/rust-text-backend.md`](docs/zh-cn/rust-text-backend.md) §9 已算过账）；
 > 不做热重载 / inspector / profiler；不做手势识别（输入源都没有）；控件层一律放独立命名空间
 > （`asaot.ui.*`），**不进 `flash.*`**、不改写任何 AIR 已定义行为。
+> `asaotui` 是**独立 git 仓库**，本仓库不 vendor 其源码；本节只登记口径与实测证据。
 
 ---
 
@@ -23721,6 +23761,24 @@ AIR 用 UTF-16 存储，`charCodeAt`/`substring` 是 O(1)，我们每个切片�
   **−17%**（阶段四百四十三）把它抵平到 **196–202**。也就是说「UTF-8 存储 + 对齐 UTF-16 特性」
   这条路**已经不再比换表示更贵**，只是 `cjkscan` 这种「非 ASCII 随机访问」形状上仍慢一拍。
 - ⇒ 这不是实现缺陷，是**表示选择**；已从遗留表移出，本文节即该项的最终记录。
+
+### 阶段四百七十三：`flash.accessibility` API 面（v0.4.455 → v0.4.456）✅ 已完成
+
+**依据**：[`flash.accessibility` 包](https://airsdk.dev/reference/actionscript/3.0/flash/accessibility/package-detail.html) 的五个类型 + AIR 声明在显示类上的两个挂点。**参考文档对这个包不完整**（漏 `sendEvent`、`errno` 写成 `int`、声称无读屏器时 `updateProperties()` 抛 `IllegalOperationError`），因此**全部口径以 `adl 51.4.1` 实测为准**（`temp/accprobe/adl/Probe{,2..8,10,11,12,13}.as`，`mxmlc` + `adl.exe`）。
+
+**落地内容**
+
+- `src/symbols.ts`：`Accessibility`（`final`、静态 `active`/`updateProperties`/`sendEvent`，用 `reflectFqn` 走内建类对象分支，使 `new (Accessibility as Class)()` 也抛 `#2012`）、`AccessibilityProperties`（6 个公开字段，shell + `SHELL_CTOR_EXTRA` 三个空串）、`AccessibilityImplementation`（`stub:Boolean` + `errno:uint` + 12 个可覆盖方法）、`ISearchableText` / `ISimpleTextSelection`（只读 getter 接口）；`DisplayObject.accessibilityProperties` 与 `InteractiveObject.accessibilityImplementation` 两个 `isAccessor` 字段（tag 11 props 行 + 写屏障 + GC 精确扫描）。
+- `src/emit.ts`：`emitAccessibilityImplMethod` 写出 **AIR 实测的基类体**（十个静默默认 + `get_accRole`/`get_accState` 抛 `Error #2143`/`#2144`），**不走 `as_shell_unsupported` 空壳**；`Accessibility_new` 抛 `ArgumentError #2012`、`sendEvent` 的 `source == null` 抛 `TypeError #2007`、`updateProperties()` 是不抛异常的空操作、`active` 恒 `false`；`emitCapabilitiesConst` 新增 `hasAccessibility`（如实答 `false`）。
+- **顺带修掉一个共享语义缺陷**：`var s:String = null; s === null` 此前被**编译期折叠为 `false`**（`!==` 折叠为 `true`），把 `String` 空值守卫整体反转。`adl` 实测（`Probe12.as`）`s === null` / `s !== null` / `null === s` / `t.fs === null` = `true` / `false` / `true` / `true`。修复只把 **`String` 与 `null` 的严格比较**改成指针测试；基元仍折叠（永不为 `null`），副作用保留（`f() === null` 仍调用 `f`）。影响所有 `String` 空值守卫，由全量回归验证。
+- 示例与钉：`examples/accessibility.as`（63 条断言）+ `test/unit/accessibility.ts`（生成 C 结构钉 + 两条负例：final 继承、`Shape` 无 `accessibilityImplementation`）；`test/unit.ts` 注册。
+- 文档：`docs/zh-cn/accessibility.md` / `docs/en/accessibility.md`（含「本构建不做什么」与五条先前存在的残留），两份 README 的内建表与示例表各补一条。
+
+**诚实边界**：**没有平台无障碍桥**（Windows UIA / macOS NSAccessibility 仍缺，已登记主表），因此 `active === false`、两个静态方法不回调任何实现（与 adl 无读屏器时一致）、`Capabilities.hasAccessibility === false`（AIR 桌面端为 `true`）——不谎报能力。
+
+**本阶段量出并登记的五条先前存在残留**：`describeType` 与 AIR 的形态差异（静态成员缺席 / 接口形态 / 成员顺序 / 内建 metadata）、Class 对象上的动态建属性被编译期拒绝、通过 Class 值动态读静态方法**生成非法 C**、通过 Class 值动态写只读静态报 `#0` 而非 `#1074`、平台无障碍桥。另纠正了本表 `flash.accessibility` 行里两处错误实测（`describeType(DisplayObject)` 其实**列出**挂点；类型化实参不足是 `mxmlc` **编译期**错误而非运行时 `#1063`）。
+
+**验收**：全量 `node test.ts` **766 tests / 758 passed / 3 failed / 5 skipped**——三条红全是既有基线（`unit: emit/StringAccumulator`、`unit: build/Yuv420HostManifest`、`unit: platform/WindowSystemLimitsAndGestures`），本阶段新增的 `example: accessibility.as` 与 `unit: emit/Accessibility`（44 条钉）全绿；`npm run test:unit` **404 / 401 / 3 / 0**，同样只有那三条基线。
 
 ### 阶段四百七十二：`Sound` 动态播放 `SampleDataEvent`（播放方向，v0.4.454 → v0.4.455）✅ 已完成
 

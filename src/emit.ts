@@ -399,6 +399,16 @@ const SHELL_CTOR_EXTRA = new Map<string, string[]>([
     'o->ipVersion = (char*)"IPv4";',
     'o->prefixLength = -1;',
   ]],
+  // flash.accessibility.AccessibilityProperties (stage 473): AIR's three String
+  // fields default to the EMPTY STRING, not null (measured on adl 51.4.1,
+  // temp/accprobe/adl/Probe4.as B). The shell auto-ctor only fills arrays /
+  // vectors, and gc_alloc leaves a char* slot NULL, so the three literals are
+  // installed here. The three Booleans already default to false.
+  ['AccessibilityProperties', [
+    'o->name = (char*)"";',
+    'o->description = (char*)"";',
+    'o->shortcut = (char*)"";',
+  ]],
 ]);
 
 export class Emitter {
@@ -4918,6 +4928,9 @@ export class Emitter {
           continue;
         }
         if (name === 'NetworkInfo' && mname === 'findInterfaces') { this.emitNetworkInfoFindInterfaces(); continue; }
+        // flash.accessibility.AccessibilityImplementation (stage 473): AIR's base
+        // bodies, NOT shell stubs -- see emitAccessibilityImplMethod.
+        if (name === 'AccessibilityImplementation') { this.emitAccessibilityImplMethod(mname, m, info.importAlias); continue; }
         // flash.media.Microphone capture controls (B1b, stage 425). setLoopBack(true)
         // starts the WASAPI capture worker (as_mic_start), false stops it and resets
         // activityLevel to -1 (AIR). setSilenceLevel writes the real fields and pushes
@@ -5275,6 +5288,58 @@ export class Emitter {
     }
     this.line(`as_shell_unsupported((char*)"${this.escapeCString(label)}");`);
     if (ret.kind !== 'void') this.line(`return ${this.shellZero(ret)};`);
+    this.indent--;
+    this.line('}');
+  }
+
+  // flash.accessibility.AccessibilityImplementation's BASE bodies (stage 473),
+  // measured on adl 51.4.1 (temp/accprobe/adl/Probe4.as D/E/F, Probe5 §3-4,
+  // Probe6 §1, Probe8 §2-3). AIR's base class is SILENT: ten of the twelve answer
+  // a null / 0 / false / no-op default and get_accRole / get_accState THROW Error
+  // #2143 / #2144. They are emitted here rather than through emitShellStub because
+  // a stub would also print the loud as_shell_unsupported warning, which AIR does
+  // not -- the base class is a legal default, not an unimplemented member.
+  // Measured details: `stub = true` does NOT change the two throws (Probe4 E); a
+  // caught #2143 leaves errno at 0 (Probe4 F); no argument is validated --
+  // get_accName(-1) / get_accName(4294967295) both answer null (Probe5 §4,
+  // Probe8 §3) and isLabeledBy(null) answers false (Probe8 §2); get_accSelection /
+  // getChildIDArray / accLocation answer null, NOT an empty Array (Probe4 D).
+  private emitAccessibilityImplMethod(mname: string, m: MethodInfo, importAlias: Map<string, string> | undefined): void {
+    const args = `void* _this${this.shellArgs(m.params, importAlias)}`;
+    this.line(`${this.cTypeName(m.returnType)} ${this.memberCName('AccessibilityImplementation', mname)}(${args}) {`);
+    this.indent++;
+    const firstParam = args.indexOf(', ');
+    if (firstParam >= 0) {
+      for (const p of args.slice(firstParam + 2).split(', ')) this.line(`(void)${p.slice(p.lastIndexOf(' ') + 1)};`);
+    }
+    this.line('(void)_this;');
+    switch (mname) {
+      case 'get_accRole':
+        this.line('as_throw(Error_new((char*)"Error #2143: AccessibilityImplementation.get_accRole() must be overridden from its default.", 2143));');
+        this.line('return 0;');
+        break;
+      case 'get_accState':
+        this.line('as_throw(Error_new((char*)"Error #2144: AccessibilityImplementation.get_accState() must be overridden from its default.", 2144));');
+        this.line('return 0;');
+        break;
+      case 'get_accFocus':
+        this.line('return 0;');
+        break;
+      case 'isLabeledBy':
+        this.line('return false;');
+        break;
+      case 'accLocation':
+        this.line('return as_v_null();');
+        break;
+      case 'accDoDefaultAction':
+      case 'accSelect':
+        break;
+      default:
+        // get_accName / get_accValue / get_accDefaultAction (String) and
+        // get_accSelection / getChildIDArray (Array): AIR answers null.
+        this.line('return NULL;');
+        break;
+    }
     this.indent--;
     this.line('}');
   }
@@ -15808,6 +15873,35 @@ this.line('AS_bake_pend_n = 0;');
     // `public final class IME` has no public constructor: AIR throws #2012
     // (measured message: "IME$ class cannot be instantiated.").
     this.line('IME* IME_new(void) { as_throw(Error_new((char*)"Error #2012: IME$ class cannot be instantiated.", 2012)); return NULL; }');
+    this.line('');
+    // ---- flash.accessibility.Accessibility (stage 473) ----
+    // The whole class is static, so the only instance code is the pair below.
+    this.line('void Accessibility_ctor(Accessibility* o) { Object_ctor((Object*)o); }');
+    // `public final class Accessibility`: mxmlc ACCEPTS `new Accessibility()` (and
+    // `new (Accessibility as Class)()`), and adl answers ArgumentError #2012
+    // (measured, temp/accprobe/adl/Probe6.as K). The `$` in the message is AIR's
+    // own spelling for a class with no instantiable constructor.
+    this.line('Accessibility* Accessibility_new(void) { as_throw(ArgumentError_new((char*)"Error #2012: Accessibility$ class cannot be instantiated.", 2012)); return NULL; }');
+    // `active` reports whether a screen reader is attached. This build has no
+    // platform bridge (Windows UIA / macOS NSAccessibility are open items), so the
+    // honest answer is false -- the same value adl gives on a host with no screen
+    // reader (Probe4 K, Probe6 §4).
+    this.line('bool Accessibility_get_active_static(void* _this) { (void)_this; return false; }');
+    // sendEvent(source, eventType, childID, nonStandard = false): a null source is
+    // TypeError #2007; anything else is accepted and, with no screen reader
+    // attached, reaches NO AccessibilityImplementation (0 callbacks measured,
+    // Probe4 I). Every eventType/childID value was accepted, on-stage or not.
+    this.line('void Accessibility_sendEvent_static(DisplayObject* source, unsigned int eventType, unsigned int childID, bool nonStandard) {');
+    this.indent++;
+    this.line('(void)eventType; (void)childID; (void)nonStandard;');
+    this.line('if (source == NULL) { as_throw(TypeError_new((char*)"Error #2007: Parameter source must be non-null.", 2007)); return; }');
+    this.indent--;
+    this.line('}');
+    // updateProperties(): accepted with no screen reader and with or without an
+    // attached implementation (Probe4 H/I). The published reference says it throws
+    // IllegalOperationError without an active screen reader; adl 51.4.1 does not,
+    // and this build follows the measurement.
+    this.line('void Accessibility_updateProperties_static(void) { }');
     this.line('');
     // Stage 41: Stage now carries the desktop AIR stage properties as fields.
     // Defaults match AIR: white background, HIGH quality, TOP_LEFT align,
@@ -40409,6 +40503,22 @@ void FileStream_writeObject(void* _this, as_value v) {
           return { code: pure ? result : `((${prim.code}), ${result})`, type: { kind: 'bool' } };
         }
       }
+      // A String-typed slot CAN hold null -- AS3 has no non-null String type, a
+      // declared `var s:String;` starts as null and `s = null` is legal -- so the
+      // STRICT form is a pointer test too. Without this the `!sameEqFamily` fold
+      // below answered `false` for every `s === null` (and `true` for `!==`),
+      // silently inverting null guards on String fields: measured on adl 51.4.1
+      // (temp/accprobe/adl/Probe12.as) `s === null` / `s !== null` / `null === s` /
+      // `t.fs === null` are true / false / true / true, while the loose `==` this
+      // emitter already emitted was correct. The primitive fold above stays: an
+      // int/Number/Boolean is never null.
+      if (strict && nullTyped(l.type) !== nullTyped(r.type)) {
+        const other = nullTyped(l.type) ? r : l;
+        if (other.type.kind === 'string') {
+          const cmp = `(${other.code} == NULL)`;
+          return { code: op === '!==' ? `(!${cmp})` : cmp, type: { kind: 'bool' } };
+        }
+      }
       if (this.needsDynamicEquality(l.type, r.type)) {
         // Strict equality (`===`/`!==`) dispatches on tag only; loose (`==`/`!=`)
         // is ES3 Abstract Equality (undefined == null, and a String/Boolean
@@ -44033,6 +44143,14 @@ void FileStream_writeObject(void* _this, as_value v) {
       case 'screenColor': return { code: '"color"', type: { kind: 'string' } };
       case 'pixelAspectRatio': return { code: '1.0', type: { kind: 'number' } };
       case 'hasAudio': return { code: 'true', type: { kind: 'bool' } };
+      // hasAccessibility: AIR desktop answers TRUE (measured on adl 51.4.1,
+      // temp/accprobe/adl/Probe10.as) because the runtime can talk to a screen
+      // reader; `Accessibility.active` is what reports an ATTACHED one. This build
+      // has no platform bridge (Windows UIA / macOS NSAccessibility are open
+      // items), so the honest answer is false: reporting true would tell a caller
+      // to expect callbacks that never come (AGENTS.md §1.5 -- report a missing
+      // capability, never simulate it).
+      case 'hasAccessibility': return { code: 'false', type: { kind: 'bool' } };
       default:
         throw new CodegenError(`unknown Capabilities constant '${name}'`);
     }
