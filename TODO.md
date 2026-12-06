@@ -6834,7 +6834,7 @@ miniaudio **v0.11.25**，4.1 MB / 95,864 行。）
 - **收尾又补了第 10 轮探针（`gen10.ts`）**：`Sound.load` 的**失败面**——缺失文件与**不可解码的负载**在 adl 上都派 `ioError`、`errorID=2032`、**不派** COMPLETE、也没有 OPEN，但 `url` 读回**非 null**。这轮当场挖出**两个真 bug**：① 我们的 `Sound` `ioError` 事件**没写 `errorID`**（文案里有 2032、事件上是 0）⇒ 补上「事件也带号」，并把 `test/unit/transport.ts` 的「每个 ioError 都带号」计数从 3 收到 **5 个点位**（该断言就是为这类漏写设计的）；② 一个**不是音频的文件**我们会派 `COMPLETE`（空声音），adl 是 `ioError 2032`（AIR 先解码再报完成）⇒ `Sound__finish` 增加解码失败分支。两个 bug 都只被**这一轮**暴露（前 9 轮都喂的是真音频）。
 - **验收证据**：`temp/audioprobe/diffall.sh` → **14 轮 PASS / 0 轮 DIFF / 5 轮 N/A**（两个网络若干字段级归一化见 `divergences.sed`；N/A 的每轮原因写在脚本的轮次表里——adl 自身卡死 VBR / 参考被看门狗截断 / 旧生成器场景被饿死）。另有三支后端级探针逐位对齐：`temp/audiomini/{dectest,id3test,specprobe}.c`（标称帧数、ID3 逐字段、波形峰值）。
 - **示例**：`examples/audio.as` + `examples/audio.build.json`（`test/examples.ts` 的 `EXAMPLE_ARGS` 传入清单）——自带 44100 帧 PCM 音源，**不需要素材文件**，并按 `SoundMixer.areSoundsInaccessible()` 分叉：CI 无声卡时走「如实报明」支路（`play()` 返回 `null`、`computeSpectrum` 数组原样不动），本机有声卡时走真实播放支路，两条支路都已实测通过。
-- **差异清单**：`audio.md` §14（8 条，含 adl 自身在本平台的坏路径：PCM 搬运恒 0、VBR 卡死、`play(length)` 卡死、FFT 整形不可反推）。其中「类实例隐式 `toString` / `Error.name` 缺失」「`SampleDataEvent` 动态音频」两条**与音频无关或属未实现范围**，入下方遗留表。
+- **差异清单**：`audio.md` §14（8 条，含 adl 自身在本平台的坏路径：PCM 搬运恒 0、VBR 卡死、`play(length)` 卡死、FFT 整形不可反推）。其中「类实例隐式 `toString` / `Error.name` 缺失」**与音频无关**，入下方遗留表。**（已更正 2026-12-06：`SampleDataEvent` 动态音频已于阶段四百七十二 落地，见 `audio.md` §16，不再是遗留项。）**
 - **文档同步**：`audio.md`（zh/en）状态横幅 + §13 实测口径 + §14 差异清单；`README-CN.md` `flash.media` 段。
 - **收尾补记（2026-10-06，demo 帧音效静音定位）**：用户放开 `examples/air-starling-demo` 的 `Sound` 后发现 `adl` 参考与 AOT 产物**都无声且无报错**。定位到**应用侧**一行缺陷：`starling/assets/AssetManager.as` 构造器的 `registerFactory(new SoundFactory())` 被注释掉，mp3 于是落到兜底工厂 `ByteArrayFactory`（优先级 -100、`canHandle` 对任何 `ByteArray` 恒真），被当**裸字节**注册 ⇒ `getSound("wing_flap")` 恒 `null`、`setFrameSound(2, null)` 静默无效。放开该行后两端实测 mixer 均有输出（adl 峰值 0.74→1.46、AOT 0→0.65，且 AOT 探针**未**直接 `playSound`，故的确来自帧音效）。探针 `temp/soundprobe/`（adl，子类化 `Demo` 免手点入 `MovieScene`）+ `temp/demosound/`（AOT 同构）；口径已写入 `audio.md` §13.4（zh/en）。顺手复验 `--air-app` 会因 demo 用到 `flash.media` **自动**写入 `vendor/audio_glue.c`/`ASC_HAVE_AUDIO=1`/`CoreAudio`+`AudioToolbox`，重建后的 `Starling-Demo.build.json` 与用户手改版**逐字节等价**。本行**不在本表**（应用侧修复，非编译器缺口）；过程中另发现两个**编译器**缺口，已登记下方遗留表（`is` 右操作数为 Class 变量；`*` 类型上的 `Vector.length`/下标）。
 
@@ -20969,6 +20969,13 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 > 该项 150 轮时修好后读数是 `0 ms`（`getTimer` 1 ms 分辨率下护栏失效），故抬到 2000 轮，
 > 旧读数按 ×13.3 换算。
 
+> **2026-12-06 追加（阶段四百七十二：`Sound` 动态播放 `SampleDataEvent`）**：**移出 1 行 / 改写 0 行 / 新登记 0 行** ⇒
+> 主表 **87 → 86 行**（`未开始` 61 → **60**，`部分完成` 18 / `调研完成·实现暂缓` 2 / `已修` 5 / `复核销账` 1 不变；
+> 87 这个基数比上一条记账的 82 多出 5 行，是 EP/DM/PV/MRT 四轮并发会话在表内改写的「已修/复核销账」行）。
+> 移出的是「**动态音频**（`SampleDataEvent`/`sampleData`）未实现」那行：播放方向已落地（采集方向早在阶段四百二十五
+> 完成），口径见 `docs/{zh-cn,en}/audio.md` §16 与 `test/unit/sound-sampledata.ts`（58 钉）。
+> 该行原文还写着「本子集当前**没有** `SampleDataEvent` 类」—— 自阶段四百二十五 起就已过期，本轮一并销账。
+
 > **2026-11-22 追加（复核毕业：初始窗框/客户区单位）**：**移出 1 行 / 改写 0 行 / 新登记 0 行** ⇒
 > 主表 **87 → 86 行**（`未开始` 66 → **65**，`部分完成` 20 / `调研完成·实现暂缓` 1 不变）。该行修复其实
 > 早已于 **v0.4.357（2026-11-08）** 落地（`--air-app` 定义 `ASC_WINDOW_FRAME_SIZE`，`Stage_showWindow`
@@ -20991,7 +20998,6 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | **`ExtensionContext` 还有 4 个 AIR 50 成员未建模**（`functions` / `knownExtensions` / `getExtensionInfo` / `loadExtension`） | 未开始（2026-10-17 阶段一百七十八·二 逐项查 AIR 参考时登记） | 已落地的 A 面是 `createExtensionContext` / `call` / `dispose` / `getExtensionDirectory` / `actionScriptData` + `StatusEvent`（与 `ANEWinCore` 的真实用量完全覆盖）。**`loadExtension` 不是小修**：它是**延迟加载**——扩展在**首次 `call` 时**才 `LoadLibrary` + initializer，要把 C 面的加载时机从「构造 `ExtensionContext` 时」移到「首次调用时」并缓存；`functions`/`knownExtensions`/`getExtensionInfo` 是只读反射面。（另：`extensionID` **已删** —— AIR 没有这个属性，`mxmlc` 拒绝 + `adl` 报 `#1069`，已按 AIR 对齐，不入本表） | 先补 `adl` 实测采集这四个成员的真实形态（`functions` 是 `Object` 还是数组、未知 id 时是 `null` 还是空表），再按实测落地；`loadExtension` 独立立项（它要动 C 面时序） |
 | **iOS 上的 ANE 没有（也不会有同样形态的）宿主库** —— FRE 宿主运行时 `asaot` 已出 Windows 两个位宽与 **macOS**（`lib/bin/macos-x86-64/libasaot.dylib`，通用二进制，阶段二百零七）；`ios-arm64/` 仍不存在 | **部分完成**（macOS 端 2026-10-20 阶段二百零七 落地并实测；iOS 端未开始） | macOS 端**已完成**：`lib/build-asaot.sh` 出通用 dylib、`src/fre.ts` 有 POSIX 分支（`dlopen`/`dlsym`/`_NSGetExecutablePath`/递归锁/pthread）、`lib/asaot.h` 的 POSIX 侧补齐 `ASAOT_HOST` 三态、`examples/ane`+`ane-app` 在 macOS 上真跑（46 条断言）、宿主库名收成 `aneHostLibName()` 一处。**iOS 不是把同一件事重做一遍**：iOS 把扩展**静态链进应用镜像**，没有 `dlopen` 这一步，`asaot` 会是一份静态库、initializer 由**直接符号引用**到达 ⇒ 落地起点是定「**谁调用 initializer**」（应用侧还是运行时侧的启动钩子），而不是重编一遍宿主库。当前行为仍是**响亮抛错并说明原因**（`aneHostLibName()` 对 `iPhone-ARM` 抛），不静默降级。 | iOS 端：先定 initializer 的调用方，再出 `lib/bin/ios-arm64/` 的静态库形态
 | `extends <内建类型>`（含 **`extends Array`**）不支持 —— 闭包内 **2 个文件**用它（`src/com/hurlant/util/der/Sequence.as`、`src/com/fiCharts/utils/graphic/StyleManager.as`），AIR 合法 | **部分完成**（2026-10-08 阶段一百一十八 重评估闭包时实测登记；**2026-10-11 阶段一百三十六**：`extends Array` 已落地——`ClassInfo.arrayBacked` + 隐藏 `as_array* _arr` 槽承担全部 Array 操作，C 侧超类记 `Object` 保指针布局兼容，`arrayBacked` 沿超链传递；**`String`/`Number`/`int`/`XML`/`Function` 等内建仍响亮报错**） | `resolveType('Array')` 给 `{kind:'array'}`、**无 `className`** ⇒ 旧码盲取 `.className` 报一字面的 `unknown superclass 'undefined' of 'Sequence'`（离原因很远）。现按 kind 分派：接口 ⇒ `cannot extend interface 'I'`；其余非类 ⇒ `unsupported superclass 'Array' of 'E': subclassing built-in types is not implemented`（带行列号）。**AIR 接受 `extends Array`**（mxmlc 51.4.1 实测），故这是**遗留缺陷**而非增强：子类数组需真实运行期支持（元素存储 / `length` / 全部 Array 方法在子类上的行为、`Vector` 与 `Array` 的元数据、`is Array` 沿链判定） | 立项前先量清面上：用 `adl` 实测「子类数组」的全部可观测差异（`a.length`、索引、`push` 等方法返回的是子类还是 `Array`、`getQualifiedClassName`、`is Array`/`is E`），再决定是「真做子类存储」还是「仅报精确错误 + 建议改写」。**先实测再动**（不得凭直觉定语义） |
-| **动态音频**（`SampleDataEvent`/`sampleData`）未实现 | 未开始（2026-10-06 阶段九十六 登记；属 D 步的一部分，本轮**主动不做**） | adl 51.4.1 实测：给 `Sound` 加 `SampleDataEvent.SAMPLE_DATA` 监听器后 `play()` 返回**真实 channel**（`temp/audioprobe/adlref/adl9.txt` 的 `F dyn play=true len=0`），AIR 随后按 `bufferTime` 派 `sampleData` 让应用自己喂 PCM。本子集当前**没有** `SampleDataEvent` 类 ⇒ 依赖它的程序（自制合成器/流式 PCM）无法移植。其余 `flash.media` 面（A/B/C + `extract`/`loadPCMFromByteArray`/`computeSpectrum`）已在 v0.4.69 落地 | 后续子阶段：加 `SampleDataEvent` 类（`data:ByteArray`、`position:Number`）+ 在混音回调里挂「应用喂数」通道（**线程红线**：喂数在 AS3 线程、混音在音频线程，需无锁环；口径见 `audio.md` §13.2）。除非有真实 demo 需要，优先级低于 `[Embed]` |
 | IME **合成期**的 `.text` 口径未实测（合成串到底进不进 `.text`） | 未开始（2026-10-04 阶段九十四·十七 主动登记；**未实测项**；2026-10-11 阶段一百三十五 复核仍无法实测） | 本阶段把合成串实现为**预览**（`.text`/caret/选区/`numLines`/`textWidth` 不动、不派 `change`），理由是：本机**无法把真实输入法接到 `adl`**——① `TISSelectInputSource(WeType)` 让 python 进程 `SIGTRAP`（exit 133）；② 输入源是**按应用（per-app）**的，`TIS` 只能改调用者自身，`adl` 拿不到；③ 菜单栏输入法菜单未启用（`Ctrl+Space` 旋转也无效）。因此「合成期 AIR 的 `.text` 含不含合成串」这一条**没有实测口径**，是**选择**而非复刻 | 立项：在一台输入法可用的机器上写 `adl` 探针——合成中每帧 dump `text`/`text.length`/`caretIndex`/`numLines`/`textWidth` 与 `change` 次数；若 AIR 确实把合成串算进 `.text`（则我们当前的「预览」模型需要改），再按实测重写；同时实测 `IMEEvent` 的事件序与 `data` 载荷 | **2026-10-11 阶段一百三十五 复核**：本机（Windows）**确有中文输入法**（`IME.conversionMode` 初值 `ALPHANUMERIC_HALF`、设 `CHINESE` 成功 ⇒ 装了中文 IME），故「在一台输入法可用的机器上写探针」在本机**可行**，只差「驱动 `adl` 窗口 + 真实输入法」（`act_ui` 键注入/切焦点）——本轮未做（预算给了 L8148 实现）；结论仍是**选择**而非复刻，**未变**（`examples/textedit.as` 与 `examples/ime.as` 已能无平台输入法地跑完整条合成→提交链） |
 | `IMEEvent` 事件族（`imeCompositionStart`/`Update`/`End`）**不可达** | **部分完成**（2026-10-11 阶段一百三十五：类已实现，事件仍无源可发） | mxmlc **拒绝** `IME.addEventListener(...)` 的静态调用（「可能未定义」）；AIR 文档口径是「未设 `imeClient` 时运行时用 out-of-line 合成，最终结果作为 `TextEvent.TEXT_INPUT` 送出」⇒ TextField 路径上唯一可观测的口径就是**提交时的 `TEXT_INPUT`**（阶段九十四·十七 已接）。**2026-10-11 补测（`adl 51.3.2`，`temp/imeprobe/`）**：`IMEEvent.IME_COMPOSITION == "imeComposition"`、`IME_START_COMPOSITION == "imeStartComposition"`；`new IMEEvent("imeComposition").text` 是 **`""`**（继承自 `TextEvent`）、**没有 `data`**（`#1069`）、`imeClient` 存在；类参考确认继承链是 `IMEEvent → TextEvent → Event`、构造器 `(type, bubbles=false, cancelable=false, text="", imeClient=null)`、`bubbles=false`。 | **已实现类本身**（`src/symbols.ts` 的 `IMEEvent` + `src/emit.ts` 的 `IMEEvent_ctor`/`_new`，示例与单元组同上）：可 `new`/可 `dispatchEvent`/`text` 默认 `""`、`imeClient` 带写屏障，与 AIR 同形状；**我们永不由运行时派发**（无输入法源）。 | 事件序仍**未实测**（需真实输入法环境 + `imeClient` 协议）；`IME_START_COMPOSITION` 的派发条件仍未定 ⇒ 保持「不发」不静默 |
 | web 目标**合成事件未接**（`compositionstart`/`compositionupdate`/`compositionend`） | 未开始（2026-10-04 阶段九十四·十七 主动登记） | native 侧已接 `SDL_TEXTEDITING` → `"textEditing"` 通道；web 侧 `vendor/web_glue.cc` 既没有键盘通道（既有遗留行）也没有合成事件通道，故浏览器下 IME 的 marked text **完全不可见**（提交路径 `input` 事件同样未接）。属**明确的未支持**，不静默降级 | 与「web 目标键盘与剪贴板未接线」同批立项：DOM 的 `compositionstart/update/end` → 帧边界队列 → 与 native 同一条 `"textEditing"` 语义（marked text + caret）；`beforeinput`/`input` → `sk_window_text_take` 等价物 | **2026-10-11 阶段一百三十五 复核**：web 侧仍是**未接线**（`vendor/web_glue.cc` 既无键盘通道也无合成事件通道），属明确未支持、不静默降级；本轮只做了 native 侧的 `flash.system.IME`/`IMEEvent`，未动 web |
@@ -23715,6 +23721,54 @@ AIR 用 UTF-16 存储，`charCodeAt`/`substring` 是 O(1)，我们每个切片�
   **−17%**（阶段四百四十三）把它抵平到 **196–202**。也就是说「UTF-8 存储 + 对齐 UTF-16 特性」
   这条路**已经不再比换表示更贵**，只是 `cjkscan` 这种「非 ASCII 随机访问」形状上仍慢一拍。
 - ⇒ 这不是实现缺陷，是**表示选择**；已从遗留表移出，本文节即该项的最终记录。
+
+### 阶段四百七十二：`Sound` 动态播放 `SampleDataEvent`（播放方向，v0.4.454 → v0.4.455）✅ 已完成
+
+**触发**：用户问「编译器里的动态音频（`Sound` + `SampleDataEvent`/`sampleData`）是不是还没实现」。核实结果分两半：
+`SampleDataEvent` 类本身**早在阶段四百二十五**（`Microphone` 采集方向）就已存在并派发，**播放方向确实没做** ——
+而且不是「报明不支持」而是**静默错行为**：给已 `loadPCMFromByteArray` 的 `Sound` 加监听器后 `play()` 照旧返回 channel
+并播旧缓冲、事件数恒 0（应用以为进了动态模式）；空 `Sound` 加监听器则抛 `#2068`（AIR 返回真实 channel）。
+
+**adl 51.4.1 定标**（`temp/sdprobe/adl{,2,3}` 三轮，**不照语言参考**——参考有两处与实测不符）：
+空 `Sound` 无监听器 ⇒ `#2068`（与设备无关）；有监听器 ⇒ 真实 channel + 持续 `sampleData`；已加载 `Sound`
+加监听器 ⇒ 只播 PCM、**0 个事件**。块契约：大端 `ByteArray`、整条流**复用同一实例**、进入 handler 时
+`position == 0` 且 `length` 不清空、按 handler 返回时的 `position` 取数、`position` 以 44.1 kHz 立体声帧计、
+有效块 **2048–8192 帧**（2047 / 16384 帧收流，**8193..16383 未实测**）、写 0 样本只派一次并结束。
+事件面：结束只发 **`SoundChannel.soundComplete`**（`Sound` 上**没有** `complete`）；`stop()` 立即停派、`position`
+归 0、**不**发 `soundComplete`；移除监听器 ⇒ 停派 + 排空后发 `soundComplete`；同一 `Sound` `play()` 两次 ⇒
+两个独立 channel。方法门控：`length/bytesTotal/bytesLoaded=0`、`isBuffering=false`、`url=null`、`id3` 非 null、
+`extract()=0`、`close()` 抛 `#2029`、`load()` 抛 `#2037`、`loadPCMFromByteArray()` 成功。
+`startTime`：前 3 个事件 `position` **不含**偏移，第 4 个起加上并丢弃那些帧（实测 `0,4096,8192,16698,20794`）。
+
+**实现**（四处，全在既有接缝上，**不新增后端**）：
+- `vendor/audio_glue.c`：`as_audio_live_open/write/rewind/close` 早已存在（NetStream 活 PCM），本轮补
+  `as_audio_live_queued`（锁内读水位）、`as_audio_live_compact`（丢已播帧 + 同步游标，留 2048 帧插值余量）、
+  `as_audio_voice_cursor`（缓冲相对游标），`as_voice.dropped` 让 `position` 在压缩后仍单调。
+  **压缩是必须的**：注册表槽从不归还，不压就会把喂过的每一帧都留住。
+- `src/runtime.ts`：动态流注册表（`channel`/`sound`/`data` 三根）+ `as_snd_dyn_mark_roots` 进
+  `gc_mark_internal_roots`；`as_snd_dyn_dispatch` 由 `as_async_tick_with` 在**帧边界**调用；无后端分支给全套桩。
+- `src/symbols.ts`：`Sound._snd_dynba` + `SoundChannel` 的 `_ch_dynbuf`/`_ch_snd`/`_ch_dynbase`/`_ch_dynpos`/
+  `_ch_dynskip`/`_ch_dynskip0`/`_ch_dynev`/`_ch_dynlast`/`_ch_dyndead`。
+- `src/emit.ts`：`Sound_play` 的动态分支（**监听器判定在 `#2068` 之前**）、`Sound_load` 的 `#2037` 门、
+  `SoundChannel_stop`/`__voiceDone`/`SoundMixer_stopAll_static` 清注册表、`as_snd_dyn_dispatch` 泵（4 事件预填 +
+  一块余量、2048..8192 帧界、大端 float32 转换、欠喂/超限收流、handler 内 `stop()` 的重入守卫）。
+**线程红线不变**：事件构造与 `ByteArray` 读写全在 AS3 帧边界，混音线程只碰固定声道槽与 `malloc` 的 PCM。
+
+**验收**：`temp/sdprobe/aot{,2}.as` 逐项对齐上表（`#2068`/`#2037`/`#2029`、六个事件的 `position` 与同实例 `data`、
+欠喂 ⇒ 1 事件 + `soundComplete` + `position=46.417`、超限 ⇒ 1 事件 + `soundComplete`、移除监听器 ⇒ 0 新事件 +
+`soundComplete`、已加载 `Sound` ⇒ 0 事件）；`examples/sound-sampledata.as` + 清单两条支路（有声卡 6 事件 /
+无声卡 `play()` 返回 `null`）都实测通过；`unit: emit/SoundSampleData` 58 钉（含一条**如实标注**「8193..16383
+未实测」的块界钉）。**全量 `node test.ts`：764 测试 / 756 通过 / 3 失败 / 5 跳过** —— 3 红全是既有基线
+（`emit/StringAccumulator`、`build/Yuv420HostManifest`、`platform/WindowSystemLimitsAndGestures`），本轮零新增。
+
+**过程教训**：`test/unit/testinfra.ts` 的 `UnitBarrel` 钉在首轮全量里**当场抓住**「新单元文件没进 `test/unit.ts`
+桶」——`npm run test:unit` 的 glob 会跑它、`node test.ts` 不会，两边都绿但安全网恰好在新工作上有个洞；这正是
+那条钉子存在的理由，补 import 后复跑才得到上面的数字。另外一个已修的不实标注：块上界钉原本写「实测 8193 收流」，
+实际探针只量了 8192 / 16384 两个点，已改为如实表述。
+
+**边界（如实）**：两个 channel 共享同一个 `data` 实例（AIR 是否按 channel 分实例**未实测**）；超限块直接丢弃
+（AIR 是否播前 8192 帧**未实测**）；活缓冲注册表槽**从不归还**（与既有 PCM/流式注册表同口径，靠 compaction
+压到一块余量）；无声卡构建 `play()` 返回 `null`（AIR 同口径）；web/WASI 仍无后端。
 
 ### 阶段四百七十一：`import` 的块作用域 + 自由函数签名按声明作用域解析（v0.4.446 → v0.4.447）✅ 已完成
 

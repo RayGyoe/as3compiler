@@ -343,6 +343,11 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // runner links the same glue but has no device, so the example branches on
   // SoundMixer.areSoundsInaccessible() and passes either way.
   'audio.as': ['--manifest', join(dir, 'audio.build.json')],
+  // Dynamic playback (Sound + SampleDataEvent): the app is the decoder, so the
+  // example needs the same real device seam as audio.as. It branches on
+  // SoundMixer.areSoundsInaccessible(), so a CI runner with no sound card still
+  // passes -- on the honest "null channel, no events" answer.
+  'sound-sampledata.as': ['--manifest', join(dir, 'sound-sampledata.build.json')],
   // G46: the PCM registry must grow past the old fixed 64-slot cap. Same audio
   // glue as audio.as; registers 80 PCM images and asserts none throws #2068.
   'audio-pcm-registry.as': ['--manifest', join(dir, 'audio-pcm-registry.build.json')],

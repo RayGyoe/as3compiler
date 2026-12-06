@@ -594,7 +594,7 @@ COMPLETE at +25948ms length=1721861.224489796 bytes=13710403
 | 14.5 | **VBR/Xing 的 MP3** | `vbr.mp3`（LAME VBR，Xing 声明 78 帧、物理 79 帧）在 adl 上**永不派发 open/complete**（120 s 看门狗内只有 `START`），即卡死 | 走**物理帧游走**：79 帧 → `2063.6734693878 ms`（ffprobe 依 Xing 得 2038.37 ms） | 不复刻卡死（卡死不是可对齐的行为）；与我们 10 个 CBR 素材在 adl 上**逐位一致**的口径保持一致。Xing 时长与物理帧数是两件事，取后者 |
 | 14.6 | **`play(startTime ≥ length)`** | **卡死**（实测） | 夹取到 `frames`（首块即结束） | 同上：不复刻卡死 |
 | 14.7 | **`app:/` URL 文本** | `File.applicationDirectory` 相对路径解析成 `app:/…`（文件缺失与负载不可解码两种 `Sound.load` 失败的 `ioError.text` 亦然） | 绝对路径文本；**`errorID`（2032）、`len=0`、`buffering=true`、`url` 非 null 全部一致**（轮 10） | 属 `flash.filesystem` 的 URL 文本口径（非音频），已由 §13.2 的 `url` 语义覆盖「null vs 非 null」 |
-| 14.8 | **动态音频（`SampleDataEvent`）与 WASI/web 后端** | `play()` 派发 `sampleData` 让我们自己喂 PCM；`Sound` 加上 `SampleDataEvent.SAMPLE_DATA` 监听器后 `play()` 返回**真实 channel**（实测 `F dyn play=true len=0`） | 未实现 `SampleDataEvent`（录制到遗留）；WASI 无后端（`areSoundsInaccessible()=true`，`play()` 返回 `null`）；web 端当前清单**不接** glue，构建期**会警告**「this app uses flash.media, but the web build has no audio backend yet」。**阶段三百九十四起**，无解码器时**装载也成功**（不再把桩的 -1 翻成 `#2068`）：载荷收进 `AS_SND_NOCDC`、`length` 0、`play()` null，见 §6 | 均**如实报明**，不静默假成功（§1.5）。`SampleDataEvent` 已入 `TODO.md` 遗留待开发 |
+| 14.8 | **WASI/web 后端**（动态音频已落地，见 §16） | `play()` 派发 `sampleData` 让我们自己喂 PCM；`Sound` 加上 `SampleDataEvent.SAMPLE_DATA` 监听器后 `play()` 返回**真实 channel**（实测 `F dyn play=true len=0`） | 动态播放已实现（阶段四百七十二，口径与实测见 **§16**）；WASI 无后端（`areSoundsInaccessible()=true`，`play()` 返回 `null`）；web 端当前清单**不接** glue，构建期**会警告**「this app uses flash.media, but the web build has no audio backend yet」。**阶段三百九十四起**，无解码器时**装载也成功**（不再把桩的 -1 翻成 `#2068`）：载荷收进 `AS_SND_NOCDC`、`length` 0、`play()` null，见 §6 | 均**如实报明**，不静默假成功（§1.5）。`SampleDataEvent` 已从 `TODO.md` 遗留表移出 |
 
 ---
 
@@ -661,4 +661,79 @@ warning: this program uses flash.media, but this build links no audio backend: p
 Windows 后端都是运行期 `LoadLibrary`）。走 `--air-app` 时这一切已自动完成，无需手工维护清单；`examples/audio.build.json`
 仍是 **macOS 形态**（与仓库其它带 framework 的示例一致）—— 清单 schema 只有 `targets.<native|wasm>` 这一层，表达不了
 「按 OS」，故本机 Windows 上该示例仍红（属**宿主工具链缺口**，与既有基线一致），Windows 侧要复验请按上面两行手写清单。
+
+---
+
+## 16. 动态播放：`Sound` + `SampleDataEvent`（播放方向，阶段四百七十二）
+
+采集方向（`Microphone` → `SampleDataEvent`）自阶段四百二十五 起就有；本节是**另一半**——应用自己当解码器，
+往 `Sound` 里推 PCM。全部口径来自 `adl 51.4.1` 三轮探针（`temp/sdprobe/adl{,2,3}`），**不是语言参考**：
+参考文档有两处与 AIR 实测不符（见 §16.2 的结束事件与 §16.3 的错误号）。
+
+### 16.1 何时进入动态模式
+
+| 形态 | adl 实测 | 我们 |
+|---|---|---|
+| 空 `Sound` + **无**监听器 → `play()` | 抛 `#2068 Invalid sound.`（**与设备无关**） | 同（参数检查在设备回答之前） |
+| 空 `Sound` + **有** `sampleData` 监听器 → `play()` | 返回**真实 `SoundChannel`**，持续派发 `sampleData` | 同 |
+| **已加载数据**的 `Sound` + 监听器 | 只播已有 PCM，**一个事件都不派** | 同（监听器不改变已加载 `Sound` 的任何行为） |
+| 无声卡构建 | `play()` 返回 `null`、不派事件 | 同（`as_audio_ready()` 为假时动态分支直接返回 `null`） |
+
+### 16.2 事件与块的口径
+
+| 项 | adl 实测 | 备注 |
+|---|---|---|
+| `data` | **大端** `ByteArray`，整条流**复用同一个实例** | 与 `writeFloat`/`readFloat` 的默认端序一致 |
+| 进入 handler 时 | `position == 0`，**`length` 不清空** | 我们只把 `position` 置 0 |
+| 取数依据 | handler 返回时的 `data.position` | 写完把 `position` 重置为 0 会终止流 |
+| `position` 计数 | 44.1 kHz **立体声帧**，每事件 `+` 块大小 | 写 8192 个 float（4096 帧）⇒ 下一事件 `position` +4096 |
+| 最小有效块 | **2048 立体声帧**（4096 float） | 2047 帧 ⇒ 流结束（该短块仍入队） |
+| 最大有效块 | **8192 立体声帧**（16384 float） | 16384 帧 ⇒ 流结束（超限块丢弃）；**8193..16383 之间的真实阈值未实测**，我们一律按「> 8192 即结束」处理 |
+| 写 0 个样本 | 只派**一次**事件并立即结束 | |
+| 结束事件 | **`SoundChannel.soundComplete`**；`Sound` 上**没有** `complete` | 与语言参考的表述不同，按实测 |
+| `stop()` | 立即停止派发、`position` 归 0、**不**派 `soundComplete` | 已加载声音的 channel 反而保留位置 |
+| 移除监听器 | 停止派发，已缓冲音频播完后派 `soundComplete` | |
+| 同一 `Sound` `play()` 两次 | 两个独立 channel，各有独立 position 流 | 我们两条流各自一个活缓冲 |
+| `startTime` | 前 3 个事件的 `position` **不含**偏移，第 4 个起加上并丢弃那些帧 | 实测 `0,4096,8192,16698,20794`（`play(100)` ⇒ 4410 帧） |
+
+### 16.3 动态模式下的方法门控（adl 实测）
+
+`length` / `bytesTotal` / `bytesLoaded` = 0，`isBuffering = false`，`url = null`，`id3` **非 null**，
+`isURLInaccessible = false`，`extract()` 返回 0，`close()` 抛 `#2029`，`load()` 抛 `#2037`，
+`loadPCMFromByteArray()` 成功。参考文档写的是通用「invalid call」，实测是这两个具体错误号。
+
+### 16.4 实现落点
+
+- `vendor/audio_glue.c`：`as_audio_live_open/write/rewind/close` 早已存在（NetStream 活 PCM 用），本轮补
+  `as_audio_live_queued`（锁内读水位）、`as_audio_live_compact`（丢弃已播帧 + 同步游标，保留 2048 帧插值余量）、
+  `as_audio_voice_cursor`（缓冲相对游标）；`as_voice.dropped` 让 `position` 在压缩后仍单调。
+  **压缩是必须的**：注册表从不归还缓冲，不压就会把喂过的每一帧都留住。
+- `src/runtime.ts`：动态流注册表（`channel` / `sound` / `data` 三根）+ `as_snd_dyn_mark_roots` 进
+  `gc_mark_internal_roots`；`as_snd_dyn_dispatch` 在 `as_async_tick_with` 帧边界调用；无后端分支给全套桩。
+- `src/symbols.ts`：`Sound._snd_dynba`（整条流复用的 `data`）+ `SoundChannel` 的 `_ch_dynbuf` / `_ch_snd` /
+  `_ch_dynbase` / `_ch_dynpos` / `_ch_dynskip` / `_ch_dynskip0` / `_ch_dynev` / `_ch_dynlast` / `_ch_dyndead`。
+- `src/emit.ts`：`Sound_play` 的动态分支（**监听器判定在 `#2068` 之前**）、`Sound_load` 的 `#2037` 门、
+  `SoundChannel_stop` / `SoundChannel__voiceDone` / `SoundMixer_stopAll_static` 清注册表、`as_snd_dyn_dispatch`
+  泵（4 事件预填 + 一块余量、2048..8192 帧界、大端 float32 转换、欠喂/超限收流、handler 内 `stop()` 的重入守卫）。
+
+**线程红线**（沿用 §13.2）：事件构造与 `ByteArray` 读写全在 **AS3 帧边界**（`as_snd_dyn_dispatch` 由
+`as_async_tick_with` 调用），混音线程只碰固定声道槽与 `malloc` 的 PCM，**绝不碰 GC 堆**。
+
+### 16.5 验收
+
+- AOT 探针（`temp/sdprobe/aot{,2}.as`）与上表逐项一致：`#2068`/`#2037`/`#2029`、
+  `positions=0,4096,8192,16698,20794`、同实例 `data`、进入 `position=0`、`length` 保留、
+  欠喂 2047 帧 ⇒ 1 事件 + `soundComplete` + `position=46.417`（=2047/44.1）、超限 ⇒ 1 事件 + `soundComplete`、
+  移除监听器 ⇒ 0 新事件 + `soundComplete`、已加载 `Sound` ⇒ 0 事件。
+- `examples/sound-sampledata.as` + `examples/sound-sampledata.build.json`（`test/examples.ts` 的 `EXAMPLE_ARGS`
+  传入清单），两条支路都实测通过：有声卡走完整断言（6 事件），无声卡走「`play()` 返回 `null`、不派事件」。
+- `test/unit/sound-sampledata.ts`（`unit: emit/SoundSampleData`，58 钉）钉生成 C 的次序、块界、端序、GC 根与后端接缝。
+
+### 16.6 边界与未实测项（如实）
+
+- 同一 `Sound` 的两个 channel **共享同一个 `data` 实例**（按「整条流复用同一实例」的实测口径取一份）；
+  AIR 是否按 channel 分实例**未实测**。
+- 超限块直接丢弃；AIR 是否播放其前 8192 帧**未实测**，且 8193..16383 帧之间的真实阈值也**未实测**（探针只量了 8192 / 16384 两个点）。
+- 活缓冲的注册表槽**从不归还**（与既有 PCM/流式注册表同口径），靠 compaction 把保留量压到「一块余量」。
+- 依赖真实设备：无声卡构建下 `play()` 返回 `null`（AIR 同口径）；web/WASI 仍无后端。
 

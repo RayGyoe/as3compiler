@@ -2613,6 +2613,10 @@ export class SymbolTable {
         // progressive decoder (see Sound__feed). The job keeps the whole response,
         // so this offset is what stops each frame from re-feeding it.
         ['_snd_fed', sndF({ kind: 'uint' })],
+        // Dynamic playback (SampleDataEvent): the ONE ByteArray every event of this
+        // Sound carries as `data`. AIR reuses the same instance for the whole stream
+        // (measured), so it is created lazily on the first event and kept here.
+        ['_snd_dynba', sndF({ kind: 'object', className: 'ByteArray' })],
       ]),
       methods: new Map([
         ['play', sndm({ kind: 'object', className: 'SoundChannel' }, [
@@ -2681,6 +2685,24 @@ export class SymbolTable {
         ['_ch_ltr', schF({ kind: 'number' })],
         ['_ch_rtl', schF({ kind: 'number' })],
         ['_ch_rtr', schF({ kind: 'number' })],
+        // Dynamic playback (SampleDataEvent). _ch_dynbuf is the live backend buffer
+        // id, or -1 for a channel that plays a loaded sound -- which is what tells
+        // the two apart everywhere else (position, stop, soundComplete).
+        ['_ch_dynbuf', schF({ kind: 'int' })],
+        ['_ch_snd', schF({ kind: 'object', className: 'Sound' })],
+        ['_ch_dynbase', schF({ kind: 'number' })],
+        // Frames offered to the app so far (the SampleDataEvent.position stream),
+        // and the frames a startTime offset still has to skip out of the blocks it
+        // feeds. _ch_dynskip0 is the original offset, which the reported position
+        // adds back once the skip has begun.
+        ['_ch_dynpos', schF({ kind: 'number' })],
+        ['_ch_dynskip', schF({ kind: 'number' })],
+        ['_ch_dynskip0', schF({ kind: 'number' })],
+        // Events dispatched, and the size of the last block the app fed: the pump
+        // keeps one such block of headroom queued, which is AIR's cadence.
+        ['_ch_dynev', schF({ kind: 'int' })],
+        ['_ch_dynlast', schF({ kind: 'number' })],
+        ['_ch_dyndead', schF({ kind: 'int' })],
       ]),
       methods: new Map([
         ['stop', sctm({ kind: 'void' })],

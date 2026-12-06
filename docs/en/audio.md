@@ -642,7 +642,7 @@ do / why".
 | 14.5 | **VBR/Xing MP3s** | `vbr.mp3` (LAME VBR: Xing declares 78 frames, 79 physical) **never dispatches open/complete** on adl (only `START` within a 120 s watchdog) -- it hangs | we follow the **physical frame walk**: 79 frames -> `2063.6734693878 ms` (ffprobe reads the Xing count, 2038.37 ms) | a hang is not a behaviour to copy. Our walk matches adl bit-exactly for all 10 CBR fixtures; the Xing duration and the physical frame count are two different things, and we take the latter |
 | 14.6 | **`play(startTime >= length)`** | **hangs** (measured) | clamps to `frames` (the voice ends on the first block) | as above: no hangs |
 | 14.7 | **`app:/` URL text** | a `File.applicationDirectory` relative path resolves to `app:/...` | the absolute path text; `errorID` (2032), `len=0`, `buffering=true` and a non-null `url` all agree | a `flash.filesystem` URL-text convention (not audio); the audio contract (`null` vs non-null) is covered in §13.2 |
-| 14.8 | **dynamic audio (`SampleDataEvent`) and the WASI/web backends** | `play()` dispatches `sampleData` for the app to feed PCM; with a `SampleDataEvent.SAMPLE_DATA` listener `play()` returns a **real channel** (measured `F dyn play=true len=0`) | `SampleDataEvent` is unimplemented (recorded as a gap); WASI has no backend (`areSoundsInaccessible()=true`, `play()` returns `null`); the web manifest does not link the glue and a build-time **warning** says so | all of it is **reported, never faked** (§1.5). `SampleDataEvent` is recorded in `TODO.md` |
+| 14.8 | **the WASI/web backends** (dynamic audio is implemented, see §16) | `play()` dispatches `sampleData` for the app to feed PCM; with a `SampleDataEvent.SAMPLE_DATA` listener `play()` returns a **real channel** (measured `F dyn play=true len=0`) | dynamic playback is implemented (stage 472, measured contract in **§16**); WASI has no backend (`areSoundsInaccessible()=true`, `play()` returns `null`); the web manifest does not link the glue and a build-time **warning** says so | all of it is **reported, never faked** (§1.5). `SampleDataEvent` was removed from the `TODO.md` backlog |
 
 ---
 
@@ -714,4 +714,91 @@ this automatically; `examples/audio.build.json` stays **macOS-shaped** (like eve
 repo) — the manifest schema only has a `targets.<native|wasm>` layer and cannot express "per OS", so that example is still
 red on this Windows box (a **host toolchain gap**, matching the existing baseline). To re-verify on Windows, write the two
 lines above by hand.
+
+---
+
+## 16. Dynamic playback: `Sound` + `SampleDataEvent` (playback direction, stage 472)
+
+The capture direction (`Microphone` → `SampleDataEvent`) has existed since stage 425; this section is the
+**other half** — the app acts as the decoder and pushes PCM into a `Sound`. Every rule below comes from three
+rounds of `adl 51.4.1` probes (`temp/sdprobe/adl{,2,3}`), **not** from the language reference: the reference
+disagrees with measured AIR in two places (the completion event in §16.2 and the error codes in §16.3).
+
+### 16.1 When dynamic mode is entered
+
+| Shape | Measured on adl | Ours |
+|---|---|---|
+| empty `Sound` + **no** listener → `play()` | throws `#2068 Invalid sound.` (**device-independent**) | same (the argument check runs before the device answers) |
+| empty `Sound` + **a** `sampleData` listener → `play()` | returns a **real `SoundChannel`** and keeps dispatching `sampleData` | same |
+| **loaded** `Sound` + a listener | plays its existing PCM and dispatches **no** event at all | same (a listener never changes a loaded `Sound`) |
+| build with no sound card | `play()` returns `null`, no event | same (the dynamic branch returns `null` when `as_audio_ready()` is false) |
+
+### 16.2 Event and block contract
+
+| Item | Measured on adl | Note |
+|---|---|---|
+| `data` | **big-endian** `ByteArray`, the **same instance** reused for the whole stream | matches the default endianness of `writeFloat`/`readFloat` |
+| on handler entry | `position == 0`, **`length` is not cleared** | we only reset `position` |
+| what gets consumed | `data.position` when the handler returns | resetting `position` to 0 after writing terminates the stream |
+| `position` unit | 44.1 kHz **stereo frames**, `+` block size per event | 8192 floats (4096 frames) ⇒ next event `position` +4096 |
+| smallest valid block | **2048 stereo frames** (4096 floats) | 2047 frames ⇒ stream ends (the short block is still queued) |
+| largest valid block | **8192 stereo frames** (16384 floats) | 16384 frames ⇒ stream ends (the oversized block is dropped); the real threshold inside **8193..16383 is not measured**, so we treat "> 8192" as terminal |
+| writing 0 samples | exactly **one** event, then the stream ends | |
+| completion event | **`SoundChannel.soundComplete`**; the `Sound` gets **no** `complete` | differs from the language reference; measured wins |
+| `stop()` | stops dispatching immediately, `position` back to 0, **no** `soundComplete` | a loaded channel keeps its position instead |
+| removing the listener | stops dispatching, then `soundComplete` once the queued audio drained | |
+| two `play()` calls on one `Sound` | two independent channels with independent position streams | we allocate one live buffer per stream |
+| `startTime` | the first 3 events' `position` **excludes** the offset; from the 4th on it is added and those frames are dropped | measured `0,4096,8192,16698,20794` (`play(100)` ⇒ 4410 frames) |
+
+### 16.3 Method gating in dynamic mode (measured)
+
+`length` / `bytesTotal` / `bytesLoaded` = 0, `isBuffering = false`, `url = null`, `id3` is **non-null**,
+`isURLInaccessible = false`, `extract()` returns 0, `close()` throws `#2029`, `load()` throws `#2037`,
+`loadPCMFromByteArray()` succeeds. The reference documents a generic "invalid call"; measured AIR uses those
+two specific error codes.
+
+### 16.4 Where it lives
+
+- `vendor/audio_glue.c`: `as_audio_live_open/write/rewind/close` already existed (live PCM for NetStream); this
+  round adds `as_audio_live_queued` (watermark read under the lock), `as_audio_live_compact` (drops consumed
+  frames and resyncs the cursor, keeping 2048 frames of interpolation slack) and `as_audio_voice_cursor`
+  (buffer-relative cursor); `as_voice.dropped` keeps `position` monotonic across compaction.
+  **Compaction is mandatory**: registry slots are never returned, so without it every fed frame would be retained.
+- `src/runtime.ts`: the dynamic-stream registry (`channel` / `sound` / `data` roots) plus `as_snd_dyn_mark_roots`
+  inside `gc_mark_internal_roots`; `as_snd_dyn_dispatch` runs at the frame boundary from `as_async_tick_with`;
+  the no-backend branch gets the full set of stubs.
+- `src/symbols.ts`: `Sound._snd_dynba` (the per-stream `data`) plus the `SoundChannel` fields `_ch_dynbuf` /
+  `_ch_snd` / `_ch_dynbase` / `_ch_dynpos` / `_ch_dynskip` / `_ch_dynskip0` / `_ch_dynev` / `_ch_dynlast` /
+  `_ch_dyndead`.
+- `src/emit.ts`: the dynamic branch of `Sound_play` (**the listener check runs before `#2068`**), the `#2037`
+  gate in `Sound_load`, registry cleanup in `SoundChannel_stop` / `SoundChannel__voiceDone` /
+  `SoundMixer_stopAll_static`, and the `as_snd_dyn_dispatch` pump (4-event prefill + one block of headroom, the
+  2048..8192 frame bounds, big-endian float32 decoding, under/over-feed termination, and a re-entrancy guard for
+  `stop()` called from inside the handler).
+
+**Threading rule** (unchanged from §13.2): event construction and every `ByteArray` access happen on the **AS3
+frame boundary** (`as_snd_dyn_dispatch` is called from `as_async_tick_with`); the mixer thread only touches the
+fixed channel slots and `malloc`ed PCM and **never touches the GC heap**.
+
+### 16.5 Verification
+
+- AOT probes (`temp/sdprobe/aot{,2}.as`) match the tables above item by item: `#2068`/`#2037`/`#2029`,
+  `positions=0,4096,8192,16698,20794`, the shared `data` instance, entry `position=0`, preserved `length`,
+  an under-fed 2047-frame block ⇒ 1 event + `soundComplete` + `position=46.417` (=2047/44.1), an oversized
+  block ⇒ 1 event + `soundComplete`, listener removal ⇒ 0 new events + `soundComplete`, a loaded `Sound` ⇒
+  0 events.
+- `examples/sound-sampledata.as` + `examples/sound-sampledata.build.json` (manifest passed through
+  `EXAMPLE_ARGS` in `test/examples.ts`), both branches measured: with a sound card the full assertion set
+  (6 events), without one the honest "`play()` returns `null`, no event" branch.
+- `test/unit/sound-sampledata.ts` (`unit: emit/SoundSampleData`, 58 pins) pins the emitted-C ordering, block
+  bounds, endianness, GC roots and backend seam.
+
+### 16.6 Boundaries and unmeasured items (stated honestly)
+
+- Two channels of the same `Sound` **share one `data` instance** (taken from the measured "one instance per
+  stream" rule); whether AIR allocates one instance per channel is **not measured**.
+- An oversized block is dropped outright; whether AIR plays its first 8192 frames is **not measured**, and neither is the real threshold between 8193 and 16383 frames (the probe only sampled 8192 and 16384).
+- Live-buffer registry slots are **never returned** (same as the existing PCM/stream registry); compaction keeps
+  the retained amount at "one block of slack".
+- It needs a real device: with no sound card `play()` returns `null` (same as AIR); web/WASI still have no backend.
 

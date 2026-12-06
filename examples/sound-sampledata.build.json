@@ -1,0 +1,16 @@
+{
+  "target": "native",
+  "c-compiler": "clang",
+  "opt": "-O2",
+  "architecture": "64",
+  "sources": [
+    "../vendor/audio_glue.c"
+  ],
+  "defines": [
+    "ASC_HAVE_AUDIO=1"
+  ],
+  "frameworks": [
+    "CoreAudio",
+    "AudioToolbox"
+  ]
+}

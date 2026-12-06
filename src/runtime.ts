@@ -3609,6 +3609,18 @@ extern int as_audio_register_pcm(const float* pcm, long long frames, int channel
 extern int as_audio_stream_open(void);
 extern int as_audio_stream_feed(int buf, const void* data, unsigned int n);
 extern int as_audio_stream_close(int buf, int complete, const void* whole, unsigned int wholeLen);
+// Dynamic playback (Sound + SampleDataEvent): the APP is the decoder, so the
+// buffer is opened with its rate/channels already known and PCM is appended to it
+// directly. as_audio_live_queued()/as_audio_voice_cursor() are the pair the AS3
+// side uses to decide when the next event is due, and as_audio_live_compact()
+// keeps a stream that runs for minutes from retaining every frame it ever fed.
+extern int as_audio_live_open(int channels, int rate);
+extern int as_audio_live_write(int buf, const float* pcm, long long frames);
+extern void as_audio_live_rewind(int buf);
+extern void as_audio_live_close(int buf);
+extern long long as_audio_live_queued(int buf);
+extern long long as_audio_live_compact(int buf, int voice);
+extern long long as_audio_voice_cursor(int v);
 extern int as_audio_buf_streaming(int buf);
 extern int as_audio_buf_ended(int buf);
 extern int as_audio_buf_valid(int buf);
@@ -3644,6 +3656,13 @@ static inline int as_audio_register_pcm(const float* p, long long f, int c, int 
 static inline int as_audio_stream_open(void) { return -1; }
 static inline int as_audio_stream_feed(int b, const void* d, unsigned int n) { (void)b; (void)d; (void)n; return -1; }
 static inline int as_audio_stream_close(int b, int c, const void* w, unsigned int n) { (void)b; (void)c; (void)w; (void)n; return 0; }
+static inline int as_audio_live_open(int c, int r) { (void)c; (void)r; return -1; }
+static inline int as_audio_live_write(int b, const float* p, long long f) { (void)b; (void)p; (void)f; return 0; }
+static inline void as_audio_live_rewind(int b) { (void)b; }
+static inline void as_audio_live_close(int b) { (void)b; }
+static inline long long as_audio_live_queued(int b) { (void)b; return 0; }
+static inline long long as_audio_live_compact(int b, int v) { (void)b; (void)v; return 0; }
+static inline long long as_audio_voice_cursor(int v) { (void)v; return 0; }
 static inline int as_audio_buf_streaming(int b) { (void)b; return 0; }
 static inline int as_audio_buf_ended(int b) { (void)b; return 1; }
 static inline int as_audio_buf_valid(int b) { (void)b; return 0; }
@@ -3726,6 +3745,73 @@ static void as_audio_tick(void) {
 static void as_audio_mark_roots(void) {
     for (int i = 0; i < AS_AUDIO_VOICES; i++) {
         if (as_audio_chans[i].channel != NULL) gc_mark_ptr(as_audio_chans[i].channel);
+    }
+}
+
+// ---------- dynamic audio (Sound + SampleDataEvent, playback direction) ----------
+// One entry per live dynamic stream. The SoundChannel is already a root through
+// as_audio_chans while its voice plays, but the Sound and the shared
+// SampleDataEvent.data ByteArray are reachable from nowhere else once the app
+// drops its own references -- AIR keeps a playing Sound alive, so all three are
+// rooted here for as long as the stream is still asking for blocks.
+// The pump itself (as_snd_dyn_dispatch) is emitted by emit.ts: it has to build
+// SampleDataEvents and read the generated Sound/SoundChannel fields.
+#define AS_SND_DYN_MAX 16
+typedef struct { void* channel; void* sound; void* data; } as_snd_dyn;
+static as_snd_dyn as_snd_dyns[AS_SND_DYN_MAX];
+
+static int as_snd_dyn_add(void* channel, void* sound) {
+    for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+        if (as_snd_dyns[i].channel == NULL) {
+            as_snd_dyns[i].channel = channel;
+            as_snd_dyns[i].sound = sound;
+            as_snd_dyns[i].data = NULL;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void as_snd_dyn_remove(void* channel) {
+    for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+        if (as_snd_dyns[i].channel == channel) {
+            as_snd_dyns[i].channel = NULL;
+            as_snd_dyns[i].sound = NULL;
+            as_snd_dyns[i].data = NULL;
+        }
+    }
+}
+
+static void as_snd_dyn_set_data(void* channel, void* data) {
+    for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+        if (as_snd_dyns[i].channel == channel) as_snd_dyns[i].data = data;
+    }
+}
+
+static void* as_snd_dyn_channel(int i) {
+    return (i >= 0 && i < AS_SND_DYN_MAX) ? as_snd_dyns[i].channel : NULL;
+}
+
+// Is a dynamic stream still asking this Sound for blocks? AIR rejects the
+// operations that would turn a dynamic Sound into a loaded one while it plays
+// (measured: load() throws #2037), so the gate needs this.
+static int as_snd_dyn_live(void* sound) {
+    for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+        if (as_snd_dyns[i].channel != NULL && as_snd_dyns[i].sound == sound) return 1;
+    }
+    return 0;
+}
+
+static void* as_snd_dyn_sound(int i) {
+    return (i >= 0 && i < AS_SND_DYN_MAX) ? as_snd_dyns[i].sound : NULL;
+}
+
+static void as_snd_dyn_mark_roots(void) {
+    for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+        if (as_snd_dyns[i].channel == NULL) continue;
+        gc_mark_ptr(as_snd_dyns[i].channel);
+        gc_mark_ptr(as_snd_dyns[i].sound);
+        gc_mark_ptr(as_snd_dyns[i].data);
     }
 }
 
@@ -9289,6 +9375,7 @@ static void gc_mark_internal_roots(void) {
     as_ws_mark_roots();
     as_mic_mark_roots();
     as_audio_mark_roots();
+    as_snd_dyn_mark_roots();
     as_fre_mark_ctx_roots();
     if (as_exception_boxed) gc_mark_value(as_exception_v);
     else gc_mark_ptr(as_exception);
@@ -18514,6 +18601,7 @@ static int as_file_dialog_tick(void);
 static int as_sock_dispatch(void);    // defined with the AS3 Socket section (needs Socket_new)
 static int as_ws_dispatch(void);      // defined with the air.net.WebSocket section (same reason)
 static int as_mic_dispatch(void);     // emitted by emit.ts (needs SampleDataEvent/ByteArray ctors)
+static int as_snd_dyn_dispatch(void); // emitted by emit.ts (dynamic Sound + SampleDataEvent)
 
 static int as_async_tick_with(int sock_wait_ms) {
     // A thunk dispatches AS3 events and a listener may call the frame-boundary
@@ -18538,6 +18626,13 @@ static int as_async_tick_with(int sock_wait_ms) {
     // AS3 events are built here on the AS3 thread. Independent of sockets.
     int mic_events = as_mic_dispatch();
     (void)mic_events;
+
+    // Dynamic playback pump (Sound + SampleDataEvent): the app pushes PCM into the
+    // Sound, so this is where the next block is asked for. Same frame-boundary
+    // discipline as the passes above -- the mixer only ever appends to the buffer,
+    // and the events are built here on the AS3 thread.
+    int dyn_events = as_snd_dyn_dispatch();
+    (void)dyn_events;
 
     // WebSocket workers publish into a queue instead of a descriptor this pass
     // can poll: as_ws_wait() gives them the same bounded wait the socket pump

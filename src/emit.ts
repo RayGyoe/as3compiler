@@ -16812,7 +16812,7 @@ this.line('AS_bake_pend_n = 0;');
     this.line('return t;');
     this.indent--;
     this.line('}');
-    this.line('void Sound_ctor(Sound* o, URLRequest* stream, SoundLoaderContext* context) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_snd_buf = -1; o->_snd_bytesTotal = 0; o->_snd_bytesLoaded = 0; o->_snd_url = NULL; o->_snd_requrl = NULL; o->_snd_buffering = false; o->_snd_inaccessible = false; o->_snd_id3 = ID3Info_new(); o->_snd_xpos = 0; o->_snd_fed = 0; if (stream != NULL) Sound_load((void*)o, stream, context); }');
+    this.line('void Sound_ctor(Sound* o, URLRequest* stream, SoundLoaderContext* context) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_snd_buf = -1; o->_snd_bytesTotal = 0; o->_snd_bytesLoaded = 0; o->_snd_url = NULL; o->_snd_requrl = NULL; o->_snd_buffering = false; o->_snd_inaccessible = false; o->_snd_id3 = ID3Info_new(); o->_snd_xpos = 0; o->_snd_fed = 0; o->_snd_dynba = NULL; if (stream != NULL) Sound_load((void*)o, stream, context); }');
     this.line('ID3Info* ID3Info_new(void) { ID3Info* o = (ID3Info*)gc_alloc(GCT_CLASS, sizeof(ID3Info)); o->vtable = &ID3Info_vt; ID3Info_ctor(o); return o; }');
     this.line('void ID3Info_ctor(ID3Info* o) { Object_ctor((Object*)o); o->songName = NULL; o->artist = NULL; o->album = NULL; o->genre = NULL; o->track = NULL; o->year = NULL; o->comment = NULL; }');
     this.line('void SoundLoaderContext_ctor(SoundLoaderContext* o, double bufferTime, bool checkPolicyFile) { Object_ctor((Object*)o); o->bufferTime = bufferTime; o->checkPolicyFile = checkPolicyFile; }');
@@ -17015,9 +17015,12 @@ this.line('AS_bake_pend_n = 0;');
     this.line('}');
     // SoundChannel_ctor also runs for the throwaway object Sound_play allocates,
     // so the live values are filled in by as_audio_channel_start() afterwards.
-    this.line('void SoundChannel_ctor(SoundChannel* o) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_ch_voice = -1; o->_ch_pos = 0.0; o->_ch_vol = 1.0; o->_ch_ltl = 1.0; o->_ch_ltr = 0.0; o->_ch_rtl = 0.0; o->_ch_rtr = 1.0; }');
+    this.line('void SoundChannel_ctor(SoundChannel* o) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_ch_voice = -1; o->_ch_pos = 0.0; o->_ch_vol = 1.0; o->_ch_ltl = 1.0; o->_ch_ltr = 0.0; o->_ch_rtl = 0.0; o->_ch_rtr = 1.0; o->_ch_dynbuf = -1; o->_ch_snd = NULL; o->_ch_dynbase = 0.0; o->_ch_dynpos = 0.0; o->_ch_dynskip = 0.0; o->_ch_dynskip0 = 0.0; o->_ch_dynev = 0; o->_ch_dynlast = 0.0; o->_ch_dyndead = 0; }');
     this.line('SoundChannel* SoundChannel_new(void) { SoundChannel* o = (SoundChannel*)gc_alloc(GCT_CLASS, sizeof(SoundChannel)); o->vtable = &SoundChannel_vt; SoundChannel_ctor(o); return o; }');
-    this.line('double SoundChannel_get_position(void* _this) { SoundChannel* o = (SoundChannel*)_this; if (o->_ch_voice >= 0) o->_ch_pos = as_audio_voice_pos_ms(o->_ch_voice); return o->_ch_pos; }');
+    // A dynamic channel's position is measured from its startTime offset, because
+    // the offset is skipped out of the stream rather than seeked past (measured:
+    // play(100) reports 100 before anything has played).
+    this.line('double SoundChannel_get_position(void* _this) { SoundChannel* o = (SoundChannel*)_this; if (o->_ch_voice >= 0) { double p = as_audio_voice_pos_ms(o->_ch_voice); o->_ch_pos = (o->_ch_dynbuf >= 0) ? (o->_ch_dynbase + p) : p; } return o->_ch_pos; }');
     this.line('double SoundChannel_get_leftPeak(void* _this) { SoundChannel* o = (SoundChannel*)_this; return (o->_ch_voice >= 0) ? as_audio_voice_left_peak(o->_ch_voice) : 0.0; }');
     this.line('double SoundChannel_get_rightPeak(void* _this) { SoundChannel* o = (SoundChannel*)_this; return (o->_ch_voice >= 0) ? as_audio_voice_right_peak(o->_ch_voice) : 0.0; }');
     this.line('SoundTransform* SoundChannel_get_soundTransform(void* _this) { SoundChannel* o = (SoundChannel*)_this; return SoundTransform__fromChan(o->_ch_vol, o->_ch_ltl, o->_ch_ltr, o->_ch_rtl, o->_ch_rtr); }');
@@ -17027,9 +17030,14 @@ this.line('AS_bake_pend_n = 0;');
     // An explicit stop() dispatches no soundComplete (measured) and RETAINS the
     // position (measured: 394.74 both before and 5 frames after stop()).
     this.line('SoundChannel* o = (SoundChannel*)_this;');
+    // A dynamic stream stops asking the moment it is stopped, and its position
+    // resets to 0 (measured) instead of retaining the last value like a loaded
+    // sound does.
+    this.line('int dyn = (o->_ch_dynbuf >= 0);');
+    this.line('if (dyn) { as_snd_dyn_remove((void*)o); o->_ch_dyndead = 1; }');
     this.line('if (o->_ch_voice >= 0) {');
     this.indent++;
-    this.line('o->_ch_pos = as_audio_voice_pos_ms(o->_ch_voice);');
+    this.line('o->_ch_pos = dyn ? 0.0 : as_audio_voice_pos_ms(o->_ch_voice);');
     this.line('as_audio_voice_stop(o->_ch_voice);');
     this.line('as_audio_voice_reap(o->_ch_voice);');
     this.line('as_audio_chan_remove(o->_ch_voice);');
@@ -17047,7 +17055,49 @@ this.line('AS_bake_pend_n = 0;');
     // AS_SND_NOCDC is the one negative that is NOT empty: its payload loaded fine
     // and there was simply nothing to decode with, so play() falls through to the
     // no-device answer below (null), exactly as AIR does without a device.
-    this.line('if (o->_snd_buf < 0 && o->_snd_buf != AS_SND_NOCDC) { as_throw(ArgumentError_new((char*)"Error #2068: Invalid sound.", 2068)); return NULL; }');
+    // Dynamic playback (SampleDataEvent): an EMPTY Sound that has a sampleData
+    // listener is not an invalid sound -- AIR starts a stream and asks the app for
+    // the blocks (measured on adl: play() returns a real channel and sampleData is
+    // dispatched). A Sound that HAS data ignores the listener entirely and plays its
+    // buffer, so the listener alone never changes a loaded sound's behaviour.
+    this.line('if (o->_snd_buf < 0 && o->_snd_buf != AS_SND_NOCDC) {');
+    this.indent++;
+    this.line('if (!EventDispatcher_hasEventListener((void*)o, (char*)"sampleData")) { as_throw(ArgumentError_new((char*)"Error #2068: Invalid sound.", 2068)); return NULL; }');
+    this.line('if (!as_audio_ready()) return NULL;');
+    // The stream is always 44.1 kHz stereo: that is the SampleDataEvent contract,
+    // not a property of the device.
+    this.line('int buf = as_audio_live_open(2, 44100);');
+    this.line('if (buf < 0) return NULL;');
+    this.line('double dvol = 1.0, dltl = 1.0, dltr = 0.0, drtl = 0.0, drtr = 1.0;');
+    this.line('SoundTransform__toChan(transform, &dvol, &dltl, &dltr, &drtl, &drtr);');
+    // startTime is NOT seeked here: the offset is skipped out of the blocks the app
+    // feeds, so the voice starts at frame 0 of the stream (measured: the reported
+    // position only jumps by the offset once the skip has begun).
+    this.line('int dvoice = as_audio_play(buf, 0.0, 0, dvol, dltl, dltr, drtl, drtr);');
+    this.line('if (dvoice < 0) return NULL;');
+    this.line('SoundChannel* dch = SoundChannel_new();');
+    this.line('dch->_ch_voice = dvoice;');
+    this.line('dch->_ch_pos = startTime;');
+    this.line('dch->_ch_vol = dvol; dch->_ch_ltl = dltl; dch->_ch_ltr = dltr; dch->_ch_rtl = drtl; dch->_ch_rtr = drtr;');
+    this.line('dch->_ch_dynbuf = buf;');
+    this.line('dch->_ch_snd = o; gc_write_barrier((void*)o);');
+    this.line('dch->_ch_dynbase = startTime;');
+    this.line('dch->_ch_dynskip = (startTime > 0.0) ? (startTime / 1000.0 * 44100.0) : 0.0;');
+    this.line('dch->_ch_dynskip0 = dch->_ch_dynskip;');
+    // The registry is what makes the stream a GC root AND what the frame-boundary
+    // pump walks; a full registry means an honest failure, never a stream nobody
+    // asks for blocks on.
+    this.line('if (as_snd_dyn_add((void*)dch, (void*)o) < 0) {');
+    this.indent++;
+    this.line('as_audio_voice_stop(dvoice); as_audio_voice_reap(dvoice);');
+    this.line('dch->_ch_voice = -1;');
+    this.line('return NULL;');
+    this.indent--;
+    this.line('}');
+    this.line('as_audio_chan_add((void*)dch, dvoice, SoundChannel__voiceDone);');
+    this.line('return dch;');
+    this.indent--;
+    this.line('}');
     // AIR with no sound card (and our no-backend build) returns null from play().
     this.line('if (!as_audio_ready()) return NULL;');
     // The channel's gains are the ones AIR hands back through
@@ -17076,9 +17126,11 @@ this.line('AS_bake_pend_n = 0;');
     this.line('SoundChannel* ch = (SoundChannel*)channel;');
     this.line('int voice = ch->_ch_voice;');
     this.line('if (voice < 0) return;');
-    // AIR leaves position at the end of the sound after soundComplete (measured:
-    // 417.96 == length) and keeps the peaks of the final block readable.
-    this.line('ch->_ch_pos = as_audio_buf_ms(as_audio_voice_buf(voice));');
+    // A dynamic stream's end position is the whole stream the app was offered, not
+    // the buffer's watermark: compaction drops what has already played, so the
+    // watermark alone would report a position that runs backwards.
+    this.line('if (ch->_ch_dynbuf >= 0) { as_snd_dyn_remove((void*)ch); ch->_ch_dyndead = 1; ch->_ch_pos = ch->_ch_dynbase + ch->_ch_dynpos * 1000.0 / 44100.0; }');
+    this.line('else ch->_ch_pos = as_audio_buf_ms(as_audio_voice_buf(voice));');
     this.line('ch->_ch_voice = -1;');
     this.line('as_audio_voice_reap(voice);');
     this.line('as_audio_chan_remove(voice);');
@@ -17100,6 +17152,7 @@ this.line('AS_bake_pend_n = 0;');
     this.line('void* p = as_audio_chan_at(i);');
     this.line('if (p == NULL) continue;');
     this.line('SoundChannel* ch = (SoundChannel*)p;');
+    this.line('if (ch->_ch_dynbuf >= 0) { as_snd_dyn_remove((void*)ch); ch->_ch_dyndead = 1; }');
     this.line('ch->_ch_voice = -1; ch->_ch_pos = 0.0;');
     this.line('as_audio_chan_remove(i);');
     this.indent--;
@@ -17107,6 +17160,112 @@ this.line('AS_bake_pend_n = 0;');
     this.line('as_audio_stop_all();');
     this.indent--;
     this.line('}');
+    // ---- dynamic playback: Sound + SampleDataEvent (playback direction) --------
+    // AIR asks the app for the next block by dispatching SampleDataEvent on the
+    // SOUND; the handler writes 44.1 kHz stereo float32 into event.data (big-endian,
+    // like every other ByteArray write) and AIR takes whatever the handler left in
+    // event.data.position. Every rule below was measured on adl 51.4.1:
+    //   * a block must be 2048..8192 stereo frames: a shorter one is still queued
+    //     but ends the stream, a longer one is discarded and ends it;
+    //   * writing nothing dispatches ONE event and ends the stream;
+    //   * `data` is the SAME ByteArray for the whole stream, and it enters every
+    //     handler at position 0 with its length left alone;
+    //   * position counts stereo frames at 44.1 kHz and advances by the block size;
+    //   * the stream ends with SoundChannel.soundComplete -- the Sound itself never
+    //     receives `complete` (measured; the reference's wording disagrees);
+    //   * a startTime offset is skipped out of the stream: the first events report
+    //     positions without it, then it appears and those frames are dropped.
+    this.cblock(`#define AS_SND_DYN_PREFILL 4
+#define AS_SND_DYN_MIN_FRAMES 2048
+#define AS_SND_DYN_MAX_FRAMES 8192
+
+// One block of scratch, sized for the largest block AIR accepts: a dynamic stream
+// allocates nothing per event, so a per-frame synth stays allocation-free.
+static float as_snd_dyn_pcm[AS_SND_DYN_MAX_FRAMES * 2];
+
+static void as_snd_dyn_feed(SoundChannel* ch, ByteArray* ba, long long frames) {
+  long long skip = (long long)ch->_ch_dynskip;
+  long long from = 0;
+  if (skip > 0) {
+    from = (skip >= frames) ? frames : skip;
+    ch->_ch_dynskip = (double)(skip - from);
+  }
+  long long n = frames - from;
+  if (n > 0 && ba->data != NULL) {
+    const unsigned char* src = (const unsigned char*)ba->data;
+    for (long long i = 0; i < n; i++) {
+      for (int c = 0; c < 2; c++) {
+        const unsigned char* p = src + (from + i) * 8 + c * 4;
+        unsigned bits = ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | (unsigned)p[3];
+        float v;
+        memcpy(&v, &bits, 4);
+        as_snd_dyn_pcm[i * 2 + c] = v;
+      }
+    }
+    as_audio_live_write(ch->_ch_dynbuf, as_snd_dyn_pcm, n);
+  }
+  // The position stream counts every frame the app was offered, including the ones
+  // the startTime skip dropped.
+  ch->_ch_dynpos += (double)frames;
+  // Keep only what is still ahead of the playhead: a stream that runs for minutes
+  // must not retain every frame it ever fed.
+  as_audio_live_compact(ch->_ch_dynbuf, ch->_ch_voice);
+}
+
+int as_snd_dyn_dispatch(void) {
+  int total = 0;
+  for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+    SoundChannel* ch = (SoundChannel*)as_snd_dyn_channel(i);
+    if (ch == NULL) continue;
+    Sound* s = (Sound*)as_snd_dyn_sound(i);
+    if (s == NULL || ch->_ch_dyndead || ch->_ch_voice < 0) { as_snd_dyn_remove((void*)ch); continue; }
+    if (!EventDispatcher_hasEventListener((void*)s, (char*)"sampleData")) {
+      // The listener is gone: stop asking, let what is already queued play out, and
+      // let soundComplete follow (measured).
+      as_audio_live_close(ch->_ch_dynbuf);
+      ch->_ch_dyndead = 1;
+      as_snd_dyn_remove((void*)ch);
+      continue;
+    }
+    // AIR's cadence: a short burst up front so the device never starves, then one
+    // event per block consumed -- i.e. whenever less than one block is still queued
+    // ahead of the playhead.
+    long long queued = as_audio_live_queued(ch->_ch_dynbuf) - as_audio_voice_cursor(ch->_ch_voice);
+    int due = (ch->_ch_dynev < AS_SND_DYN_PREFILL) || (queued < (long long)ch->_ch_dynlast);
+    if (!due) continue;
+    ByteArray* ba = s->_snd_dynba;
+    if (ba == NULL) {
+      ba = ByteArray_new();
+      s->_snd_dynba = ba;
+      gc_write_barrier((void*)ba);
+      as_snd_dyn_set_data((void*)ch, (void*)ba);
+    }
+    ba->position = 0;
+    double pos = ch->_ch_dynpos;
+    if (ch->_ch_dynev >= AS_SND_DYN_PREFILL - 1) pos += ch->_ch_dynskip0;
+    SampleDataEvent* ev = SampleDataEvent_new((char*)"sampleData", false, false, pos, ba);
+    EventDispatcher_dispatchEvent((void*)s, (Event*)ev);
+    ch->_ch_dynev++;
+    total++;
+    // The handler may have stopped or replaced the stream; feeding a voice that is
+    // gone would write into a buffer nothing plays.
+    if (as_snd_dyn_channel(i) != (void*)ch || ch->_ch_dyndead || ch->_ch_voice < 0) continue;
+    long long bytes = (long long)ba->position;
+    if (bytes < 0) bytes = 0;
+    if (bytes > (long long)ba->length) bytes = (long long)ba->length;
+    long long frames = bytes / 8;
+    if (frames > AS_SND_DYN_MAX_FRAMES || frames < AS_SND_DYN_MIN_FRAMES) {
+      if (frames > 0 && frames <= AS_SND_DYN_MAX_FRAMES) as_snd_dyn_feed(ch, ba, frames);
+      as_audio_live_close(ch->_ch_dynbuf);
+      ch->_ch_dyndead = 1;
+      as_snd_dyn_remove((void*)ch);
+      continue;
+    }
+    as_snd_dyn_feed(ch, ba, frames);
+    ch->_ch_dynlast = (double)frames;
+  }
+  return total;
+}`);
     // "Sounds are inaccessible" is AIR's report for a device that refused access
     // or is absent, which is exactly our no-backend / no-device state. It is NOT
     // "nothing is playing" (measured: false on adl with no sound playing).
@@ -18292,6 +18451,10 @@ this.line('AS_bake_pend_n = 0;');
     this.line('void Sound_load(void* _this, URLRequest* stream, SoundLoaderContext* context) {');
     this.indent++;
     this.line('Sound* o = (Sound*)_this;');
+    // A Sound that is being fed blocks by the app cannot be turned into a loaded
+    // one underneath the stream (measured on adl: load() throws #2037 while a
+    // dynamic stream is live).
+    this.line('if (as_snd_dyn_live((void*)o)) { as_throw(Error_new((char*)"Error #2037: Functions called in incorrect sequence, or earlier call was unsuccessful.", 2037)); return; }');
     // SoundLoaderContext only carries a buffer hint and a policy flag; the policy
     // engine does not exist in this build, and the buffer hint is what miniaudio's
     // own device period already decides, so both are accepted and ignored.
