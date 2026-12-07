@@ -67,3 +67,4 @@ import './unit/video.ts';
 import './unit/websocket.ts';
 import './unit/sound-sampledata.ts';
 import './unit/accessibility.ts';
+import './unit/a11y-bridge.ts';

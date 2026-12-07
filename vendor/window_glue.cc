@@ -72,6 +72,18 @@ int sk_surface_pixel_order(void* surface);
 #define SK_CURSOR_HAND   2
 #define SK_CURSOR_BUTTON 3
 void sk_window_set_cursor(int id, int kind);
+#if defined(_WIN32)
+// The MSAA accessibility bridge (a11y_win.cc). It subclasses this window's
+// procedure so it can answer WM_GETOBJECT -- SDL's own message hook returns void
+// and therefore cannot. Linking is unconditional on Windows; the bridge stays
+// inert until the generated code registers its ops table, which is what the
+// ASC_USE_A11Y define gates on the generated side.
+//
+// detach runs BEFORE SDL_DestroyWindow: a client that asks for an accessible
+// object during teardown must not reach a bridge whose window is already gone.
+void sk_a11y_attach_window(void* sdl_window);
+void sk_a11y_detach_window(void* sdl_window);
+#endif
 #ifdef ASC_RENDER_METAL
 // Native Metal GPU backend (metal_glue.mm). A CAMetalDrawable is one-shot, so
 // each window acquires a fresh surface per frame, renders, then presents. Both
@@ -1276,6 +1288,9 @@ static void sk_service_destroy(void) {
       sk_gpu_destroy(i);
 #endif
     }
+#if defined(_WIN32)
+    sk_a11y_detach_window(c->win);
+#endif
     if (c->win != NULL) SDL_DestroyWindow(c->win);
     if (getenv("ASC_GL_TRACE") != nullptr) {
       fprintf(stderr, "window_glue: [trace] window_destroyed i=%d\n", i);
@@ -2931,6 +2946,13 @@ static int sk_open_window(int w, int h, const char* title, int decorated, int vi
   c->win = win;
   c->visible = visible;
   c->transparent = transparent;
+#if defined(_WIN32)
+  // The HWND exists now, which is the earliest the bridge can subclass it. It
+  // records the window even when the ops table has not been registered yet and
+  // installs the subclass as soon as it is (sk_a11y_register), so the order of
+  // "window created" and "ops registered" does not matter.
+  sk_a11y_attach_window(win);
+#endif
   // Deliberately not set here: the streaming texture's format is a property of the
   // surface handed in later, and sk_window_attach_surface / sk_window_show derive it
   // from that surface (sk_pixfmt_for_surface). Hardcoding it at window-creation time

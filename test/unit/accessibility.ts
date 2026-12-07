@@ -108,10 +108,20 @@ function checkAccessibility(): string[] {
   // ---- 1. Accessibility: final, static-only, and honest about the bridge ------
   check('the Accessibility factory throws ArgumentError #2012 with AIR\'s message',
     c.includes('Accessibility* Accessibility_new(void) { as_throw(ArgumentError_new((char*)"Error #2012: Accessibility$ class cannot be instantiated.", 2012)); return NULL; }'));
-  check('Accessibility.active is a static getter answering false (no screen reader, no bridge)',
-    c.includes('bool Accessibility_get_active_static(void* _this) { (void)_this; return false; }'));
-  check('updateProperties() is an accepted no-op -- AIR does NOT throw without a screen reader',
-    c.includes('void Accessibility_updateProperties_static(void) { }'));
+  // `active` reports an ATTACHED client, which is the bridge's own state: it reads
+  // sk_a11y_is_active() when a bridge is linked (ASC_USE_A11Y) and stays false when
+  // none is, so a build without one never claims a screen reader is listening.
+  const activeBody = body(c, 'bool Accessibility_get_active_static(void* _this) {');
+  check('Accessibility.active reads the bridge when one is linked, and is false when none is',
+    activeBody.includes('sk_a11y_is_active() != 0') &&
+    activeBody.includes('#else') &&
+    activeBody.includes('return false;'));
+  // The published reference says updateProperties() throws IllegalOperationError
+  // without an active screen reader; adl 51.4.1 does not, and neither do we --
+  // with or without a bridge.
+  const updateBody = body(c, 'void Accessibility_updateProperties_static(void) {');
+  check('updateProperties() is accepted and never throws -- AIR does NOT throw without a screen reader',
+    !updateBody.includes('as_throw') && updateBody.includes('sk_a11y_update_properties();'));
   check('sendEvent keeps AIR\'s four-parameter signature (three required + an optional Boolean)',
     c.includes('void Accessibility_sendEvent_static(DisplayObject* source, unsigned int eventType, unsigned int childID, bool nonStandard) {'));
   check('a null source is TypeError #2007 with AIR\'s message',
@@ -202,10 +212,15 @@ function checkAccessibility(): string[] {
     c.includes('{ "ISearchableText", "flash.accessibility::ISearchableText" },'));
 
   // ---- 6. the two shared-machinery changes this stage needed -----------------
-  check('Capabilities.hasAccessibility compiles to the constant false',
-    eq.includes('  g_b = false;'));
-  check('there is no as_cap_has_accessibility helper: the answer is a build constant',
-    !eq.includes('as_cap_has_accessibility'));
+  // AIR desktop answers TRUE for hasAccessibility because the runtime CAN talk to a
+  // screen reader; `Accessibility.active` is what reports an ATTACHED one. It is no
+  // longer a folded constant: the answer now depends on whether this build links a
+  // bridge, so it is a helper that the ASC_USE_A11Y gate decides.
+  check('Capabilities.hasAccessibility asks the bridge gate instead of folding a constant',
+    eq.includes('as_cap_has_accessibility()'));
+  check('the hasAccessibility helper is emitted and answers false when no bridge is linked',
+    eq.includes('static bool as_cap_has_accessibility(void) {') &&
+    eq.includes('#ifdef ASC_USE_A11Y'));
   check('String === null is a POINTER test (AIR: true for a null String)',
     eq.includes('as_str_from_bool((g_s == NULL))'));
   check('String !== null negates that same test',

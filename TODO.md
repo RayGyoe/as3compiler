@@ -23762,6 +23762,31 @@ AIR 用 UTF-16 存储，`charCodeAt`/`substring` 是 O(1)，我们每个切片�
   这条路**已经不再比换表示更贵**，只是 `cjkscan` 这种「非 ASCII 随机访问」形状上仍慢一拍。
 - ⇒ 这不是实现缺陷，是**表示选择**；已从遗留表移出，本文节即该项的最终记录。
 
+### 阶段四百七十四：Windows MSAA 无障碍平台桥（v0.4.456 → v0.4.457）✅ 已完成
+
+**依据**：阶段四百七十三把 `flash.accessibility` 的 API 面落地后，「没有平台桥」是唯一剩下的诚实缺口。本阶段补 **Windows MSAA `IAccessible` 桥**，并用**进程内** `WM_GETOBJECT` + `ObjectFromLresult` 白盒探针证伪它（UI 自动化在这台主机上看不到 AIR 窗口，也没有装读屏器，所以这是唯一能证伪桥的手段）。
+
+**落地内容**
+
+- `vendor/a11y_ops.h`：33 个函数指针的 `asc_a11y_ops` 契约，只携带标量、`const char*` 与 opaque `void*`——桥不理解 `as_array` / `as_value` / 生成 vtable / 类 struct。
+- `vendor/a11y_win.cc`：`IAccessible` + `IUnknown` + `IDispatch` + `IEnumVARIANT`，WndProc 子类化（`WM_GETOBJECT` 必须回 LRESULT，SDL 的 message hook 返回 `void` 做不到），其余消息 `CallWindowProc` 转回 SDL 原过程、`SDL_DestroyWindow` **之前**还原；`sendEvent` 走 `NotifyWinEvent`、`updateProperties` 发 `EVENT_OBJECT_NAMECHANGE`；节点保存 stage-root child-index **path** 而非 `DisplayObject*`（读屏器长期持有 `IAccessible`，缓存 GC 指针会悬垂）。
+- `src/build.ts`：`withNativeDesktopBackends` 在 Windows native 自动链接 `a11y_win.cc` 并加 `oleacc` / `oleaut32`，`effectiveDefines` 加 `ASC_USE_A11Y=1`——**不需要改任何 build manifest**（15 个显式列 `window_glue.cc` 的 manifest 全部原样工作）。
+- `src/emit.ts`：`emitA11yDecls()` / `emitA11yBridge()` 发射**同一张** ops 表并 `sk_a11y_register` 注册；每个可能跑 AS3 的 op 自带异常 guard，catch 路径由 `as_a11y_note_error()` 统一 `as_jmp_pop()` + 恢复 `as_astack_depth`（一次 throw 会跳过所有 callee 的 pop，不恢复就**每次调用泄漏一帧**，而读屏器在出错后仍会继续问）；`main` 在任何 AS3 代码前 `as_a11y_install()`。
+- 语义变化：`Accessibility.active` 改为读 `sk_a11y_is_active()`（首次 `WM_GETOBJECT` 后为 true），`sendEvent` / `updateProperties` 转发到桥，`Capabilities.hasAccessibility` 改为问 `as_cap_has_accessibility()`（桥链接时 true，无桥仍 false）——前者答「有没有客户端请求过」，后者答「runtime 能否与读屏器对话」，两者语义不同，都不静默。
+- `test/unit/a11y-bridge.ts`（49 条结构钉）+ `test/unit.ts` 注册；`test/unit/accessibility.ts` 的 4 条「无桥」钉随语义更新。ops ABI drift 在未链接桥的主机上不可见，所以这些钉是结构性的。
+
+**探针量出并修掉的三个 MSAA 缺陷**（`temp/a11y-probe/`，最终 **30 pass / 0 fail**）
+
+1. **未初始化 COM**：`LresultFromObject` 在窗口线程的 WndProc 里执行，是 COM 调用；没有 apartment 就失败、`WM_GETOBJECT` 答 0、客户端拿不到任何对象。修：`sk_a11y_attach_window` 里 `OleInitialize(NULL)`（引用计数，宿主已初始化时无副作用）。
+2. **`get_accChild` 用 0-based 索引**：MSAA 的 childID **从 1 起**、`CHILDID_SELF=0` 是容器自身。第一个子元素因此不可达 ⇒ oleacc 的 `AccessibleChildren` 回退成裸 childID ⇒ 客户端对**窗口**问 childID，拿到窗口自己的 role/state/name。修：`CHILDID_SELF` 回容器自身（`AddRef`），其余用 `entries[child - 1]`。
+3. **无 `IEnumVARIANT`**：oleacc 的 fallback 枚举只能给序号（1..N），而 AIR 的 childID 空间来自 `getChildIDArray`（如 `[7]`）。修：桥实现 `IEnumVARIANT`——窗口的子元素回 `VT_DISPATCH`，实现的子元素回真实 childID。
+
+**诚实边界**
+
+- **macOS `NSAccessibility` 仍未做**：darwin 构建不链接桥，`hasAccessibility === false`、`active` 恒 `false`。非 native / 非 Windows（wasm、web、纯 C）同样。
+- **`ISearchableText` / `ISimpleTextSelection` 在 MSAA 上没有对应 COM 成员**：它们经 ops 暴露（生成侧按 `cls_ifaces` 探测、`as_dyn_get` 读 getter），平台侧 MSAA 探针因此**不覆盖**——平台边界，不是缺口。
+
+**验收**：全量 `node test.ts` **767 tests / 759 passed / 3 failed / 5 skipped**——三条红全是既有基线（`unit: emit/StringAccumulator`、`unit: build/Yuv420HostManifest`、`unit: platform/WindowSystemLimitsAndGestures`，均钉 git-clean 的 `emit.ts`/`build.ts`，与本阶段改动无关）。本阶段引入的两条已修：`testinfra/UnitBarrel`（新增单元文件未登记）与 `platform/NativeWindow`（detach 处的注释撑破了钉的 `{0,300}` 文本窗口，注释移到 extern 声明处）。进程内 MSAA 探针 **30 pass / 0 fail**；`asaotui` 的 `probes/widgets/a11y` 仍 `8 checks, 0 failures`。
 ### 阶段四百七十三：`flash.accessibility` API 面（v0.4.455 → v0.4.456）✅ 已完成
 
 **依据**：[`flash.accessibility` 包](https://airsdk.dev/reference/actionscript/3.0/flash/accessibility/package-detail.html) 的五个类型 + AIR 声明在显示类上的两个挂点。**参考文档对这个包不完整**（漏 `sendEvent`、`errno` 写成 `int`、声称无读屏器时 `updateProperties()` 抛 `IllegalOperationError`），因此**全部口径以 `adl 51.4.1` 实测为准**（`temp/accprobe/adl/Probe{,2..8,10,11,12,13}.as`，`mxmlc` + `adl.exe`）。

@@ -113,13 +113,66 @@ prints them as `<accessor … access="readwrite">` like AIR, the write site carr
 | `Accessibility` has only `active` and `updateProperties` | it also has `sendEvent(source, eventType, childID, nonStandard = false)` | `sendEvent` implemented |
 | `updateProperties()` throws `IllegalOperationError` without an active screen reader | it does **not** throw | it does not throw |
 
-## 4. What this build does **not** do (reported honestly)
+## 4. The platform bridge (stage 474)
 
-- **No platform accessibility bridge**: Windows UIA / macOS NSAccessibility remain open. Hence
-  `Accessibility.active === false`, `updateProperties()` / `sendEvent()` call back into no
-  implementation, and `Capabilities.hasAccessibility === false` (AIR desktop answers `true`).
-  This is an **honest report**, not a silent degradation: a caller must not expect screen-reader
-  callbacks.
+### 4.1 Windows: the MSAA `IAccessible` bridge is in
+
+`vendor/a11y_win.cc` + `vendor/a11y_ops.h` implement a full MSAA `IAccessible`.
+`withNativeDesktopBackends` links it, together with `oleacc` / `oleaut32`, into every
+**Windows native** build, so **no build manifest has to change**; the generated side learns
+that a bridge exists from `ASC_USE_A11Y=1` (`generateC` has no target parameter, so it is a
+define).
+
+- **Why MSAA and not a hand-written UIA provider**: AIR's twelve methods ARE `IAccessible`
+  vocabulary (`get_accRole` / `accLocation` / `accDoDefaultAction` …), and Windows ships a
+  UIA↔MSAA bridge that translates MSAA clients for Narrator / NVDA / JAWS. A UIA provider
+  would have to re-invent mappings AIR never defined.
+- **WndProc subclassing**: `WM_GETOBJECT` has to answer with an LRESULT, which SDL's
+  `SDL_SetWindowsMessageHook` cannot do (it returns `void`). So the bridge
+  `SetWindowLongPtr(GWL_WNDPROC)` and forwards every other message to SDL's original
+  procedure with `CallWindowProc`, restoring it **before** `SDL_DestroyWindow`.
+- **The ops contract (`asc_a11y_ops`)**: 33 function pointers carrying only scalars,
+  `const char*` and opaque `void*` -- the bridge understands nothing about `as_array`,
+  `as_value`, generated vtables or class structs. `src/emit.ts`'s `emitA11yBridge()` emits
+  the **same table** and registers it with `sk_a11y_register`; the bridge reads the table
+  **by position**, so `test/unit/a11y-bridge.ts` pins both halves field for field, in order.
+- **Exception isolation lives on the generated side**: every op that can run AS3 does its own
+  `as_jmp_push` + `AS_SETJMP`, and the catch path restores both depths in
+  `as_a11y_note_error()` -- `as_jmp_pop()` and `as_astack_depth` (a throw skips every
+  callee's own pops, so without this **each guarded call leaks a frame**). The bridge never
+  touches `as_jmp_stack`, and no `longjmp` crosses a COM boundary.
+- **A node stores a PATH, never a `DisplayObject*`**: a screen reader holds an `IAccessible`
+  for a long time, and a cached GC-managed pointer would dangle; every call re-resolves
+  through the stage-root child-index path.
+- **Exposure rule**: an element takes part when it has an `AccessibilityImplementation`, or an
+  `AccessibilityProperties` that is not `silent`. An unexposed CONTAINER is transparent rather
+  than a dead end, so its exposed descendants are lifted past it.
+- **`accLocation`** composes the component's stage rect, AIR's component-relative
+  `accLocation` and the HWND client origin into **screen** coordinates.
+- **`Capabilities.hasAccessibility`** answers "can this runtime talk to a screen reader at all"
+  (`true` when a bridge is linked); **`Accessibility.active`** answers "has a client asked for
+  an accessible object yet" (`true` after the first `WM_GETOBJECT`). Different questions,
+  neither of them silent.
+- **The text contracts' platform boundary**: `ISearchableText` / `ISimpleTextSelection` are AIR
+  interfaces with **no corresponding `IAccessible` COM members**. They are exposed through ops
+  (`has_search_text` / `search_text` / `has_text_selection` / `selection_anchor` /
+  `selection_active`), with the generated side probing interfaces via `cls_ifaces` and reading
+  getters via `as_dyn_get`. The platform-side MSAA probe therefore does **not** cover them --
+  a platform boundary, not a gap.
+
+**Three MSAA defects the in-process probe found, and their fixes:**
+
+| Defect | Symptom | Fix |
+|---|---|---|
+| COM was never initialised | `LresultFromObject` fails on the window's thread, `WM_GETOBJECT` answers 0, and a client gets no object at all | `OleInitialize(NULL)` in `sk_a11y_attach_window` (reference counted, so a host that already initialised COM is unaffected) |
+| `get_accChild` indexed 0-based | MSAA numbers children **from 1** and reserves `CHILDID_SELF=0` for the container; the first child was unreachable, `AccessibleChildren` fell back to a bare childID, and a client then asked the **window** with that id and got the window's own role/state/name | `CHILDID_SELF` answers with the container itself (`AddRef`), everything else uses `entries[child - 1]` |
+| No `IEnumVARIANT` | oleacc's fallback enumeration can only hand back the ordinal (1..N), while AIR's childID space comes from `getChildIDArray` (e.g. `[7]`) | the bridge implements `IEnumVARIANT`: the window's children come back as `VT_DISPATCH`, an implementation's children as `getChildIDArray`'s real childIDs |
+
+### 4.2 What this build still does **not** do (reported honestly)
+
+- **macOS `NSAccessibility` is not implemented**: a darwin build links no bridge, `ASC_USE_A11Y`
+  is not defined, `Capabilities.hasAccessibility === false` and `active` is always `false`.
+- **Non-native / non-Windows** (wasm, web, plain C) has no bridge either, with the same behaviour.
 - The `<metadata name="Inspectable">` node on `Accessibility.sendEvent` is not emitted (built-ins
   emit no metadata).
 
@@ -157,5 +210,20 @@ fold to `false` (they are never null) and side effects are preserved (`f() === n
 - `test/unit/accessibility.ts`: generated-C structural pins (both class objects and their FQNs,
   props-row tags, the twelve reflection signatures, base bodies that are not
   `as_shell_unsupported`, the hooks' tag-11 props rows and `gc_write_barrier`, both interfaces'
-  class objects and interface vtable, the `hasAccessibility` constant, and the three emission
-  shapes of `String === null`) plus two negatives (final inheritance, the missing `Shape` trait).
+  class objects and interface vtable, `hasAccessibility` now asking the bridge gate instead of
+  folding a constant, and the three emission shapes of `String === null`) plus two negatives
+  (final inheritance, the missing `Shape` trait).
+- `test/unit/a11y-bridge.ts`: the bridge's structural pins -- the two ops halves agreeing field
+  for field, the initializer count, the guard's pop / `as_astack_depth` restore plus the
+  "a catch block never pops itself" negative, COM initialisation, the childID base,
+  `IEnumVARIANT`, WndProc subclassing and restoration, build wiring, window lifecycle, the
+  generated-side API hooks and the generated C's `ASC_USE_A11Y` gate. An ops ABI drift is
+  invisible on a host that does not link the bridge, so these pins are **structural** rather
+  than runtime assertions.
+- An in-process MSAA white-box probe (`temp/a11y-probe/`, verification only, not committed):
+  it sends `WM_GETOBJECT` itself, resolves the LRESULT with `ObjectFromLresult`, and asserts
+  role / name / value / state / defaultAction / location / focus / selection / childCount /
+  childID / doDefaultAction / select method by method, confirming that the two void methods
+  really reach AS3 (`clicks=1` / `selects=1`) and that a second `WM_GETOBJECT` still answers.
+  **30 pass / 0 fail**. UI automation cannot see an AIR window on this host and no screen
+  reader is installed, so this is the only thing that can falsify the bridge.

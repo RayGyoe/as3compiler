@@ -971,6 +971,7 @@ export class Emitter {
     this.emitSqlClasses();
     this.emitExportWrappers();
     this.emitGCRoots();
+    this.emitA11yBridge();
     this.emitMain();
     this.staticizeTopLevelFunctions();
     return this.out.join('\n') + '\n';
@@ -5304,6 +5305,373 @@ export class Emitter {
   // get_accName(-1) / get_accName(4294967295) both answer null (Probe5 §4,
   // Probe8 §3) and isLabeledBy(null) answers false (Probe8 §2); get_accSelection /
   // getChildIDArray / accLocation answer null, NOT an empty Array (Probe4 D).
+  private emitA11yDecls(): void {
+    // ---- Windows accessibility bridge (ASC_USE_A11Y) ----
+    // generateC has no target of its own -- it emits one .c for every host -- so a
+    // define is how the generated code learns that vendor/a11y_win.cc is linked.
+    this.line('/* ---- Windows accessibility bridge (ASC_USE_A11Y) ---- */');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('extern int sk_a11y_is_active(void);');
+    this.line('extern void sk_a11y_send_event(void* source, unsigned int eventType, unsigned int childID, int nonStandard);');
+    this.line('extern void sk_a11y_update_properties(void);');
+    this.line('#endif');
+    // Capabilities.hasAccessibility must answer whether or not the bridge is linked,
+    // so it lives OUTSIDE the #ifdef and decides from it. AIR desktop answers TRUE
+    // (measured on adl 51.4.1): the runtime CAN talk to a screen reader, and
+    // `Accessibility.active` is what reports an ATTACHED one. Without the bridge this
+    // build cannot reach one, and answering true would promise callbacks that never
+    // come (AGENTS.md §1.5: report a missing capability, never simulate it).
+    this.line('static bool as_cap_has_accessibility(void) {');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    return true;');
+    this.line('#else');
+    this.line('    return false;');
+    this.line('#endif');
+    this.line('}');
+    this.line('');
+  }
+
+  // The ops table the Windows MSAA bridge (vendor/a11y_win.cc) calls through.
+  // Everything it may touch goes through function pointers: vtable layout, class
+  // struct layout and every C name are per-program, so a precompiled bridge object
+  // can name none of them. The table also carries SCALARS ONLY -- a length is an
+  // int, a rectangle is four doubles -- so the bridge never has to understand
+  // as_array, as_value or a generated struct.
+  //
+  // Every entry that can run AS3 code pushes its own jump buffer. as_throw longjmps
+  // through as_jmp_stack, and a longjmp must never cross a COM boundary. This is not
+  // defensive: AIR's own base AccessibilityImplementation THROWS #2143 from
+  // get_accRole and #2144 from get_accState, so a screen reader asking "what is
+  // this" against an implementation that never overrode them would otherwise take
+  // the whole process down.
+  private emitA11yBridge(): void {
+    const c = (src: string) => this.line(src);
+    c('#ifdef ASC_USE_A11Y');
+    c('/* Mirrors vendor/a11y_ops.h field for field. The generated .c cannot include a');
+    c(' * vendor header, so the layout is duplicated; test/unit pins the two lists');
+    c(' * against each other. */');
+    c('typedef struct asc_a11y_ops {');
+    c('  void* (*root)(void);');
+    c('  int (*child_count)(void* obj);');
+    c('  void* (*child_at)(void* obj, int index);');
+    c('  void* (*impl_of)(void* obj);');
+    c('  void* (*props_of)(void* obj);');
+    c('  void* (*parent_of)(void* obj);');
+    c('  int (*obj_stage_rect)(void* obj, double* x, double* y, double* w, double* h);');
+    c('  const char* (*acc_name)(void* impl, unsigned int childID);');
+    c('  const char* (*acc_value)(void* impl, unsigned int childID);');
+    c('  unsigned int (*acc_role)(void* impl, unsigned int childID);');
+    c('  unsigned int (*acc_state)(void* impl, unsigned int childID);');
+    c('  const char* (*acc_default_action)(void* impl, unsigned int childID);');
+    c('  unsigned int (*acc_focus)(void* impl);');
+    c('  int (*acc_selection_count)(void* impl);');
+    c('  unsigned int (*acc_selection_at)(void* impl, int index);');
+    c('  int (*child_id_count)(void* impl);');
+    c('  unsigned int (*child_id_at)(void* impl, int index);');
+    c('  int (*is_labeled_by_rect)(void* impl, double x, double y, double w, double h);');
+    c('  int (*acc_location)(void* impl, unsigned int childID, double* x, double* y, double* w, double* h);');
+    c('  void (*acc_do_default_action)(void* impl, unsigned int childID);');
+    c('  void (*acc_select)(void* impl, unsigned int flag, unsigned int childID);');
+    c('  int (*has_search_text)(void* impl);');
+    c('  const char* (*search_text)(void* impl);');
+    c('  int (*has_text_selection)(void* impl);');
+    c('  int (*selection_anchor)(void* impl);');
+    c('  int (*selection_active)(void* impl);');
+    c('  const char* (*props_name)(void* props);');
+    c('  const char* (*props_description)(void* props);');
+    c('  const char* (*props_shortcut)(void* props);');
+    c('  int (*props_force_simple)(void* props);');
+    c('  int (*props_no_auto_label)(void* props);');
+    c('  int (*props_silent)(void* props);');
+    c('  const char* (*last_error_message)(void);');
+    c('} asc_a11y_ops;');
+    c('extern void sk_a11y_register(const asc_a11y_ops* ops);');
+    c('');
+    c('/* The message of the last error a guarded call caught, for diagnostics. */');
+    c('static ASC_TLS const char* as_a11y_last_error = NULL;');
+    c('/* The shadow-stack depth the running guard was entered at. One TLS slot is');
+    c(' * enough: a bridge op never re-enters another bridge op. */');
+    c('static ASC_TLS int as_a11y_astack_entry = 0;');
+    c('static void as_a11y_note_error(void) {');
+    c('    /* A throw skipped every callee\'s own pops, so this guard\'s frame is STILL');
+    c('     * on the exception stack and the shadow stack is still at its deepest. Both');
+    c('     * are restored here -- one leaked frame per guarded call would grow without');
+    c('     * bound, and a client keeps asking after an error. This is the same pair');
+    c('     * emitTry performs on its own catch path. */');
+    c('    as_jmp_pop();');
+    c('    as_astack_depth = as_a11y_astack_entry;');
+    c('    const char* m = NULL;');
+    c('    if (as_exception_boxed != 0) {');
+    c('        as_value v = as_exception_v;');
+    c('        m = (v.tag == 4 && v.ptr != NULL) ? as_error_message(v.ptr) : (const char*)as_v_str_val(v);');
+    c('    } else if (as_exception != NULL) {');
+    c('        m = as_error_message(as_exception);');
+    c('    }');
+    c('    as_a11y_last_error = m;');
+    c('    /* The pending throw must not leak into the next call: a client keeps asking');
+    c('     * after an error, and a stale as_exception would make the NEXT guarded call');
+    c('     * look like it had thrown. */');
+    c('    as_exception = NULL;');
+    c('    as_exception_v = as_v_null();');
+    c('    as_exception_boxed = 0;');
+    c('}');
+    c('');
+    c('/* Push a frame, then branch on setjmp: the AS3 side answering normally falls');
+    c(' * through to the body, and a throw arrives in the { } right after the macro.');
+    c(' * The entry depth is recorded BEFORE the push, because as_a11y_note_error --');
+    c(' * which every catch block calls -- restores both depths from it. */');
+    c('#define ASC_A11Y_GUARD(jb) jmp_buf jb; as_a11y_astack_entry = as_astack_depth; as_jmp_push(&(jb)); if (AS_SETJMP(jb) != 0)');
+    c('');
+    c('/* Walk the vtable super chain by fqn: a generated vtable symbol name is');
+    c(' * per-program, its fqn is not. */');
+    c('static int as_a11y_vt_is(void* obj, const char* fqn) {');
+    c('    if (obj == NULL) return 0;');
+    c('    void* vt = ((as_object_header*)obj)->vtable;');
+    c('    while (vt != NULL) {');
+    c('        const char* f = ((as_vtable_header*)vt)->fqn;');
+    c('        if (f != NULL && strcmp(f, fqn) == 0) return 1;');
+    c('        vt = ((as_vtable_header*)vt)->super;');
+    c('    }');
+    c('    return 0;');
+    c('}');
+    c('');
+    c('/* An interface declares no fields of its own, so its presence is the vtable');
+    c(' * cls_ifaces entry -- matched by the interface vtable name, again not by symbol. */');
+    c('static int as_a11y_has_iface(void* obj, const char* iface) {');
+    c('    if (obj == NULL) return 0;');
+    c('    void* vt = ((as_object_header*)obj)->vtable;');
+    c('    while (vt != NULL) {');
+    c('        void** ifaces = ((as_vtable_header*)vt)->ifaces;');
+    c('        if (ifaces != NULL) {');
+    c('            for (int i = 0; ifaces[i] != NULL; i++) {');
+    c('                const char* n = ((as_vtable_header*)ifaces[i])->name;');
+    c('                if (n != NULL && strcmp(n, iface) == 0) return 1;');
+    c('            }');
+    c('        }');
+    c('        vt = ((as_vtable_header*)vt)->super;');
+    c('    }');
+    c('    return 0;');
+    c('}');
+    c('');
+    c('/* A boxed uint from an Array element: AIR answers a Number for an id, so read');
+    c(' * the numeric tags and treat anything else as 0 rather than dereferencing it. */');
+    c('static double as_a11y_num(as_value v) {');
+    c('    if (v.tag == 1 || v.tag == 2) return v.num;');
+    c('    if (v.tag == 8) return (double)v.i64;');
+    c('    if (v.tag == 9) return (double)v.u64;');
+    c('    return 0.0;');
+    c('}');
+    c('');
+    c('static void* as_a11y_root(void) { return (void*)ASC_root_stage; }');
+    c('');
+    c('static int as_a11y_child_count(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObjectContainer")) return 0;');
+    c('    as_array* ch = ((DisplayObjectContainer*)obj)->children;');
+    c('    return ch == NULL ? 0 : ch->length;');
+    c('}');
+    c('static void* as_a11y_child_at(void* obj, int index) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObjectContainer")) return NULL;');
+    c('    as_array* ch = ((DisplayObjectContainer*)obj)->children;');
+    c('    if (ch == NULL || index < 0 || index >= ch->length) return NULL;');
+    c('    as_value v = as_array_get(ch, index);');
+    c('    return v.tag == 4 ? v.ptr : NULL;');
+    c('}');
+    c('static void* as_a11y_impl_of(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::InteractiveObject")) return NULL;');
+    c('    return (void*)((InteractiveObject*)obj)->accessibilityImplementation;');
+    c('}');
+    c('static void* as_a11y_props_of(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObject")) return NULL;');
+    c('    return (void*)((DisplayObject*)obj)->accessibilityProperties;');
+    c('}');
+    c('static void* as_a11y_parent_of(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObject")) return NULL;');
+    c('    Object* par = ((DisplayObject*)obj)->parent;');
+    c('    if (par == NULL || !as_a11y_vt_is(par, "flash.display::DisplayObject")) return NULL;');
+    c('    return (void*)par;');
+    c('}');
+    c('');
+    c('/* MSAA wants SCREEN pixels while AIR\'s accLocation is relative to the answering');
+    c(' * component, so the bridge needs the component\'s own stage box to place it. */');
+    c('static int as_a11y_obj_stage_rect(void* obj, double* x, double* y, double* w, double* h) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        if (!as_a11y_vt_is(obj, "flash.display::DisplayObject")) { as_jmp_pop(); return 0; }');
+    c('        Stage* st = DisplayObject_get_stage(obj);');
+    c('        if (st == NULL) { as_jmp_pop(); return 0; }');
+    c('        Rectangle* r = DisplayObject_getBounds(obj, (DisplayObject*)st);');
+    c('        if (r == NULL) { as_jmp_pop(); return 0; }');
+    c('        *x = r->x; *y = r->y; *w = r->width; *h = r->height;');
+    c('        as_jmp_pop();');
+    c('        return 1;');
+    c('    }');
+    c('}');
+    c('');
+    c('/* ---- the twelve, virtually dispatched ---- */');
+    c('static const char* as_a11y_acc_name(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    { const char* r = ((AccessibilityImplementation*)impl)->vtable->get_accName(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static const char* as_a11y_acc_value(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    { const char* r = ((AccessibilityImplementation*)impl)->vtable->get_accValue(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_role(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { unsigned int r = ((AccessibilityImplementation*)impl)->vtable->get_accRole(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_state(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { unsigned int r = ((AccessibilityImplementation*)impl)->vtable->get_accState(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static const char* as_a11y_acc_default_action(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    { const char* r = ((AccessibilityImplementation*)impl)->vtable->get_accDefaultAction(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_focus(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { unsigned int r = ((AccessibilityImplementation*)impl)->vtable->get_accFocus(impl); as_jmp_pop(); return r; }');
+    c('}');
+    c('static void as_a11y_acc_do_default_action(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return; }');
+    c('    { ((AccessibilityImplementation*)impl)->vtable->accDoDefaultAction(impl, childID); as_jmp_pop(); }');
+    c('}');
+    c('static void as_a11y_acc_select(void* impl, unsigned int flag, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return; }');
+    c('    { ((AccessibilityImplementation*)impl)->vtable->accSelect(impl, flag, childID); as_jmp_pop(); }');
+    c('}');
+    c('');
+    c('/* AIR answers null -- not an empty Array -- when there is no selection, and null');
+    c(' * and empty mean different things to a client, so -1 is kept distinct from 0. */');
+    c('static int as_a11y_acc_selection_count(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return -1; }');
+    c('    { as_array* a = ((AccessibilityImplementation*)impl)->vtable->get_accSelection(impl); as_jmp_pop(); return a == NULL ? -1 : a->length; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_selection_at(void* impl, int index) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        as_array* a = ((AccessibilityImplementation*)impl)->vtable->get_accSelection(impl);');
+    c('        unsigned int r = 0;');
+    c('        if (a != NULL && index >= 0 && index < a->length) r = (unsigned int)as_a11y_num(as_array_get(a, index));');
+    c('        as_jmp_pop();');
+    c('        return r;');
+    c('    }');
+    c('}');
+    c('static int as_a11y_child_id_count(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return -1; }');
+    c('    { as_array* a = ((AccessibilityImplementation*)impl)->vtable->getChildIDArray(impl); as_jmp_pop(); return a == NULL ? -1 : a->length; }');
+    c('}');
+    c('static unsigned int as_a11y_child_id_at(void* impl, int index) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        as_array* a = ((AccessibilityImplementation*)impl)->vtable->getChildIDArray(impl);');
+    c('        unsigned int r = 0;');
+    c('        if (a != NULL && index >= 0 && index < a->length) r = (unsigned int)as_a11y_num(as_array_get(a, index));');
+    c('        as_jmp_pop();');
+    c('        return r;');
+    c('    }');
+    c('}');
+    c('static int as_a11y_is_labeled_by_rect(void* impl, double x, double y, double w, double h) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        Rectangle* r = Rectangle_new(x, y, w, h);');
+    c('        int b = ((AccessibilityImplementation*)impl)->vtable->isLabeledBy(impl, r) ? 1 : 0;');
+    c('        as_jmp_pop();');
+    c('        return b;');
+    c('    }');
+    c('}');
+    c('/* accLocation answers a BOXED Rectangle, so the tag and the class both have to be');
+    c(' * checked: a null is tag 0 and an implementation is free to answer anything. */');
+    c('static int as_a11y_acc_location(void* impl, unsigned int childID, double* x, double* y, double* w, double* h) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        as_value v = ((AccessibilityImplementation*)impl)->vtable->accLocation(impl, childID);');
+    c('        int ok = 0;');
+    c('        if (v.tag == 4 && v.ptr != NULL && as_a11y_vt_is(v.ptr, "flash.geom::Rectangle")) {');
+    c('            Rectangle* r = (Rectangle*)v.ptr;');
+    c('            *x = r->x; *y = r->y; *w = r->width; *h = r->height;');
+    c('            ok = 1;');
+    c('        }');
+    c('        as_jmp_pop();');
+    c('        return ok;');
+    c('    }');
+    c('}');
+    c('');
+    c('/* ---- the text contracts ---- */');
+    c('/* AIR spells these as interfaces with getters only, so presence of the interface');
+    c(' * IS the contract and the getter is read dynamically (as_dyn_get walks the');
+    c(' * vtable\'s getters table, which is how a read-only property is reflected). */');
+    c('static int as_a11y_has_search_text(void* impl) { return as_a11y_has_iface(impl, "ISearchableText"); }');
+    c('static const char* as_a11y_search_text(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    {');
+    c('        as_value v = as_dyn_get(impl, "searchText");');
+    c('        const char* r = (v.tag == 3 && v.ptr != NULL) ? (const char*)v.ptr : NULL;');
+    c('        as_jmp_pop();');
+    c('        return r;');
+    c('    }');
+    c('}');
+    c('static int as_a11y_has_text_selection(void* impl) { return as_a11y_has_iface(impl, "ISimpleTextSelection"); }');
+    c('static int as_a11y_selection_anchor(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { as_value v = as_dyn_get(impl, "selectionAnchorIndex"); int r = (int)as_a11y_num(v); as_jmp_pop(); return r; }');
+    c('}');
+    c('static int as_a11y_selection_active(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { as_value v = as_dyn_get(impl, "selectionActiveIndex"); int r = (int)as_a11y_num(v); as_jmp_pop(); return r; }');
+    c('}');
+    c('');
+    c('/* ---- AccessibilityProperties (the AIR fallback when there is no implementation) ---- */');
+    c('static const char* as_a11y_props_name(void* props) { return ((AccessibilityProperties*)props)->name; }');
+    c('static const char* as_a11y_props_description(void* props) { return ((AccessibilityProperties*)props)->description; }');
+    c('static const char* as_a11y_props_shortcut(void* props) { return ((AccessibilityProperties*)props)->shortcut; }');
+    c('static int as_a11y_props_force_simple(void* props) { return ((AccessibilityProperties*)props)->forceSimple ? 1 : 0; }');
+    c('/* AIR spells this field noAutoLabeling. */');
+    c('static int as_a11y_props_no_auto_label(void* props) { return ((AccessibilityProperties*)props)->noAutoLabeling ? 1 : 0; }');
+    c('static int as_a11y_props_silent(void* props) { return ((AccessibilityProperties*)props)->silent ? 1 : 0; }');
+    c('static const char* as_a11y_last_error_message(void) { return as_a11y_last_error; }');
+    c('');
+    c('static const asc_a11y_ops as_a11y_ops_table = {');
+    c('    as_a11y_root,');
+    c('    as_a11y_child_count,');
+    c('    as_a11y_child_at,');
+    c('    as_a11y_impl_of,');
+    c('    as_a11y_props_of,');
+    c('    as_a11y_parent_of,');
+    c('    as_a11y_obj_stage_rect,');
+    c('    as_a11y_acc_name,');
+    c('    as_a11y_acc_value,');
+    c('    as_a11y_acc_role,');
+    c('    as_a11y_acc_state,');
+    c('    as_a11y_acc_default_action,');
+    c('    as_a11y_acc_focus,');
+    c('    as_a11y_acc_selection_count,');
+    c('    as_a11y_acc_selection_at,');
+    c('    as_a11y_child_id_count,');
+    c('    as_a11y_child_id_at,');
+    c('    as_a11y_is_labeled_by_rect,');
+    c('    as_a11y_acc_location,');
+    c('    as_a11y_acc_do_default_action,');
+    c('    as_a11y_acc_select,');
+    c('    as_a11y_has_search_text,');
+    c('    as_a11y_search_text,');
+    c('    as_a11y_has_text_selection,');
+    c('    as_a11y_selection_anchor,');
+    c('    as_a11y_selection_active,');
+    c('    as_a11y_props_name,');
+    c('    as_a11y_props_description,');
+    c('    as_a11y_props_shortcut,');
+    c('    as_a11y_props_force_simple,');
+    c('    as_a11y_props_no_auto_label,');
+    c('    as_a11y_props_silent,');
+    c('    as_a11y_last_error_message,');
+    c('};');
+    c('');
+    c('static void as_a11y_install(void) { sk_a11y_register(&as_a11y_ops_table); }');
+    c('#endif /* ASC_USE_A11Y */');
+    this.line('');
+  }
+
   private emitAccessibilityImplMethod(mname: string, m: MethodInfo, importAlias: Map<string, string> | undefined): void {
     const args = `void* _this${this.shellArgs(m.params, importAlias)}`;
     this.line(`${this.cTypeName(m.returnType)} ${this.memberCName('AccessibilityImplementation', mname)}(${args}) {`);
@@ -15874,6 +16242,7 @@ this.line('AS_bake_pend_n = 0;');
     // (measured message: "IME$ class cannot be instantiated.").
     this.line('IME* IME_new(void) { as_throw(Error_new((char*)"Error #2012: IME$ class cannot be instantiated.", 2012)); return NULL; }');
     this.line('');
+    this.emitA11yDecls();
     // ---- flash.accessibility.Accessibility (stage 473) ----
     // The whole class is static, so the only instance code is the pair below.
     this.line('void Accessibility_ctor(Accessibility* o) { Object_ctor((Object*)o); }');
@@ -15886,22 +16255,36 @@ this.line('AS_bake_pend_n = 0;');
     // platform bridge (Windows UIA / macOS NSAccessibility are open items), so the
     // honest answer is false -- the same value adl gives on a host with no screen
     // reader (Probe4 K, Probe6 §4).
-    this.line('bool Accessibility_get_active_static(void* _this) { (void)_this; return false; }');
+    this.line('bool Accessibility_get_active_static(void* _this) { (void)_this;');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    return sk_a11y_is_active() != 0;');
+    this.line('#else');
+    this.line('    return false;');
+    this.line('#endif');
+    this.line('}');
     // sendEvent(source, eventType, childID, nonStandard = false): a null source is
     // TypeError #2007; anything else is accepted and, with no screen reader
     // attached, reaches NO AccessibilityImplementation (0 callbacks measured,
     // Probe4 I). Every eventType/childID value was accepted, on-stage or not.
     this.line('void Accessibility_sendEvent_static(DisplayObject* source, unsigned int eventType, unsigned int childID, bool nonStandard) {');
     this.indent++;
-    this.line('(void)eventType; (void)childID; (void)nonStandard;');
     this.line('if (source == NULL) { as_throw(TypeError_new((char*)"Error #2007: Parameter source must be non-null.", 2007)); return; }');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    sk_a11y_send_event(source, eventType, childID, nonStandard);');
+    this.line('#else');
+    this.line('    (void)eventType; (void)childID; (void)nonStandard;');
+    this.line('#endif');
     this.indent--;
     this.line('}');
     // updateProperties(): accepted with no screen reader and with or without an
     // attached implementation (Probe4 H/I). The published reference says it throws
     // IllegalOperationError without an active screen reader; adl 51.4.1 does not,
     // and this build follows the measurement.
-    this.line('void Accessibility_updateProperties_static(void) { }');
+    this.line('void Accessibility_updateProperties_static(void) {');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    sk_a11y_update_properties();');
+    this.line('#endif');
+    this.line('}');
     this.line('');
     // Stage 41: Stage now carries the desktop AIR stage properties as fields.
     // Defaults match AIR: white background, HIGH quality, TOP_LEFT align,
@@ -36486,6 +36869,12 @@ void FileStream_writeObject(void* _this, as_value v) {
     // AS3 code (System.gc()) conservatively treats everything between the
     // scanning frame and here as roots (see gc_mark_stack in the preamble).
     this.line('GC_NOTE_STACK_BASE();');
+    // Hand the bridge its ops table before any AS3 code runs: an implementation
+    // may be created in the document class's constructor, and a client may ask
+    // for an accessible object as soon as the window exists.
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('as_a11y_install();');
+    this.line('#endif');
     // The C++ glue overrides operator new (vendor/skia_glue.cc) and needs the
     // runtime's allocation-failure hook before any AS3 code can allocate through
     // it; see as_oom_from_cxx in the preamble.
@@ -44150,7 +44539,7 @@ void FileStream_writeObject(void* _this, as_value v) {
       // items), so the honest answer is false: reporting true would tell a caller
       // to expect callbacks that never come (AGENTS.md §1.5 -- report a missing
       // capability, never simulate it).
-      case 'hasAccessibility': return { code: 'false', type: { kind: 'bool' } };
+      case 'hasAccessibility': return { code: 'as_cap_has_accessibility()', type: { kind: 'bool' } };
       default:
         throw new CodegenError(`unknown Capabilities constant '${name}'`);
     }
