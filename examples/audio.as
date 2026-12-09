@@ -111,6 +111,67 @@ var out2:ByteArray = new ByteArray();
 tone.extract(out2, 1);
 check(out2.length == 8, "the cursor advanced past the first four samples");
 
+// --- extract(): the 44100 Hz contract really resamples -------------------------
+// The decoder keeps a file at its OWN rate, so the frames are resampled to 44100
+// here: one second of a 22050 Hz source comes out as 44100 frames at the SAME
+// pitch (880 zero crossings either way), not as 22050 frames labelled 44100.
+var SRC:int = 22050;
+var pcm2:ByteArray = new ByteArray();
+for (var m:int = 0; m < SRC; m++) pcm2.writeFloat(Math.sin(2 * Math.PI * 440 * m / SRC) * 0.5);
+pcm2.position = 0;
+var half:Sound = new Sound();
+half.loadPCMFromByteArray(pcm2, SRC, "float", false, SRC);
+check(half.length == 1000, "a 22050-frame mono sound is still 1000 ms long, got " + half.length);
+
+function crossings(ba:ByteArray, from:int, to:int):int {
+  var c:int = 0;
+  var prev:Number = 0;
+  ba.position = from * 2 * 4;
+  for (var i:int = from; i < to; i++) {
+    var v:Number = ba.readFloat();
+    ba.readFloat();
+    if (prev != 0 && ((prev < 0 && v >= 0) || (prev > 0 && v <= 0))) c++;
+    prev = v;
+  }
+  return c;
+}
+
+var o44:ByteArray = new ByteArray();
+var got44:Number = half.extract(o44, 44100);
+check(got44 == 44100, "extract() yields 44100 frames from one second of 22050 Hz, got " + got44);
+check(o44.length == 44100 * 2 * 4, "extract() bytes are frames * 2 * 4");
+check(Math.abs(crossings(o44, 0, 44100) - 880) <= 4,
+  "extract() keeps the pitch: 880 zero crossings in one second, got " + crossings(o44, 0, 44100));
+
+// --- extractAtRate(): the opt-in enhancement ----------------------------------
+// Not an AIR API: same body at a rate the caller asks for. length / startPosition
+// are counted in frames of THAT rate, and startPosition < 0 means "from the
+// beginning" (it does not share extract()'s continue-cursor).
+var o48:ByteArray = new ByteArray();
+var got48:Number = half.extractAtRate(o48, 48000, 0, 48000);
+check(got48 == 48000, "extractAtRate(48000) yields 48000 frames from one second of 22050 Hz, got " + got48);
+check(Math.abs(crossings(o48, 0, 48000) - 880) <= 4,
+  "extractAtRate keeps the pitch: 880 zero crossings, got " + crossings(o48, 0, 48000));
+
+// Same rate as the source: a straight copy, frame for frame.
+var o22:ByteArray = new ByteArray();
+var got22:Number = half.extractAtRate(o22, 22050, 0, 22050);
+check(got22 == 22050 && o22.length == 22050 * 2 * 4, "extractAtRate at the source rate copies the frames");
+o22.position = 2 * 4;
+check(Math.abs(o22.readFloat() - Math.sin(2 * Math.PI * 440 * 1 / SRC) * 0.5) < 1e-6,
+  "a same-rate extract is exact (frame 1)");
+
+// startPosition < 0 starts at the beginning instead of continuing extract()'s cursor.
+var oFrom:ByteArray = new ByteArray();
+half.extractAtRate(oFrom, 2, -1, 44100);
+oFrom.position = 0;
+check(Math.abs(oFrom.readFloat()) < 1e-6, "extractAtRate with startPosition < 0 starts at the beginning");
+
+// An impossible rate is reported, never silently answered with zero frames.
+var badRate:Boolean = false;
+try { half.extractAtRate(new ByteArray(), 10, 0, 0); } catch (e3:Error) { badRate = true; }
+check(badRate, "extractAtRate rejects a sample rate below 1");
+
 // --- the device-dependent part ------------------------------------------------
 // Everything above is decoder work, which AIR keeps independent of the output
 // device, so it holds on a CI runner with no sound card. Team playback is the

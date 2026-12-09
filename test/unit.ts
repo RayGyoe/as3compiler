@@ -65,4 +65,10 @@ import './unit/prim-methods.ts';
 import './unit/c-warnings.ts';
 import './unit/video.ts';
 import './unit/websocket.ts';
+<<<<<<< HEAD
 import './unit/lottie.ts';
+=======
+import './unit/sound-sampledata.ts';
+import './unit/accessibility.ts';
+import './unit/a11y-bridge.ts';
+>>>>>>> 7cbabd0e65640e1036f2ad11e45b319589dd7eca

@@ -159,6 +159,10 @@ typedef struct {
     _Atomic long long cursor;   // source frame within the current pass (fixed point)
     long long start_frame;      // startTime in source frames
     long long end_frame;        // total frames of the buffer
+    // Frames a live buffer has already played and as_audio_live_compact() dropped
+    // from its front. The cursor is buffer-relative, so position has to add these
+    // back: a compacted dynamic stream must still report a monotonic position.
+    long long dropped;
     int pass;                   // 0-based pass index (passes = loops + 1)
     int loops;
     double step;                // source frames per output frame
@@ -1034,6 +1038,48 @@ void as_audio_live_close(int buf) {
     as_buf_unlock();
 }
 
+// Watermark of a live buffer, read under g_buf_lock. The AS3 side pairs it with
+// as_audio_voice_cursor() to decide when the next SampleDataEvent is due.
+long long as_audio_live_queued(int buf) {
+    if (!as_audio_buf_valid(buf)) return 0;
+    as_buf_lock();
+    long long n = g_bufs[buf].frames;
+    as_buf_unlock();
+    return n;
+}
+
+// Drop the frames a live buffer has already played, keeping the unplayed tail.
+// The registry never frees a buffer, so without this a dynamic stream that runs for
+// minutes would retain every frame it ever fed. Both the watermark and the voice
+// cursor move together under g_buf_lock, which the mixer holds for a whole
+// streaming block and reads the cursor from after taking it, so the mixer's view
+// stays consistent. Returns the number of frames dropped.
+long long as_audio_live_compact(int buf, int voice) {
+    if (!as_audio_buf_valid(buf)) return 0;
+    if (voice < 0 || voice >= AS_AUDIO_MAX_VOICES) return 0;
+    as_pcm_buf* b = &g_bufs[buf];
+    as_buf_lock();
+    long long dropped = 0;
+    if (b->streaming && g_voices[voice].buf == buf) {
+        long long cur = atomic_load(&g_voices[voice].cursor);
+        // Keep a little slack behind the cursor: the mixer interpolates against the
+        // NEXT frame and a block may be re-read from its start, so dropping right up
+        // to the cursor would hand it a hole.
+        long long drop = cur - 2048;
+        if (drop > 0 && drop < b->frames) {
+            int ch = b->channels > 0 ? b->channels : 2;
+            memmove(b->data, b->data + drop * ch,
+                    (size_t)(b->frames - drop) * (size_t)ch * sizeof(float));
+            b->frames -= drop;
+            atomic_store(&g_voices[voice].cursor, cur - drop);
+            g_voices[voice].dropped += drop;
+            dropped = drop;
+        }
+    }
+    as_buf_unlock();
+    return dropped;
+}
+
 long long as_audio_buf_frames(int buf) { return as_audio_buf_valid(buf) ? g_bufs[buf].frames : 0; }
 int as_audio_buf_channels(int buf) { return as_audio_buf_valid(buf) ? g_bufs[buf].channels : 0; }
 int as_audio_buf_rate(int buf) { return as_audio_buf_valid(buf) ? g_bufs[buf].rate : 0; }
@@ -1080,6 +1126,7 @@ int as_audio_play(int buf, double startMs, int loops, double vol, double ltl, do
     vo->start_frame = start_frame;
     vo->end_frame = g_bufs[buf].frames;
     vo->pass = 0;
+    vo->dropped = 0;
     vo->loops = loops < 0 ? 0 : loops;
     vo->step = (double)rate0 / (double)AS_AUDIO_DEVICE_RATE;
     vo->vol = vol;
@@ -1108,6 +1155,7 @@ void as_audio_voice_reap(int v) {
     if (g_voices[v].state != AS_AUDIO_VOICE_PLAYING) {
         g_voices[v].state = AS_AUDIO_VOICE_FREE;
         g_voices[v].buf = -1;
+        g_voices[v].dropped = 0;
     }
 }
 
@@ -1135,7 +1183,9 @@ double as_audio_voice_pos_ms(int v) {
     // play(100).position == 100 on the first read. A looping voice reports the
     // position inside the current pass because the cursor restarts at
     // start_frame on every pass.
-    long long c = atomic_load(&vo->cursor);
+    // A compacted live buffer keeps only its unplayed tail, so the played frames it
+    // dropped are added back here (see as_audio_live_compact).
+    long long c = atomic_load(&vo->cursor) + vo->dropped;
     // A streaming buffer's rate is 0 until its first frame decodes; dividing by it
     // would report NaN. "Nothing played yet" is 0 ms, which is also what the
     // cursor says.
@@ -1143,6 +1193,15 @@ double as_audio_voice_pos_ms(int v) {
     if (rate <= 0) return 0.0;
     double ms = (double)c * 1000.0 / (double)rate;
     return ms < 0.0 ? 0.0 : ms;
+}
+
+// Buffer-relative read position of a voice, in source frames. Unlike
+// as_audio_voice_pos_ms() this does NOT add back the frames compaction dropped: it
+// is the queue arithmetic ("how much is still ahead of the playhead") the AS3 side
+// needs, and that is measured against the compacted watermark.
+long long as_audio_voice_cursor(int v) {
+    if (v < 0 || v >= AS_AUDIO_MAX_VOICES) return 0;
+    return atomic_load(&g_voices[v].cursor);
 }
 
 void as_audio_voice_transform(int v, double vol, double ltl, double ltr, double rtl, double rtr) {

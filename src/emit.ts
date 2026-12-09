@@ -399,6 +399,16 @@ const SHELL_CTOR_EXTRA = new Map<string, string[]>([
     'o->ipVersion = (char*)"IPv4";',
     'o->prefixLength = -1;',
   ]],
+  // flash.accessibility.AccessibilityProperties (stage 473): AIR's three String
+  // fields default to the EMPTY STRING, not null (measured on adl 51.4.1,
+  // temp/accprobe/adl/Probe4.as B). The shell auto-ctor only fills arrays /
+  // vectors, and gc_alloc leaves a char* slot NULL, so the three literals are
+  // installed here. The three Booleans already default to false.
+  ['AccessibilityProperties', [
+    'o->name = (char*)"";',
+    'o->description = (char*)"";',
+    'o->shortcut = (char*)"";',
+  ]],
 ]);
 
 export class Emitter {
@@ -961,6 +971,7 @@ export class Emitter {
     this.emitSqlClasses();
     this.emitExportWrappers();
     this.emitGCRoots();
+    this.emitA11yBridge();
     this.emitMain();
     this.staticizeTopLevelFunctions();
     return this.out.join('\n') + '\n';
@@ -4918,6 +4929,9 @@ export class Emitter {
           continue;
         }
         if (name === 'NetworkInfo' && mname === 'findInterfaces') { this.emitNetworkInfoFindInterfaces(); continue; }
+        // flash.accessibility.AccessibilityImplementation (stage 473): AIR's base
+        // bodies, NOT shell stubs -- see emitAccessibilityImplMethod.
+        if (name === 'AccessibilityImplementation') { this.emitAccessibilityImplMethod(mname, m, info.importAlias); continue; }
         // flash.media.Microphone capture controls (B1b, stage 425). setLoopBack(true)
         // starts the WASAPI capture worker (as_mic_start), false stops it and resets
         // activityLevel to -1 (AIR). setSilenceLevel writes the real fields and pushes
@@ -5275,6 +5289,425 @@ export class Emitter {
     }
     this.line(`as_shell_unsupported((char*)"${this.escapeCString(label)}");`);
     if (ret.kind !== 'void') this.line(`return ${this.shellZero(ret)};`);
+    this.indent--;
+    this.line('}');
+  }
+
+  // flash.accessibility.AccessibilityImplementation's BASE bodies (stage 473),
+  // measured on adl 51.4.1 (temp/accprobe/adl/Probe4.as D/E/F, Probe5 §3-4,
+  // Probe6 §1, Probe8 §2-3). AIR's base class is SILENT: ten of the twelve answer
+  // a null / 0 / false / no-op default and get_accRole / get_accState THROW Error
+  // #2143 / #2144. They are emitted here rather than through emitShellStub because
+  // a stub would also print the loud as_shell_unsupported warning, which AIR does
+  // not -- the base class is a legal default, not an unimplemented member.
+  // Measured details: `stub = true` does NOT change the two throws (Probe4 E); a
+  // caught #2143 leaves errno at 0 (Probe4 F); no argument is validated --
+  // get_accName(-1) / get_accName(4294967295) both answer null (Probe5 §4,
+  // Probe8 §3) and isLabeledBy(null) answers false (Probe8 §2); get_accSelection /
+  // getChildIDArray / accLocation answer null, NOT an empty Array (Probe4 D).
+  private emitA11yDecls(): void {
+    // ---- Windows accessibility bridge (ASC_USE_A11Y) ----
+    // generateC has no target of its own -- it emits one .c for every host -- so a
+    // define is how the generated code learns that vendor/a11y_win.cc is linked.
+    this.line('/* ---- Windows accessibility bridge (ASC_USE_A11Y) ---- */');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('extern int sk_a11y_is_active(void);');
+    this.line('extern void sk_a11y_send_event(void* source, unsigned int eventType, unsigned int childID, int nonStandard);');
+    this.line('extern void sk_a11y_update_properties(void);');
+    this.line('#endif');
+    // Capabilities.hasAccessibility must answer whether or not the bridge is linked,
+    // so it lives OUTSIDE the #ifdef and decides from it. AIR desktop answers TRUE
+    // (measured on adl 51.4.1): the runtime CAN talk to a screen reader, and
+    // `Accessibility.active` is what reports an ATTACHED one. Without the bridge this
+    // build cannot reach one, and answering true would promise callbacks that never
+    // come (AGENTS.md §1.5: report a missing capability, never simulate it).
+    this.line('static bool as_cap_has_accessibility(void) {');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    return true;');
+    this.line('#else');
+    this.line('    return false;');
+    this.line('#endif');
+    this.line('}');
+    this.line('');
+  }
+
+  // The ops table the Windows MSAA bridge (vendor/a11y_win.cc) calls through.
+  // Everything it may touch goes through function pointers: vtable layout, class
+  // struct layout and every C name are per-program, so a precompiled bridge object
+  // can name none of them. The table also carries SCALARS ONLY -- a length is an
+  // int, a rectangle is four doubles -- so the bridge never has to understand
+  // as_array, as_value or a generated struct.
+  //
+  // Every entry that can run AS3 code pushes its own jump buffer. as_throw longjmps
+  // through as_jmp_stack, and a longjmp must never cross a COM boundary. This is not
+  // defensive: AIR's own base AccessibilityImplementation THROWS #2143 from
+  // get_accRole and #2144 from get_accState, so a screen reader asking "what is
+  // this" against an implementation that never overrode them would otherwise take
+  // the whole process down.
+  private emitA11yBridge(): void {
+    const c = (src: string) => this.line(src);
+    c('#ifdef ASC_USE_A11Y');
+    c('/* Mirrors vendor/a11y_ops.h field for field. The generated .c cannot include a');
+    c(' * vendor header, so the layout is duplicated; test/unit pins the two lists');
+    c(' * against each other. */');
+    c('typedef struct asc_a11y_ops {');
+    c('  void* (*root)(void);');
+    c('  int (*child_count)(void* obj);');
+    c('  void* (*child_at)(void* obj, int index);');
+    c('  void* (*impl_of)(void* obj);');
+    c('  void* (*props_of)(void* obj);');
+    c('  void* (*parent_of)(void* obj);');
+    c('  int (*obj_stage_rect)(void* obj, double* x, double* y, double* w, double* h);');
+    c('  const char* (*acc_name)(void* impl, unsigned int childID);');
+    c('  const char* (*acc_value)(void* impl, unsigned int childID);');
+    c('  unsigned int (*acc_role)(void* impl, unsigned int childID);');
+    c('  unsigned int (*acc_state)(void* impl, unsigned int childID);');
+    c('  const char* (*acc_default_action)(void* impl, unsigned int childID);');
+    c('  unsigned int (*acc_focus)(void* impl);');
+    c('  int (*acc_selection_count)(void* impl);');
+    c('  unsigned int (*acc_selection_at)(void* impl, int index);');
+    c('  int (*child_id_count)(void* impl);');
+    c('  unsigned int (*child_id_at)(void* impl, int index);');
+    c('  int (*is_labeled_by_rect)(void* impl, double x, double y, double w, double h);');
+    c('  int (*acc_location)(void* impl, unsigned int childID, double* x, double* y, double* w, double* h);');
+    c('  void (*acc_do_default_action)(void* impl, unsigned int childID);');
+    c('  void (*acc_select)(void* impl, unsigned int flag, unsigned int childID);');
+    c('  int (*has_search_text)(void* impl);');
+    c('  const char* (*search_text)(void* impl);');
+    c('  int (*has_text_selection)(void* impl);');
+    c('  int (*selection_anchor)(void* impl);');
+    c('  int (*selection_active)(void* impl);');
+    c('  const char* (*props_name)(void* props);');
+    c('  const char* (*props_description)(void* props);');
+    c('  const char* (*props_shortcut)(void* props);');
+    c('  int (*props_force_simple)(void* props);');
+    c('  int (*props_no_auto_label)(void* props);');
+    c('  int (*props_silent)(void* props);');
+    c('  const char* (*last_error_message)(void);');
+    c('} asc_a11y_ops;');
+    c('extern void sk_a11y_register(const asc_a11y_ops* ops);');
+    c('');
+    c('/* The message of the last error a guarded call caught, for diagnostics. */');
+    c('static ASC_TLS const char* as_a11y_last_error = NULL;');
+    c('/* The shadow-stack depth the running guard was entered at. One TLS slot is');
+    c(' * enough: a bridge op never re-enters another bridge op. */');
+    c('static ASC_TLS int as_a11y_astack_entry = 0;');
+    c('static void as_a11y_note_error(void) {');
+    c('    /* A throw skipped every callee\'s own pops, so this guard\'s frame is STILL');
+    c('     * on the exception stack and the shadow stack is still at its deepest. Both');
+    c('     * are restored here -- one leaked frame per guarded call would grow without');
+    c('     * bound, and a client keeps asking after an error. This is the same pair');
+    c('     * emitTry performs on its own catch path. */');
+    c('    as_jmp_pop();');
+    c('    as_astack_depth = as_a11y_astack_entry;');
+    c('    const char* m = NULL;');
+    c('    if (as_exception_boxed != 0) {');
+    c('        as_value v = as_exception_v;');
+    c('        m = (v.tag == 4 && v.ptr != NULL) ? as_error_message(v.ptr) : (const char*)as_v_str_val(v);');
+    c('    } else if (as_exception != NULL) {');
+    c('        m = as_error_message(as_exception);');
+    c('    }');
+    c('    as_a11y_last_error = m;');
+    c('    /* The pending throw must not leak into the next call: a client keeps asking');
+    c('     * after an error, and a stale as_exception would make the NEXT guarded call');
+    c('     * look like it had thrown. */');
+    c('    as_exception = NULL;');
+    c('    as_exception_v = as_v_null();');
+    c('    as_exception_boxed = 0;');
+    c('}');
+    c('');
+    c('/* Push a frame, then branch on setjmp: the AS3 side answering normally falls');
+    c(' * through to the body, and a throw arrives in the { } right after the macro.');
+    c(' * The entry depth is recorded BEFORE the push, because as_a11y_note_error --');
+    c(' * which every catch block calls -- restores both depths from it. */');
+    c('#define ASC_A11Y_GUARD(jb) jmp_buf jb; as_a11y_astack_entry = as_astack_depth; as_jmp_push(&(jb)); if (AS_SETJMP(jb) != 0)');
+    c('');
+    c('/* Walk the vtable super chain by fqn: a generated vtable symbol name is');
+    c(' * per-program, its fqn is not. */');
+    c('static int as_a11y_vt_is(void* obj, const char* fqn) {');
+    c('    if (obj == NULL) return 0;');
+    c('    void* vt = ((as_object_header*)obj)->vtable;');
+    c('    while (vt != NULL) {');
+    c('        const char* f = ((as_vtable_header*)vt)->fqn;');
+    c('        if (f != NULL && strcmp(f, fqn) == 0) return 1;');
+    c('        vt = ((as_vtable_header*)vt)->super;');
+    c('    }');
+    c('    return 0;');
+    c('}');
+    c('');
+    c('/* An interface declares no fields of its own, so its presence is the vtable');
+    c(' * cls_ifaces entry -- matched by the interface vtable name, again not by symbol. */');
+    c('static int as_a11y_has_iface(void* obj, const char* iface) {');
+    c('    if (obj == NULL) return 0;');
+    c('    void* vt = ((as_object_header*)obj)->vtable;');
+    c('    while (vt != NULL) {');
+    c('        void** ifaces = ((as_vtable_header*)vt)->ifaces;');
+    c('        if (ifaces != NULL) {');
+    c('            for (int i = 0; ifaces[i] != NULL; i++) {');
+    c('                const char* n = ((as_vtable_header*)ifaces[i])->name;');
+    c('                if (n != NULL && strcmp(n, iface) == 0) return 1;');
+    c('            }');
+    c('        }');
+    c('        vt = ((as_vtable_header*)vt)->super;');
+    c('    }');
+    c('    return 0;');
+    c('}');
+    c('');
+    c('/* A boxed uint from an Array element: AIR answers a Number for an id, so read');
+    c(' * the numeric tags and treat anything else as 0 rather than dereferencing it. */');
+    c('static double as_a11y_num(as_value v) {');
+    c('    if (v.tag == 1 || v.tag == 2) return v.num;');
+    c('    if (v.tag == 8) return (double)v.i64;');
+    c('    if (v.tag == 9) return (double)v.u64;');
+    c('    return 0.0;');
+    c('}');
+    c('');
+    c('static void* as_a11y_root(void) { return (void*)ASC_root_stage; }');
+    c('');
+    c('static int as_a11y_child_count(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObjectContainer")) return 0;');
+    c('    as_array* ch = ((DisplayObjectContainer*)obj)->children;');
+    c('    return ch == NULL ? 0 : ch->length;');
+    c('}');
+    c('static void* as_a11y_child_at(void* obj, int index) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObjectContainer")) return NULL;');
+    c('    as_array* ch = ((DisplayObjectContainer*)obj)->children;');
+    c('    if (ch == NULL || index < 0 || index >= ch->length) return NULL;');
+    c('    as_value v = as_array_get(ch, index);');
+    c('    return v.tag == 4 ? v.ptr : NULL;');
+    c('}');
+    c('static void* as_a11y_impl_of(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::InteractiveObject")) return NULL;');
+    c('    return (void*)((InteractiveObject*)obj)->accessibilityImplementation;');
+    c('}');
+    c('static void* as_a11y_props_of(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObject")) return NULL;');
+    c('    return (void*)((DisplayObject*)obj)->accessibilityProperties;');
+    c('}');
+    c('static void* as_a11y_parent_of(void* obj) {');
+    c('    if (!as_a11y_vt_is(obj, "flash.display::DisplayObject")) return NULL;');
+    c('    Object* par = ((DisplayObject*)obj)->parent;');
+    c('    if (par == NULL || !as_a11y_vt_is(par, "flash.display::DisplayObject")) return NULL;');
+    c('    return (void*)par;');
+    c('}');
+    c('');
+    c('/* MSAA wants SCREEN pixels while AIR\'s accLocation is relative to the answering');
+    c(' * component, so the bridge needs the component\'s own stage box to place it. */');
+    c('static int as_a11y_obj_stage_rect(void* obj, double* x, double* y, double* w, double* h) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        if (!as_a11y_vt_is(obj, "flash.display::DisplayObject")) { as_jmp_pop(); return 0; }');
+    c('        Stage* st = DisplayObject_get_stage(obj);');
+    c('        if (st == NULL) { as_jmp_pop(); return 0; }');
+    c('        Rectangle* r = DisplayObject_getBounds(obj, (DisplayObject*)st);');
+    c('        if (r == NULL) { as_jmp_pop(); return 0; }');
+    c('        *x = r->x; *y = r->y; *w = r->width; *h = r->height;');
+    c('        as_jmp_pop();');
+    c('        return 1;');
+    c('    }');
+    c('}');
+    c('');
+    c('/* ---- the twelve, virtually dispatched ---- */');
+    c('static const char* as_a11y_acc_name(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    { const char* r = ((AccessibilityImplementation*)impl)->vtable->get_accName(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static const char* as_a11y_acc_value(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    { const char* r = ((AccessibilityImplementation*)impl)->vtable->get_accValue(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_role(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { unsigned int r = ((AccessibilityImplementation*)impl)->vtable->get_accRole(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_state(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { unsigned int r = ((AccessibilityImplementation*)impl)->vtable->get_accState(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static const char* as_a11y_acc_default_action(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    { const char* r = ((AccessibilityImplementation*)impl)->vtable->get_accDefaultAction(impl, childID); as_jmp_pop(); return r; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_focus(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { unsigned int r = ((AccessibilityImplementation*)impl)->vtable->get_accFocus(impl); as_jmp_pop(); return r; }');
+    c('}');
+    c('static void as_a11y_acc_do_default_action(void* impl, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return; }');
+    c('    { ((AccessibilityImplementation*)impl)->vtable->accDoDefaultAction(impl, childID); as_jmp_pop(); }');
+    c('}');
+    c('static void as_a11y_acc_select(void* impl, unsigned int flag, unsigned int childID) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return; }');
+    c('    { ((AccessibilityImplementation*)impl)->vtable->accSelect(impl, flag, childID); as_jmp_pop(); }');
+    c('}');
+    c('');
+    c('/* AIR answers null -- not an empty Array -- when there is no selection, and null');
+    c(' * and empty mean different things to a client, so -1 is kept distinct from 0. */');
+    c('static int as_a11y_acc_selection_count(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return -1; }');
+    c('    { as_array* a = ((AccessibilityImplementation*)impl)->vtable->get_accSelection(impl); as_jmp_pop(); return a == NULL ? -1 : a->length; }');
+    c('}');
+    c('static unsigned int as_a11y_acc_selection_at(void* impl, int index) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        as_array* a = ((AccessibilityImplementation*)impl)->vtable->get_accSelection(impl);');
+    c('        unsigned int r = 0;');
+    c('        if (a != NULL && index >= 0 && index < a->length) r = (unsigned int)as_a11y_num(as_array_get(a, index));');
+    c('        as_jmp_pop();');
+    c('        return r;');
+    c('    }');
+    c('}');
+    c('static int as_a11y_child_id_count(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return -1; }');
+    c('    { as_array* a = ((AccessibilityImplementation*)impl)->vtable->getChildIDArray(impl); as_jmp_pop(); return a == NULL ? -1 : a->length; }');
+    c('}');
+    c('static unsigned int as_a11y_child_id_at(void* impl, int index) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        as_array* a = ((AccessibilityImplementation*)impl)->vtable->getChildIDArray(impl);');
+    c('        unsigned int r = 0;');
+    c('        if (a != NULL && index >= 0 && index < a->length) r = (unsigned int)as_a11y_num(as_array_get(a, index));');
+    c('        as_jmp_pop();');
+    c('        return r;');
+    c('    }');
+    c('}');
+    c('static int as_a11y_is_labeled_by_rect(void* impl, double x, double y, double w, double h) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        Rectangle* r = Rectangle_new(x, y, w, h);');
+    c('        int b = ((AccessibilityImplementation*)impl)->vtable->isLabeledBy(impl, r) ? 1 : 0;');
+    c('        as_jmp_pop();');
+    c('        return b;');
+    c('    }');
+    c('}');
+    c('/* accLocation answers a BOXED Rectangle, so the tag and the class both have to be');
+    c(' * checked: a null is tag 0 and an implementation is free to answer anything. */');
+    c('static int as_a11y_acc_location(void* impl, unsigned int childID, double* x, double* y, double* w, double* h) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    {');
+    c('        as_value v = ((AccessibilityImplementation*)impl)->vtable->accLocation(impl, childID);');
+    c('        int ok = 0;');
+    c('        if (v.tag == 4 && v.ptr != NULL && as_a11y_vt_is(v.ptr, "flash.geom::Rectangle")) {');
+    c('            Rectangle* r = (Rectangle*)v.ptr;');
+    c('            *x = r->x; *y = r->y; *w = r->width; *h = r->height;');
+    c('            ok = 1;');
+    c('        }');
+    c('        as_jmp_pop();');
+    c('        return ok;');
+    c('    }');
+    c('}');
+    c('');
+    c('/* ---- the text contracts ---- */');
+    c('/* AIR spells these as interfaces with getters only, so presence of the interface');
+    c(' * IS the contract and the getter is read dynamically (as_dyn_get walks the');
+    c(' * vtable\'s getters table, which is how a read-only property is reflected). */');
+    c('static int as_a11y_has_search_text(void* impl) { return as_a11y_has_iface(impl, "ISearchableText"); }');
+    c('static const char* as_a11y_search_text(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return NULL; }');
+    c('    {');
+    c('        as_value v = as_dyn_get(impl, "searchText");');
+    c('        const char* r = (v.tag == 3 && v.ptr != NULL) ? (const char*)v.ptr : NULL;');
+    c('        as_jmp_pop();');
+    c('        return r;');
+    c('    }');
+    c('}');
+    c('static int as_a11y_has_text_selection(void* impl) { return as_a11y_has_iface(impl, "ISimpleTextSelection"); }');
+    c('static int as_a11y_selection_anchor(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { as_value v = as_dyn_get(impl, "selectionAnchorIndex"); int r = (int)as_a11y_num(v); as_jmp_pop(); return r; }');
+    c('}');
+    c('static int as_a11y_selection_active(void* impl) {');
+    c('    ASC_A11Y_GUARD(jb) { as_a11y_note_error(); return 0; }');
+    c('    { as_value v = as_dyn_get(impl, "selectionActiveIndex"); int r = (int)as_a11y_num(v); as_jmp_pop(); return r; }');
+    c('}');
+    c('');
+    c('/* ---- AccessibilityProperties (the AIR fallback when there is no implementation) ---- */');
+    c('static const char* as_a11y_props_name(void* props) { return ((AccessibilityProperties*)props)->name; }');
+    c('static const char* as_a11y_props_description(void* props) { return ((AccessibilityProperties*)props)->description; }');
+    c('static const char* as_a11y_props_shortcut(void* props) { return ((AccessibilityProperties*)props)->shortcut; }');
+    c('static int as_a11y_props_force_simple(void* props) { return ((AccessibilityProperties*)props)->forceSimple ? 1 : 0; }');
+    c('/* AIR spells this field noAutoLabeling. */');
+    c('static int as_a11y_props_no_auto_label(void* props) { return ((AccessibilityProperties*)props)->noAutoLabeling ? 1 : 0; }');
+    c('static int as_a11y_props_silent(void* props) { return ((AccessibilityProperties*)props)->silent ? 1 : 0; }');
+    c('static const char* as_a11y_last_error_message(void) { return as_a11y_last_error; }');
+    c('');
+    c('static const asc_a11y_ops as_a11y_ops_table = {');
+    c('    as_a11y_root,');
+    c('    as_a11y_child_count,');
+    c('    as_a11y_child_at,');
+    c('    as_a11y_impl_of,');
+    c('    as_a11y_props_of,');
+    c('    as_a11y_parent_of,');
+    c('    as_a11y_obj_stage_rect,');
+    c('    as_a11y_acc_name,');
+    c('    as_a11y_acc_value,');
+    c('    as_a11y_acc_role,');
+    c('    as_a11y_acc_state,');
+    c('    as_a11y_acc_default_action,');
+    c('    as_a11y_acc_focus,');
+    c('    as_a11y_acc_selection_count,');
+    c('    as_a11y_acc_selection_at,');
+    c('    as_a11y_child_id_count,');
+    c('    as_a11y_child_id_at,');
+    c('    as_a11y_is_labeled_by_rect,');
+    c('    as_a11y_acc_location,');
+    c('    as_a11y_acc_do_default_action,');
+    c('    as_a11y_acc_select,');
+    c('    as_a11y_has_search_text,');
+    c('    as_a11y_search_text,');
+    c('    as_a11y_has_text_selection,');
+    c('    as_a11y_selection_anchor,');
+    c('    as_a11y_selection_active,');
+    c('    as_a11y_props_name,');
+    c('    as_a11y_props_description,');
+    c('    as_a11y_props_shortcut,');
+    c('    as_a11y_props_force_simple,');
+    c('    as_a11y_props_no_auto_label,');
+    c('    as_a11y_props_silent,');
+    c('    as_a11y_last_error_message,');
+    c('};');
+    c('');
+    c('static void as_a11y_install(void) { sk_a11y_register(&as_a11y_ops_table); }');
+    c('#endif /* ASC_USE_A11Y */');
+    this.line('');
+  }
+
+  private emitAccessibilityImplMethod(mname: string, m: MethodInfo, importAlias: Map<string, string> | undefined): void {
+    const args = `void* _this${this.shellArgs(m.params, importAlias)}`;
+    this.line(`${this.cTypeName(m.returnType)} ${this.memberCName('AccessibilityImplementation', mname)}(${args}) {`);
+    this.indent++;
+    const firstParam = args.indexOf(', ');
+    if (firstParam >= 0) {
+      for (const p of args.slice(firstParam + 2).split(', ')) this.line(`(void)${p.slice(p.lastIndexOf(' ') + 1)};`);
+    }
+    this.line('(void)_this;');
+    switch (mname) {
+      case 'get_accRole':
+        this.line('as_throw(Error_new((char*)"Error #2143: AccessibilityImplementation.get_accRole() must be overridden from its default.", 2143));');
+        this.line('return 0;');
+        break;
+      case 'get_accState':
+        this.line('as_throw(Error_new((char*)"Error #2144: AccessibilityImplementation.get_accState() must be overridden from its default.", 2144));');
+        this.line('return 0;');
+        break;
+      case 'get_accFocus':
+        this.line('return 0;');
+        break;
+      case 'isLabeledBy':
+        this.line('return false;');
+        break;
+      case 'accLocation':
+        this.line('return as_v_null();');
+        break;
+      case 'accDoDefaultAction':
+      case 'accSelect':
+        break;
+      default:
+        // get_accName / get_accValue / get_accDefaultAction (String) and
+        // get_accSelection / getChildIDArray (Array): AIR answers null.
+        this.line('return NULL;');
+        break;
+    }
     this.indent--;
     this.line('}');
   }
@@ -15809,6 +16242,50 @@ this.line('AS_bake_pend_n = 0;');
     // (measured message: "IME$ class cannot be instantiated.").
     this.line('IME* IME_new(void) { as_throw(Error_new((char*)"Error #2012: IME$ class cannot be instantiated.", 2012)); return NULL; }');
     this.line('');
+    this.emitA11yDecls();
+    // ---- flash.accessibility.Accessibility (stage 473) ----
+    // The whole class is static, so the only instance code is the pair below.
+    this.line('void Accessibility_ctor(Accessibility* o) { Object_ctor((Object*)o); }');
+    // `public final class Accessibility`: mxmlc ACCEPTS `new Accessibility()` (and
+    // `new (Accessibility as Class)()`), and adl answers ArgumentError #2012
+    // (measured, temp/accprobe/adl/Probe6.as K). The `$` in the message is AIR's
+    // own spelling for a class with no instantiable constructor.
+    this.line('Accessibility* Accessibility_new(void) { as_throw(ArgumentError_new((char*)"Error #2012: Accessibility$ class cannot be instantiated.", 2012)); return NULL; }');
+    // `active` reports whether a screen reader is attached. This build has no
+    // platform bridge (Windows UIA / macOS NSAccessibility are open items), so the
+    // honest answer is false -- the same value adl gives on a host with no screen
+    // reader (Probe4 K, Probe6 §4).
+    this.line('bool Accessibility_get_active_static(void* _this) { (void)_this;');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    return sk_a11y_is_active() != 0;');
+    this.line('#else');
+    this.line('    return false;');
+    this.line('#endif');
+    this.line('}');
+    // sendEvent(source, eventType, childID, nonStandard = false): a null source is
+    // TypeError #2007; anything else is accepted and, with no screen reader
+    // attached, reaches NO AccessibilityImplementation (0 callbacks measured,
+    // Probe4 I). Every eventType/childID value was accepted, on-stage or not.
+    this.line('void Accessibility_sendEvent_static(DisplayObject* source, unsigned int eventType, unsigned int childID, bool nonStandard) {');
+    this.indent++;
+    this.line('if (source == NULL) { as_throw(TypeError_new((char*)"Error #2007: Parameter source must be non-null.", 2007)); return; }');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    sk_a11y_send_event(source, eventType, childID, nonStandard);');
+    this.line('#else');
+    this.line('    (void)eventType; (void)childID; (void)nonStandard;');
+    this.line('#endif');
+    this.indent--;
+    this.line('}');
+    // updateProperties(): accepted with no screen reader and with or without an
+    // attached implementation (Probe4 H/I). The published reference says it throws
+    // IllegalOperationError without an active screen reader; adl 51.4.1 does not,
+    // and this build follows the measurement.
+    this.line('void Accessibility_updateProperties_static(void) {');
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('    sk_a11y_update_properties();');
+    this.line('#endif');
+    this.line('}');
+    this.line('');
     // Stage 41: Stage now carries the desktop AIR stage properties as fields.
     // Defaults match AIR: white background, HIGH quality, TOP_LEFT align,
     // SHOW_ALL scale mode, normal (windowed) display state.
@@ -16812,7 +17289,7 @@ this.line('AS_bake_pend_n = 0;');
     this.line('return t;');
     this.indent--;
     this.line('}');
-    this.line('void Sound_ctor(Sound* o, URLRequest* stream, SoundLoaderContext* context) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_snd_buf = -1; o->_snd_bytesTotal = 0; o->_snd_bytesLoaded = 0; o->_snd_url = NULL; o->_snd_requrl = NULL; o->_snd_buffering = false; o->_snd_inaccessible = false; o->_snd_id3 = ID3Info_new(); o->_snd_xpos = 0; o->_snd_fed = 0; if (stream != NULL) Sound_load((void*)o, stream, context); }');
+    this.line('void Sound_ctor(Sound* o, URLRequest* stream, SoundLoaderContext* context) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_snd_buf = -1; o->_snd_bytesTotal = 0; o->_snd_bytesLoaded = 0; o->_snd_url = NULL; o->_snd_requrl = NULL; o->_snd_buffering = false; o->_snd_inaccessible = false; o->_snd_id3 = ID3Info_new(); o->_snd_xpos = 0; o->_snd_fed = 0; o->_snd_dynba = NULL; if (stream != NULL) Sound_load((void*)o, stream, context); }');
     this.line('ID3Info* ID3Info_new(void) { ID3Info* o = (ID3Info*)gc_alloc(GCT_CLASS, sizeof(ID3Info)); o->vtable = &ID3Info_vt; ID3Info_ctor(o); return o; }');
     this.line('void ID3Info_ctor(ID3Info* o) { Object_ctor((Object*)o); o->songName = NULL; o->artist = NULL; o->album = NULL; o->genre = NULL; o->track = NULL; o->year = NULL; o->comment = NULL; }');
     this.line('void SoundLoaderContext_ctor(SoundLoaderContext* o, double bufferTime, bool checkPolicyFile) { Object_ctor((Object*)o); o->bufferTime = bufferTime; o->checkPolicyFile = checkPolicyFile; }');
@@ -16969,10 +17446,6 @@ this.line('AS_bake_pend_n = 0;');
     this.line('Sound__applyID3(o, o->_snd_buf);');
     this.indent--;
     this.line('}');
-    this.line('double Sound_extract(void* _this, ByteArray* target, double length, double startPosition) {');
-    this.indent++;
-    this.line('Sound* o = (Sound*)_this;');
-    this.line('if (o->_snd_buf < 0 || target == NULL) return 0.0;');
     // length/startPosition are SAMPLE (frame) counts and the output is ALWAYS
     // stereo: "The audio data is always exposed as 44100 Hz Stereo. ... A sample
     // contains both the left and right channels -- that is, two 32-bit
@@ -16988,18 +17461,30 @@ this.line('AS_bake_pend_n = 0;');
     // sequentially through the file", so the Sound keeps the cursor (adl's
     // extract() returns zeros on this platform, so that part and the values follow
     // the reference alone).
+    // The decoder keeps the file at its OWN rate, so the frames are resampled to
+    // the contract's 44100 here (a file that is already 44100 is copied straight).
+    // extractAtRate() is the opt-in enhancement: the same body at another rate.
+    this.line('static double as_snd_extract_rate(Sound* o, ByteArray* target, double length, double startPosition, double dstRate, int useCursor) {');
+    this.indent++;
+    this.line('if (o->_snd_buf < 0 || target == NULL) return 0.0;');
     this.line('long long frames = as_audio_buf_frames(o->_snd_buf);');
     this.line('int srcc = as_audio_buf_channels(o->_snd_buf);');
     this.line('if (srcc < 1) srcc = 1;');
-    this.line('long long start = (startPosition < 0.0) ? (long long)o->_snd_xpos : (long long)startPosition;');
+    this.line('int srcRate = as_audio_buf_rate(o->_snd_buf);');
+    this.line('if (srcRate < 1) srcRate = 44100;');
+    this.line('double ratio = dstRate / (double)srcRate;');
+    this.line('long long totalOut = (long long)floor((double)frames * ratio);');
+    this.line('long long start = (startPosition < 0.0) ? (useCursor ? (long long)o->_snd_xpos : 0) : (long long)startPosition;');
     this.line('long long want = (long long)length;');
     this.line('if (want <= 0) return 0.0;');
     this.line('if (start < 0) start = 0;');
-    this.line('if (start >= frames) { o->_snd_xpos = (int)frames; return 0.0; }');
-    this.line('if (start + want > frames) want = frames - start;');
-    this.line('o->_snd_xpos = (int)(start + want);');
+    this.line('if (start >= totalOut) { if (useCursor) o->_snd_xpos = (int)totalOut; return 0.0; }');
+    this.line('if (start + want > totalOut) want = totalOut - start;');
+    this.line('if (useCursor) o->_snd_xpos = (int)(start + want);');
     this.line('const float* src = as_audio_buf_data(o->_snd_buf);');
     this.line('as_ba_grow_pos(target, (int)(want * 2 * 4));');
+    this.line('if ((double)srcRate == dstRate) {');
+    this.indent++;
     this.line('for (long long i = 0; i < want; i++) {');
     this.indent++;
     this.line('for (int c = 0; c < 2; c++) {');
@@ -17010,14 +17495,49 @@ this.line('AS_bake_pend_n = 0;');
     this.line('}');
     this.indent--;
     this.line('}');
+    this.indent--;
+    this.line('} else {');
+    this.indent++;
+    this.line('as_resample_build(ratio < 1.0 ? ratio : 1.0);');
+    this.line('double step = (double)srcRate / dstRate;');
+    this.line('for (long long i = 0; i < want; i++) {');
+    this.indent++;
+    this.line('double pos = (double)(start + i) * step;');
+    this.line('for (int c = 0; c < 2; c++) {');
+    this.indent++;
+    this.line('float v = (float)as_resample_at(src, frames, srcc, c, pos);');
+    this.line('unsigned bits; memcpy(&bits, &v, 4); as_ba_put_u32(target, bits);');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
     this.line('return (double)want;');
+    this.indent--;
+    this.line('}');
+    this.line('double Sound_extract(void* _this, ByteArray* target, double length, double startPosition) {');
+    this.indent++;
+    this.line('return as_snd_extract_rate((Sound*)_this, target, length, startPosition, 44100.0, 1);');
+    this.indent--;
+    this.line('}');
+    // 增强（非 AIR，opt-in）：同一个抽取体按调用方给的采样率输出。length /
+    // startPosition 以该采样率的帧计；startPosition < 0 表示从头（不共用
+    // extract() 的续读游标）。采样率不合法要响亮报错，不静默返回 0。
+    this.line('double Sound_extractAtRate(void* _this, ByteArray* target, double length, double startPosition, double sampleRate) {');
+    this.indent++;
+    this.line('if (!(sampleRate >= 1.0)) { as_throw(ArgumentError_new((char*)"Error #2004: extractAtRate needs a sample rate of at least 1.", 2004)); return 0.0; }');
+    this.line('return as_snd_extract_rate((Sound*)_this, target, length, startPosition, sampleRate, 0);');
     this.indent--;
     this.line('}');
     // SoundChannel_ctor also runs for the throwaway object Sound_play allocates,
     // so the live values are filled in by as_audio_channel_start() afterwards.
-    this.line('void SoundChannel_ctor(SoundChannel* o) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_ch_voice = -1; o->_ch_pos = 0.0; o->_ch_vol = 1.0; o->_ch_ltl = 1.0; o->_ch_ltr = 0.0; o->_ch_rtl = 0.0; o->_ch_rtr = 1.0; }');
+    this.line('void SoundChannel_ctor(SoundChannel* o) { EventDispatcher_ctor((EventDispatcher*)o, NULL); o->_ch_voice = -1; o->_ch_pos = 0.0; o->_ch_vol = 1.0; o->_ch_ltl = 1.0; o->_ch_ltr = 0.0; o->_ch_rtl = 0.0; o->_ch_rtr = 1.0; o->_ch_dynbuf = -1; o->_ch_snd = NULL; o->_ch_dynbase = 0.0; o->_ch_dynpos = 0.0; o->_ch_dynskip = 0.0; o->_ch_dynskip0 = 0.0; o->_ch_dynev = 0; o->_ch_dynlast = 0.0; o->_ch_dyndead = 0; }');
     this.line('SoundChannel* SoundChannel_new(void) { SoundChannel* o = (SoundChannel*)gc_alloc(GCT_CLASS, sizeof(SoundChannel)); o->vtable = &SoundChannel_vt; SoundChannel_ctor(o); return o; }');
-    this.line('double SoundChannel_get_position(void* _this) { SoundChannel* o = (SoundChannel*)_this; if (o->_ch_voice >= 0) o->_ch_pos = as_audio_voice_pos_ms(o->_ch_voice); return o->_ch_pos; }');
+    // A dynamic channel's position is measured from its startTime offset, because
+    // the offset is skipped out of the stream rather than seeked past (measured:
+    // play(100) reports 100 before anything has played).
+    this.line('double SoundChannel_get_position(void* _this) { SoundChannel* o = (SoundChannel*)_this; if (o->_ch_voice >= 0) { double p = as_audio_voice_pos_ms(o->_ch_voice); o->_ch_pos = (o->_ch_dynbuf >= 0) ? (o->_ch_dynbase + p) : p; } return o->_ch_pos; }');
     this.line('double SoundChannel_get_leftPeak(void* _this) { SoundChannel* o = (SoundChannel*)_this; return (o->_ch_voice >= 0) ? as_audio_voice_left_peak(o->_ch_voice) : 0.0; }');
     this.line('double SoundChannel_get_rightPeak(void* _this) { SoundChannel* o = (SoundChannel*)_this; return (o->_ch_voice >= 0) ? as_audio_voice_right_peak(o->_ch_voice) : 0.0; }');
     this.line('SoundTransform* SoundChannel_get_soundTransform(void* _this) { SoundChannel* o = (SoundChannel*)_this; return SoundTransform__fromChan(o->_ch_vol, o->_ch_ltl, o->_ch_ltr, o->_ch_rtl, o->_ch_rtr); }');
@@ -17027,9 +17547,14 @@ this.line('AS_bake_pend_n = 0;');
     // An explicit stop() dispatches no soundComplete (measured) and RETAINS the
     // position (measured: 394.74 both before and 5 frames after stop()).
     this.line('SoundChannel* o = (SoundChannel*)_this;');
+    // A dynamic stream stops asking the moment it is stopped, and its position
+    // resets to 0 (measured) instead of retaining the last value like a loaded
+    // sound does.
+    this.line('int dyn = (o->_ch_dynbuf >= 0);');
+    this.line('if (dyn) { as_snd_dyn_remove((void*)o); o->_ch_dyndead = 1; }');
     this.line('if (o->_ch_voice >= 0) {');
     this.indent++;
-    this.line('o->_ch_pos = as_audio_voice_pos_ms(o->_ch_voice);');
+    this.line('o->_ch_pos = dyn ? 0.0 : as_audio_voice_pos_ms(o->_ch_voice);');
     this.line('as_audio_voice_stop(o->_ch_voice);');
     this.line('as_audio_voice_reap(o->_ch_voice);');
     this.line('as_audio_chan_remove(o->_ch_voice);');
@@ -17047,7 +17572,49 @@ this.line('AS_bake_pend_n = 0;');
     // AS_SND_NOCDC is the one negative that is NOT empty: its payload loaded fine
     // and there was simply nothing to decode with, so play() falls through to the
     // no-device answer below (null), exactly as AIR does without a device.
-    this.line('if (o->_snd_buf < 0 && o->_snd_buf != AS_SND_NOCDC) { as_throw(ArgumentError_new((char*)"Error #2068: Invalid sound.", 2068)); return NULL; }');
+    // Dynamic playback (SampleDataEvent): an EMPTY Sound that has a sampleData
+    // listener is not an invalid sound -- AIR starts a stream and asks the app for
+    // the blocks (measured on adl: play() returns a real channel and sampleData is
+    // dispatched). A Sound that HAS data ignores the listener entirely and plays its
+    // buffer, so the listener alone never changes a loaded sound's behaviour.
+    this.line('if (o->_snd_buf < 0 && o->_snd_buf != AS_SND_NOCDC) {');
+    this.indent++;
+    this.line('if (!EventDispatcher_hasEventListener((void*)o, (char*)"sampleData")) { as_throw(ArgumentError_new((char*)"Error #2068: Invalid sound.", 2068)); return NULL; }');
+    this.line('if (!as_audio_ready()) return NULL;');
+    // The stream is always 44.1 kHz stereo: that is the SampleDataEvent contract,
+    // not a property of the device.
+    this.line('int buf = as_audio_live_open(2, 44100);');
+    this.line('if (buf < 0) return NULL;');
+    this.line('double dvol = 1.0, dltl = 1.0, dltr = 0.0, drtl = 0.0, drtr = 1.0;');
+    this.line('SoundTransform__toChan(transform, &dvol, &dltl, &dltr, &drtl, &drtr);');
+    // startTime is NOT seeked here: the offset is skipped out of the blocks the app
+    // feeds, so the voice starts at frame 0 of the stream (measured: the reported
+    // position only jumps by the offset once the skip has begun).
+    this.line('int dvoice = as_audio_play(buf, 0.0, 0, dvol, dltl, dltr, drtl, drtr);');
+    this.line('if (dvoice < 0) return NULL;');
+    this.line('SoundChannel* dch = SoundChannel_new();');
+    this.line('dch->_ch_voice = dvoice;');
+    this.line('dch->_ch_pos = startTime;');
+    this.line('dch->_ch_vol = dvol; dch->_ch_ltl = dltl; dch->_ch_ltr = dltr; dch->_ch_rtl = drtl; dch->_ch_rtr = drtr;');
+    this.line('dch->_ch_dynbuf = buf;');
+    this.line('dch->_ch_snd = o; gc_write_barrier((void*)o);');
+    this.line('dch->_ch_dynbase = startTime;');
+    this.line('dch->_ch_dynskip = (startTime > 0.0) ? (startTime / 1000.0 * 44100.0) : 0.0;');
+    this.line('dch->_ch_dynskip0 = dch->_ch_dynskip;');
+    // The registry is what makes the stream a GC root AND what the frame-boundary
+    // pump walks; a full registry means an honest failure, never a stream nobody
+    // asks for blocks on.
+    this.line('if (as_snd_dyn_add((void*)dch, (void*)o) < 0) {');
+    this.indent++;
+    this.line('as_audio_voice_stop(dvoice); as_audio_voice_reap(dvoice);');
+    this.line('dch->_ch_voice = -1;');
+    this.line('return NULL;');
+    this.indent--;
+    this.line('}');
+    this.line('as_audio_chan_add((void*)dch, dvoice, SoundChannel__voiceDone);');
+    this.line('return dch;');
+    this.indent--;
+    this.line('}');
     // AIR with no sound card (and our no-backend build) returns null from play().
     this.line('if (!as_audio_ready()) return NULL;');
     // The channel's gains are the ones AIR hands back through
@@ -17076,9 +17643,11 @@ this.line('AS_bake_pend_n = 0;');
     this.line('SoundChannel* ch = (SoundChannel*)channel;');
     this.line('int voice = ch->_ch_voice;');
     this.line('if (voice < 0) return;');
-    // AIR leaves position at the end of the sound after soundComplete (measured:
-    // 417.96 == length) and keeps the peaks of the final block readable.
-    this.line('ch->_ch_pos = as_audio_buf_ms(as_audio_voice_buf(voice));');
+    // A dynamic stream's end position is the whole stream the app was offered, not
+    // the buffer's watermark: compaction drops what has already played, so the
+    // watermark alone would report a position that runs backwards.
+    this.line('if (ch->_ch_dynbuf >= 0) { as_snd_dyn_remove((void*)ch); ch->_ch_dyndead = 1; ch->_ch_pos = ch->_ch_dynbase + ch->_ch_dynpos * 1000.0 / 44100.0; }');
+    this.line('else ch->_ch_pos = as_audio_buf_ms(as_audio_voice_buf(voice));');
     this.line('ch->_ch_voice = -1;');
     this.line('as_audio_voice_reap(voice);');
     this.line('as_audio_chan_remove(voice);');
@@ -17100,6 +17669,7 @@ this.line('AS_bake_pend_n = 0;');
     this.line('void* p = as_audio_chan_at(i);');
     this.line('if (p == NULL) continue;');
     this.line('SoundChannel* ch = (SoundChannel*)p;');
+    this.line('if (ch->_ch_dynbuf >= 0) { as_snd_dyn_remove((void*)ch); ch->_ch_dyndead = 1; }');
     this.line('ch->_ch_voice = -1; ch->_ch_pos = 0.0;');
     this.line('as_audio_chan_remove(i);');
     this.indent--;
@@ -17107,6 +17677,112 @@ this.line('AS_bake_pend_n = 0;');
     this.line('as_audio_stop_all();');
     this.indent--;
     this.line('}');
+    // ---- dynamic playback: Sound + SampleDataEvent (playback direction) --------
+    // AIR asks the app for the next block by dispatching SampleDataEvent on the
+    // SOUND; the handler writes 44.1 kHz stereo float32 into event.data (big-endian,
+    // like every other ByteArray write) and AIR takes whatever the handler left in
+    // event.data.position. Every rule below was measured on adl 51.4.1:
+    //   * a block must be 2048..8192 stereo frames: a shorter one is still queued
+    //     but ends the stream, a longer one is discarded and ends it;
+    //   * writing nothing dispatches ONE event and ends the stream;
+    //   * `data` is the SAME ByteArray for the whole stream, and it enters every
+    //     handler at position 0 with its length left alone;
+    //   * position counts stereo frames at 44.1 kHz and advances by the block size;
+    //   * the stream ends with SoundChannel.soundComplete -- the Sound itself never
+    //     receives `complete` (measured; the reference's wording disagrees);
+    //   * a startTime offset is skipped out of the stream: the first events report
+    //     positions without it, then it appears and those frames are dropped.
+    this.cblock(`#define AS_SND_DYN_PREFILL 4
+#define AS_SND_DYN_MIN_FRAMES 2048
+#define AS_SND_DYN_MAX_FRAMES 8192
+
+// One block of scratch, sized for the largest block AIR accepts: a dynamic stream
+// allocates nothing per event, so a per-frame synth stays allocation-free.
+static float as_snd_dyn_pcm[AS_SND_DYN_MAX_FRAMES * 2];
+
+static void as_snd_dyn_feed(SoundChannel* ch, ByteArray* ba, long long frames) {
+  long long skip = (long long)ch->_ch_dynskip;
+  long long from = 0;
+  if (skip > 0) {
+    from = (skip >= frames) ? frames : skip;
+    ch->_ch_dynskip = (double)(skip - from);
+  }
+  long long n = frames - from;
+  if (n > 0 && ba->data != NULL) {
+    const unsigned char* src = (const unsigned char*)ba->data;
+    for (long long i = 0; i < n; i++) {
+      for (int c = 0; c < 2; c++) {
+        const unsigned char* p = src + (from + i) * 8 + c * 4;
+        unsigned bits = ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | (unsigned)p[3];
+        float v;
+        memcpy(&v, &bits, 4);
+        as_snd_dyn_pcm[i * 2 + c] = v;
+      }
+    }
+    as_audio_live_write(ch->_ch_dynbuf, as_snd_dyn_pcm, n);
+  }
+  // The position stream counts every frame the app was offered, including the ones
+  // the startTime skip dropped.
+  ch->_ch_dynpos += (double)frames;
+  // Keep only what is still ahead of the playhead: a stream that runs for minutes
+  // must not retain every frame it ever fed.
+  as_audio_live_compact(ch->_ch_dynbuf, ch->_ch_voice);
+}
+
+int as_snd_dyn_dispatch(void) {
+  int total = 0;
+  for (int i = 0; i < AS_SND_DYN_MAX; i++) {
+    SoundChannel* ch = (SoundChannel*)as_snd_dyn_channel(i);
+    if (ch == NULL) continue;
+    Sound* s = (Sound*)as_snd_dyn_sound(i);
+    if (s == NULL || ch->_ch_dyndead || ch->_ch_voice < 0) { as_snd_dyn_remove((void*)ch); continue; }
+    if (!EventDispatcher_hasEventListener((void*)s, (char*)"sampleData")) {
+      // The listener is gone: stop asking, let what is already queued play out, and
+      // let soundComplete follow (measured).
+      as_audio_live_close(ch->_ch_dynbuf);
+      ch->_ch_dyndead = 1;
+      as_snd_dyn_remove((void*)ch);
+      continue;
+    }
+    // AIR's cadence: a short burst up front so the device never starves, then one
+    // event per block consumed -- i.e. whenever less than one block is still queued
+    // ahead of the playhead.
+    long long queued = as_audio_live_queued(ch->_ch_dynbuf) - as_audio_voice_cursor(ch->_ch_voice);
+    int due = (ch->_ch_dynev < AS_SND_DYN_PREFILL) || (queued < (long long)ch->_ch_dynlast);
+    if (!due) continue;
+    ByteArray* ba = s->_snd_dynba;
+    if (ba == NULL) {
+      ba = ByteArray_new();
+      s->_snd_dynba = ba;
+      gc_write_barrier((void*)ba);
+      as_snd_dyn_set_data((void*)ch, (void*)ba);
+    }
+    ba->position = 0;
+    double pos = ch->_ch_dynpos;
+    if (ch->_ch_dynev >= AS_SND_DYN_PREFILL - 1) pos += ch->_ch_dynskip0;
+    SampleDataEvent* ev = SampleDataEvent_new((char*)"sampleData", false, false, pos, ba);
+    EventDispatcher_dispatchEvent((void*)s, (Event*)ev);
+    ch->_ch_dynev++;
+    total++;
+    // The handler may have stopped or replaced the stream; feeding a voice that is
+    // gone would write into a buffer nothing plays.
+    if (as_snd_dyn_channel(i) != (void*)ch || ch->_ch_dyndead || ch->_ch_voice < 0) continue;
+    long long bytes = (long long)ba->position;
+    if (bytes < 0) bytes = 0;
+    if (bytes > (long long)ba->length) bytes = (long long)ba->length;
+    long long frames = bytes / 8;
+    if (frames > AS_SND_DYN_MAX_FRAMES || frames < AS_SND_DYN_MIN_FRAMES) {
+      if (frames > 0 && frames <= AS_SND_DYN_MAX_FRAMES) as_snd_dyn_feed(ch, ba, frames);
+      as_audio_live_close(ch->_ch_dynbuf);
+      ch->_ch_dyndead = 1;
+      as_snd_dyn_remove((void*)ch);
+      continue;
+    }
+    as_snd_dyn_feed(ch, ba, frames);
+    ch->_ch_dynlast = (double)frames;
+  }
+  return total;
+}`);
     // "Sounds are inaccessible" is AIR's report for a device that refused access
     // or is absent, which is exactly our no-backend / no-device state. It is NOT
     // "nothing is playing" (measured: false on adl with no sound playing).
@@ -18381,6 +19057,10 @@ this.line('AS_bake_pend_n = 0;');
     this.line('void Sound_load(void* _this, URLRequest* stream, SoundLoaderContext* context) {');
     this.indent++;
     this.line('Sound* o = (Sound*)_this;');
+    // A Sound that is being fed blocks by the app cannot be turned into a loaded
+    // one underneath the stream (measured on adl: load() throws #2037 while a
+    // dynamic stream is live).
+    this.line('if (as_snd_dyn_live((void*)o)) { as_throw(Error_new((char*)"Error #2037: Functions called in incorrect sequence, or earlier call was unsuccessful.", 2037)); return; }');
     // SoundLoaderContext only carries a buffer hint and a policy flag; the policy
     // engine does not exist in this build, and the buffer hint is what miniaudio's
     // own device period already decides, so both are accepted and ignored.
@@ -36363,6 +37043,12 @@ void FileStream_writeObject(void* _this, as_value v) {
     // AS3 code (System.gc()) conservatively treats everything between the
     // scanning frame and here as roots (see gc_mark_stack in the preamble).
     this.line('GC_NOTE_STACK_BASE();');
+    // Hand the bridge its ops table before any AS3 code runs: an implementation
+    // may be created in the document class's constructor, and a client may ask
+    // for an accessible object as soon as the window exists.
+    this.line('#ifdef ASC_USE_A11Y');
+    this.line('as_a11y_install();');
+    this.line('#endif');
     // The C++ glue overrides operator new (vendor/skia_glue.cc) and needs the
     // runtime's allocation-failure hook before any AS3 code can allocate through
     // it; see as_oom_from_cxx in the preamble.
@@ -40380,6 +41066,22 @@ void FileStream_writeObject(void* _this, as_value v) {
           return { code: pure ? result : `((${prim.code}), ${result})`, type: { kind: 'bool' } };
         }
       }
+      // A String-typed slot CAN hold null -- AS3 has no non-null String type, a
+      // declared `var s:String;` starts as null and `s = null` is legal -- so the
+      // STRICT form is a pointer test too. Without this the `!sameEqFamily` fold
+      // below answered `false` for every `s === null` (and `true` for `!==`),
+      // silently inverting null guards on String fields: measured on adl 51.4.1
+      // (temp/accprobe/adl/Probe12.as) `s === null` / `s !== null` / `null === s` /
+      // `t.fs === null` are true / false / true / true, while the loose `==` this
+      // emitter already emitted was correct. The primitive fold above stays: an
+      // int/Number/Boolean is never null.
+      if (strict && nullTyped(l.type) !== nullTyped(r.type)) {
+        const other = nullTyped(l.type) ? r : l;
+        if (other.type.kind === 'string') {
+          const cmp = `(${other.code} == NULL)`;
+          return { code: op === '!==' ? `(!${cmp})` : cmp, type: { kind: 'bool' } };
+        }
+      }
       if (this.needsDynamicEquality(l.type, r.type)) {
         // Strict equality (`===`/`!==`) dispatches on tag only; loose (`==`/`!=`)
         // is ES3 Abstract Equality (undefined == null, and a String/Boolean
@@ -44004,6 +44706,14 @@ void FileStream_writeObject(void* _this, as_value v) {
       case 'screenColor': return { code: '"color"', type: { kind: 'string' } };
       case 'pixelAspectRatio': return { code: '1.0', type: { kind: 'number' } };
       case 'hasAudio': return { code: 'true', type: { kind: 'bool' } };
+      // hasAccessibility: AIR desktop answers TRUE (measured on adl 51.4.1,
+      // temp/accprobe/adl/Probe10.as) because the runtime can talk to a screen
+      // reader; `Accessibility.active` is what reports an ATTACHED one. This build
+      // has no platform bridge (Windows UIA / macOS NSAccessibility are open
+      // items), so the honest answer is false: reporting true would tell a caller
+      // to expect callbacks that never come (AGENTS.md §1.5 -- report a missing
+      // capability, never simulate it).
+      case 'hasAccessibility': return { code: 'as_cap_has_accessibility()', type: { kind: 'bool' } };
       default:
         throw new CodegenError(`unknown Capabilities constant '${name}'`);
     }
@@ -45644,8 +46354,17 @@ void FileStream_writeObject(void* _this, as_value v) {
     if (args.length === 0) return { code: 'as_array_new()', type: { kind: 'array' } };
     if (args.length === 1) {
       const e = this.emitExpr(args[0]);
-      if (e.type.kind === 'int' || e.type.kind === 'uint') {
+      // A single NUMBER argument is the length, whatever its static type: the
+      // dynamic constructor (as_core_cls_ctor) has always read a number as a
+      // length, and `new Array(48000 * 4 * 2)` types as Number — the old
+      // int/uint-only test answered a one-element array holding the product.
+      if (e.type.kind === 'int' || e.type.kind === 'uint' || e.type.kind === 'number') {
         return { code: `as_array_new_sized((int)(${e.code}))`, type: { kind: 'array' } };
+      }
+      // A single argument whose type is only known at run time goes through the
+      // same rule at run time (number = length, anything else = the element).
+      if (e.type.kind === 'any') {
+        return { code: `as_array_new_arg(${this.boxExpr(e)})`, type: { kind: 'array' } };
       }
     }
     const n = args.length;

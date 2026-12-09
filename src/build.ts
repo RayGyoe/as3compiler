@@ -1357,6 +1357,15 @@ export function effectiveDefines(cfg: BuildConfig): string[] {
     cfg.sources.some(s => /(^|[/\\])window_glue\.cc$/.test(s));
   if (nativeDesktop && !defs.includes('ASC_USE_FILE_DIALOG=1')) defs.push('ASC_USE_FILE_DIALOG=1');
   if (nativeDesktop && !defs.includes('ASC_USE_NATIVE_DRAG=1')) defs.push('ASC_USE_NATIVE_DRAG=1');
+  // The Windows accessibility bridge (vendor/a11y_win.cc) is linked by
+  // withNativeDesktopBackends. generateC has no target of its own -- it emits one
+  // .c for every host -- so this define is how the GENERATED code learns that the
+  // bridge exists and that it should emit the ops table and register it. Windows
+  // only: the bridge is MSAA over WM_GETOBJECT, and the macOS side (NSAccessibility)
+  // is a separate, still-open item.
+  if (nativeDesktop && process.platform === 'win32' && !defs.includes('ASC_USE_A11Y=1')) {
+    defs.push('ASC_USE_A11Y=1');
+  }
   // MSVC marks the CRT stdio functions (fopen / _wfopen) deprecated. The generated
   // C preamble already defines _CRT_SECURE_NO_WARNINGS, but the vendor glue TUs
   // (skia_glue.cc / skia_text_glue.cc) do not include it and use those functions,
@@ -2305,12 +2314,15 @@ export function withNativeDesktopBackends(cfg: BuildConfig): BuildConfig {
   const names = process.platform === 'darwin' ? ['file_dialog_macos.mm', 'native_drag_macos.mm'] : [
     'file_dialog_win.cc',
     'native_drag_win.cc',
+    // MSAA: IAccessible / LresultFromObject / NotifyWinEvent come from oleacc,
+    // and the BSTRs a client reads come from oleaut32.
+    'a11y_win.cc',
   ];
   const sources = names.map(s => join(dirname(window), s));
   for (const source of sources) if (!existsSync(source)) throw new Error(`Native desktop backend missing: ${source}`);
   return { ...cfg, sources: [...cfg.sources, ...sources.filter(s => !cfg.sources.includes(s))],
     frameworks: process.platform !== 'darwin' || cfg.frameworks.includes('Cocoa') ? cfg.frameworks : [...cfg.frameworks, 'Cocoa'],
-    linkLibs: process.platform !== 'win32' ? cfg.linkLibs : [...new Set([...cfg.linkLibs, 'ole32', 'shell32', 'uuid'])] };
+    linkLibs: process.platform !== 'win32' ? cfg.linkLibs : [...new Set([...cfg.linkLibs, 'ole32', 'shell32', 'uuid', 'oleacc', 'oleaut32'])] };
 }
 
 export function buildCompileSteps(cfg: BuildConfig, cPath: string, outPath: string): string[][] {
