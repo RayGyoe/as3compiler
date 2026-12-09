@@ -17446,10 +17446,6 @@ this.line('AS_bake_pend_n = 0;');
     this.line('Sound__applyID3(o, o->_snd_buf);');
     this.indent--;
     this.line('}');
-    this.line('double Sound_extract(void* _this, ByteArray* target, double length, double startPosition) {');
-    this.indent++;
-    this.line('Sound* o = (Sound*)_this;');
-    this.line('if (o->_snd_buf < 0 || target == NULL) return 0.0;');
     // length/startPosition are SAMPLE (frame) counts and the output is ALWAYS
     // stereo: "The audio data is always exposed as 44100 Hz Stereo. ... A sample
     // contains both the left and right channels -- that is, two 32-bit
@@ -17465,18 +17461,30 @@ this.line('AS_bake_pend_n = 0;');
     // sequentially through the file", so the Sound keeps the cursor (adl's
     // extract() returns zeros on this platform, so that part and the values follow
     // the reference alone).
+    // The decoder keeps the file at its OWN rate, so the frames are resampled to
+    // the contract's 44100 here (a file that is already 44100 is copied straight).
+    // extractAtRate() is the opt-in enhancement: the same body at another rate.
+    this.line('static double as_snd_extract_rate(Sound* o, ByteArray* target, double length, double startPosition, double dstRate, int useCursor) {');
+    this.indent++;
+    this.line('if (o->_snd_buf < 0 || target == NULL) return 0.0;');
     this.line('long long frames = as_audio_buf_frames(o->_snd_buf);');
     this.line('int srcc = as_audio_buf_channels(o->_snd_buf);');
     this.line('if (srcc < 1) srcc = 1;');
-    this.line('long long start = (startPosition < 0.0) ? (long long)o->_snd_xpos : (long long)startPosition;');
+    this.line('int srcRate = as_audio_buf_rate(o->_snd_buf);');
+    this.line('if (srcRate < 1) srcRate = 44100;');
+    this.line('double ratio = dstRate / (double)srcRate;');
+    this.line('long long totalOut = (long long)floor((double)frames * ratio);');
+    this.line('long long start = (startPosition < 0.0) ? (useCursor ? (long long)o->_snd_xpos : 0) : (long long)startPosition;');
     this.line('long long want = (long long)length;');
     this.line('if (want <= 0) return 0.0;');
     this.line('if (start < 0) start = 0;');
-    this.line('if (start >= frames) { o->_snd_xpos = (int)frames; return 0.0; }');
-    this.line('if (start + want > frames) want = frames - start;');
-    this.line('o->_snd_xpos = (int)(start + want);');
+    this.line('if (start >= totalOut) { if (useCursor) o->_snd_xpos = (int)totalOut; return 0.0; }');
+    this.line('if (start + want > totalOut) want = totalOut - start;');
+    this.line('if (useCursor) o->_snd_xpos = (int)(start + want);');
     this.line('const float* src = as_audio_buf_data(o->_snd_buf);');
     this.line('as_ba_grow_pos(target, (int)(want * 2 * 4));');
+    this.line('if ((double)srcRate == dstRate) {');
+    this.indent++;
     this.line('for (long long i = 0; i < want; i++) {');
     this.indent++;
     this.line('for (int c = 0; c < 2; c++) {');
@@ -17487,7 +17495,39 @@ this.line('AS_bake_pend_n = 0;');
     this.line('}');
     this.indent--;
     this.line('}');
+    this.indent--;
+    this.line('} else {');
+    this.indent++;
+    this.line('as_resample_build(ratio < 1.0 ? ratio : 1.0);');
+    this.line('double step = (double)srcRate / dstRate;');
+    this.line('for (long long i = 0; i < want; i++) {');
+    this.indent++;
+    this.line('double pos = (double)(start + i) * step;');
+    this.line('for (int c = 0; c < 2; c++) {');
+    this.indent++;
+    this.line('float v = (float)as_resample_at(src, frames, srcc, c, pos);');
+    this.line('unsigned bits; memcpy(&bits, &v, 4); as_ba_put_u32(target, bits);');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
     this.line('return (double)want;');
+    this.indent--;
+    this.line('}');
+    this.line('double Sound_extract(void* _this, ByteArray* target, double length, double startPosition) {');
+    this.indent++;
+    this.line('return as_snd_extract_rate((Sound*)_this, target, length, startPosition, 44100.0, 1);');
+    this.indent--;
+    this.line('}');
+    // 增强（非 AIR，opt-in）：同一个抽取体按调用方给的采样率输出。length /
+    // startPosition 以该采样率的帧计；startPosition < 0 表示从头（不共用
+    // extract() 的续读游标）。采样率不合法要响亮报错，不静默返回 0。
+    this.line('double Sound_extractAtRate(void* _this, ByteArray* target, double length, double startPosition, double sampleRate) {');
+    this.indent++;
+    this.line('if (!(sampleRate >= 1.0)) { as_throw(ArgumentError_new((char*)"Error #2004: extractAtRate needs a sample rate of at least 1.", 2004)); return 0.0; }');
+    this.line('return as_snd_extract_rate((Sound*)_this, target, length, startPosition, sampleRate, 0);');
     this.indent--;
     this.line('}');
     // SoundChannel_ctor also runs for the throwaway object Sound_play allocates,

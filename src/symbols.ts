@@ -2665,6 +2665,14 @@ export class SymbolTable {
           { name: 'length', type: 'Number', defaultValue: null, isRest: false },
           { name: 'startPosition', type: 'Number', defaultValue: { kind: 'Num', value: -1, isInt: false }, isRest: false },
         ])],
+        // 增强（非 AIR，opt-in）：按给定采样率重采样抽取；length / startPosition
+        // 以该采样率的帧计，startPosition < 0 表示从头（不共用 extract 的游标）。
+        ['extractAtRate', sndm(numT, [
+          { name: 'target', type: 'ByteArray', defaultValue: null, isRest: false },
+          { name: 'length', type: 'Number', defaultValue: null, isRest: false },
+          { name: 'startPosition', type: 'Number', defaultValue: { kind: 'Num', value: 0, isInt: false }, isRest: false },
+          { name: 'sampleRate', type: 'Number', defaultValue: null, isRest: false },
+        ])],
       ]),
       staticFields: new Map(),
       staticMethods: new Map(),

@@ -3691,6 +3691,62 @@ static inline const char* as_audio_id3_field(int b, int w) { (void)b; (void)w; r
 static inline void as_audio_shutdown(void) { }
 #endif
 
+// ---- 交错样本的任意比重采样（窗口 sinc 多相表）----
+// Sound.extract 的「输出恒为 44100 Hz」契约与增强 API extractAtRate 共用。
+// src 交错 srcCh 声道、srcRate；按 dstRate 输出。srcRate == dstRate 时调用方直拷，不走这里。
+// cutoff = min(1, dstRate/srcRate)：降采样时核在源样本上要更宽（half = ceil(8/cutoff)），
+// 否则会混叠；升采样时 cutoff = 1。表按 cutoff 惰性重建，DC 增益归一到 1。
+// 不是线程安全的（与 audio_glue 的全局状态同口径：AS3 侧单线程）。
+#define AS_RESAMPLE_PHASES 256
+#define AS_RESAMPLE_MAX_HALF 32
+#define AS_RESAMPLE_MAX_TAPS (2 * AS_RESAMPLE_MAX_HALF + 1)
+static double g_as_res_tab[AS_RESAMPLE_PHASES + 1][AS_RESAMPLE_MAX_TAPS];
+static int g_as_res_half = 0;
+static double g_as_res_cutoff = -1.0;
+
+static void as_resample_build(double cutoff) {
+    if (g_as_res_cutoff == cutoff && g_as_res_half > 0) return;
+    int half = (int)ceil(8.0 / cutoff);
+    if (half < 8) half = 8;
+    if (half > AS_RESAMPLE_MAX_HALF) half = AS_RESAMPLE_MAX_HALF;
+    g_as_res_half = half;
+    g_as_res_cutoff = cutoff;
+    int taps = 2 * half + 1;
+    for (int p = 0; p <= AS_RESAMPLE_PHASES; p++) {
+        double frac = (double)p / (double)AS_RESAMPLE_PHASES;
+        double sum = 0.0;
+        for (int k = 0; k < taps; k++) {
+            double d = frac - (double)(k - half);
+            double x = d * cutoff;
+            double s = (fabs(x) < 1e-9) ? 1.0 : sin(M_PI * x) / (M_PI * x);
+            double w = (fabs(d) >= (double)half) ? 0.0
+                     : 0.42 + 0.5 * cos(M_PI * d / (double)half) + 0.08 * cos(2.0 * M_PI * d / (double)half);
+            double v = s * w * cutoff;
+            g_as_res_tab[p][k] = v;
+            sum += v;
+        }
+        if (sum != 0.0) for (int k = 0; k < taps; k++) g_as_res_tab[p][k] /= sum;
+    }
+}
+
+// 一个输出帧：pos 是它在源里的（分数）位置。越界按静音取 0（与 extract 末尾钳取同口径）。
+static double as_resample_at(const float* src, long long srcFrames, int srcCh, int ch, double pos) {
+    double fl = floor(pos);
+    long long base = (long long)fl;
+    int ph = (int)((pos - fl) * (double)AS_RESAMPLE_PHASES + 0.5);
+    if (ph < 0) ph = 0;
+    if (ph > AS_RESAMPLE_PHASES) ph = AS_RESAMPLE_PHASES;
+    int half = g_as_res_half;
+    double acc = 0.0;
+    for (int k = 0; k < 2 * half + 1; k++) {
+        long long idx = base + (long long)(k - half);
+        if (idx < 0 || idx >= srcFrames) continue;
+        float v = (srcCh == 1) ? src[idx] : src[idx * (long long)srcCh + (long long)ch];
+        acc += (double)v * g_as_res_tab[ph][k];
+    }
+    return acc;
+}
+
 // One entry per backend voice slot. 'done' is emitted by the generator (the
 // runtime cannot name the generated SoundChannel struct) and dispatches
 // soundComplete + releases the voice; 'active' is the AS3-side flag so a stopped
