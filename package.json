@@ -1,10 +1,6 @@
 {
   "name": "as3compiler",
-<<<<<<< HEAD
-  "version": "0.4.456",
-=======
   "version": "0.4.457",
->>>>>>> 7cbabd0e65640e1036f2ad11e45b319589dd7eca
   "description": "A minimal ActionScript 3 subset compiler that transpiles AS to C and produces a native executable.",
   "type": "module",
   "bin": {

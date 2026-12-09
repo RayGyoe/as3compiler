@@ -9448,11 +9448,8 @@ static void gc_mark_internal_roots(void) {
     as_ws_mark_roots();
     as_mic_mark_roots();
     as_audio_mark_roots();
-<<<<<<< HEAD
     as_lottie_mark_roots();
-=======
     as_snd_dyn_mark_roots();
->>>>>>> 7cbabd0e65640e1036f2ad11e45b319589dd7eca
     as_fre_mark_ctx_roots();
     if (as_exception_boxed) gc_mark_value(as_exception_v);
     else gc_mark_ptr(as_exception);
