@@ -46220,8 +46220,17 @@ void FileStream_writeObject(void* _this, as_value v) {
     if (args.length === 0) return { code: 'as_array_new()', type: { kind: 'array' } };
     if (args.length === 1) {
       const e = this.emitExpr(args[0]);
-      if (e.type.kind === 'int' || e.type.kind === 'uint') {
+      // A single NUMBER argument is the length, whatever its static type: the
+      // dynamic constructor (as_core_cls_ctor) has always read a number as a
+      // length, and `new Array(48000 * 4 * 2)` types as Number — the old
+      // int/uint-only test answered a one-element array holding the product.
+      if (e.type.kind === 'int' || e.type.kind === 'uint' || e.type.kind === 'number') {
         return { code: `as_array_new_sized((int)(${e.code}))`, type: { kind: 'array' } };
+      }
+      // A single argument whose type is only known at run time goes through the
+      // same rule at run time (number = length, anything else = the element).
+      if (e.type.kind === 'any') {
+        return { code: `as_array_new_arg(${this.boxExpr(e)})`, type: { kind: 'array' } };
       }
     }
     const n = args.length;

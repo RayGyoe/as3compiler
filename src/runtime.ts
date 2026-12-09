@@ -4357,6 +4357,17 @@ static as_value as_array_set(as_array* a, int i, as_value v) {
     gc_write_barrier_value(v);
     return v;
 }
+// new Array(<动态单参>): a number is the LENGTH (same rule as the dynamic Array
+// constructor in as_core_cls_ctor), anything else is the one element. The static
+// path used to build a one-element array for every non-int/uint single argument,
+// so new Array(48000 * 4 * 2) (typed Number) silently answered a one-element
+// array holding 384000.
+static as_array* as_array_new_arg(as_value a) {
+    if (a.tag == 1) return as_array_new_sized((int)a.num);
+    as_array* arr = as_array_new();
+    as_array_set(arr, 0, a);
+    return arr;
+}
 static int as_array_push(as_array* a, as_value v) {
     as_array_ensure(a, a->length + 1);
     a->data[a->length++] = v;

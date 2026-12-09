@@ -52,3 +52,20 @@ trace("grid[1][0]:", grid[1][0]);   // 3
 var mix:Array = [1, "two", 3.5, true];
 trace("mix:", mix.join("|"));       // 1|two|3.5|true
 trace("mix[0]+10:", mix[0] + 10);   // 11
+
+// new Array(n): a single NUMBER argument is the length, whatever its static
+// type (the dynamic constructor always read a number as a length; the static
+// path used to answer a one-element array holding the product).
+var sized:Array = new Array(5 * 2);
+trace("new Array(5*2).length:", sized.length);        // 10
+trace("new Array(5*2)[0]:", sized[0]);                // undefined
+var big:int = 48000 * 4 * 2;
+trace("new Array(48000*4*2).length:", new Array(48000 * 4 * 2).length);   // 384000
+var len:int = 3;
+trace("new Array(len).length:", new Array(len).length);                    // 3
+var dyn:* = 4;
+trace("new Array(dyn).length:", new Array(dyn).length);                    // 4
+var dynStr:* = "x";
+trace("new Array(dynStr).length:", new Array(dynStr).length, new Array(dynStr)[0]);   // 1 x
+trace("new Array().length:", new Array().length);                          // 0
+trace("new Array(1, 2).length:", new Array(1, 2).length);                  // 2
