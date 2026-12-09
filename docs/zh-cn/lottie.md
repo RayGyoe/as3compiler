@@ -1,6 +1,6 @@
 # Lottie 矢量动画（E2 —— ✅ 已实现，opt-in `--features lottie`）
 
-> **状态：已完成（阶段四百七十二，v0.4.456）。** `flash.display.Lottie` 在 native 与 web
+> **状态：已完成（阶段四百七十五，v0.4.456）。** `flash.display.Lottie` 在 native 与 web
 > 两端都已实装并实机验收：`examples/lottie.as` **36 断言全绿**，web 侧在浏览器里同样
 > **36/36、stderr 空**。默认构建里**这个类根本不存在**（整类闸门），符号面与 AIR 逐字同构。
 >
@@ -55,7 +55,7 @@ SVG 便宜是因为它**不需要新 AS3 面**：`Loader.load → Bitmap` 是现
 vendor/skia/lib/macos-arm64/libskottie.a      789 936 B   （早已存在）
 vendor/skia/lib/macos-arm64/libskresources.a   29 928 B
 vendor/skia/lib/macos-arm64/libsksg.a         150 744 B
-vendor/skia/lib/wasm/libskottie.a             755 240 B   （阶段四百七十二重编）
+vendor/skia/lib/wasm/libskottie.a             755 240 B   （阶段四百七十五重编）
 vendor/skia/lib/wasm/libskresources.a          26 190 B
 vendor/skia/lib/wasm/libsksg.a                129 082 B
 ```

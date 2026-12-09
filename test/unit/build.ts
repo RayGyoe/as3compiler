@@ -526,7 +526,7 @@ function checkFeatures(): string[] {
   })());
   // A feature nobody implemented must fail loudly. Listing it and doing nothing
   // would hand the user a switch that reports success and changes no artifact.
-  // The example is a TYPO (`sgg`), not a planned-but-unbuilt name: stage 472
+  // The example is a TYPO (`sgg`), not a planned-but-unbuilt name: stage 475
   // implemented `lottie`, which this pin used to name as the unknown example --
   // a planned name is a landmine here exactly as it was in compile.md's prose.
   check('an unknown feature throws and names the known ones', (() => {

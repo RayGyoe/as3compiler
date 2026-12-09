@@ -21109,7 +21109,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | 增强项 | AIR 现状 | 目标端 | 成本 | 状态 |
 |--------|---------|--------|------|------|
 | **SVG 运行时解码**（`Loader.load("*.svg")` → `Bitmap`） | ✗ 从不支持（`adl 51.4.1` 实测 `#2124`） | ✅ **native 已实现、opt-in**（具名开关 `--features svg`；四条解码入口全支持，含 `<text>`/相对尺寸）；web 无 svg/sksg/expat 库，不支持 | — | **已完成（八十九·六十五）** |
-| **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量指令**直接 paint 进显示 canvas**（不经 BitmapData）；native 链接层零改动，web 本阶段重编 Skia 补三归档且按开关 gated | 两端 | **已完成（阶段四百七十二，v0.4.456）**：M1–M4 一次立项全落地，`examples/lottie.as` 36 断言 + `unit: lottie/` 52 钉，web 浏览器 36/36；口径与实测见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md) |
+| **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量指令**直接 paint 进显示 canvas**（不经 BitmapData）；native 链接层零改动，web 本阶段重编 Skia 补三归档且按开关 gated | 两端 | **已完成（阶段四百七十五；独立开发时 v0.4.456，合并后随 0.4.457 发布）**：M1–M4 一次立项全落地，`examples/lottie.as` 36 断言 + `unit: lottie/` 52 钉，web 浏览器 36/36；口径与实测见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md) |
 | **WebP / BMP / ICO 解码** | 部分：仅 JPG/PNG/GIF（`adl` 对三者报 `#2124`） | ✅ **已实现、opt-in**（默认与 AIR **同报 `#2124`**，`--features formats` 打开后两端实测全部解码正确；`QOI` 未编入 `SkQoiCodec`，不含在内） | 两端 | **已完成（九十四·二十五，默认拒绝 + 开关）** |
 | **相机 RAW / DNG 解码** | ✗（`adl` 对 `.dng` 报 `#2124`；`BitmapData.loadFile` 不存在 → `#1069`） | ✅ **已实现、opt-in**（默认与 AIR 同报 `#2124`，`--features raw` 打开后 native 四条解码入口全部解出 600×338）；web 无 piex/dng_sdk 归档 ⇒ 该开关在 wasm 上被前置拒绝 | native / web 与 AIR 同形 | **已完成（九十四·二十五，默认拒绝 + 开关）** |
 | **矢量图形直接上屏**（`Shape` 走 `SkPath`） | ✗（`BitmapData` 只有位图） | 两端 | 中 | 未排期 |
@@ -25109,7 +25109,14 @@ additive 预乘 alpha=1、billboard 纹理垂直翻转、自检须在淡入完�
 
 ---
 
-### 阶段四百七十二：Lottie 矢量动画（E2）—— M1–M4 一次立项全部落地（v0.4.455 → v0.4.456）✅ 已完成
+### 阶段四百七十五：Lottie 矢量动画（E2）—— M1–M4 一次立项全部落地（v0.4.455 → v0.4.456）✅ 已完成
+
+> **阶段号更正（原本编号四百七十二）**：本阶段原与并行会话的**阶段四百七十二**（`Sound` 动态播放
+> `SampleDataEvent`，v0.4.454 → v0.4.455）撞号——两条线各自从 471 往上取，git 自动合并**不报冲突**
+> （纯文本两处 `### 阶段四百七十二` 标题，只要行文不同就并排留下）。按「阶段号取已用最大 +1」改为
+> **四百七十五**（合并后已用最大为四百七十四：Windows MSAA 无障碍平台桥，v0.4.456 → v0.4.457）。
+> 版本号 `v0.4.455 → v0.4.456` 是本阶段**独立开发时**的取值；两边合并后实际随 **0.4.457** 一并发布
+> （`package.json` 取高侧），故 474 与本阶段共用 0.4.457 这一个发布号——这是合并的既成事实，不是笔误。
 
 **判据**：AIR 完全没有矢量动画播放器（`flash.display` 无对应物）⇒ 增强，不是欠账。
 **不与任何既有能力重叠**，也**不走 FFI**：走 `vendor/skia_glue.cc` + 自定窄 ABI，与 SVG/Video/SQLite 同路。

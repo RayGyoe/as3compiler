@@ -65,7 +65,7 @@ as-aot app.as --air-app app.xml --features svg     # 等于 -D ASC_USE_SVG=1
 | 集合语义 | 只能追加 | `--features` **替换**整个集合（`-D` 才是追加），故「只留 X」可表达；`--features none` 清空 |
 
 **只有真正端到端实现过的通道才会登记为名字**。登记一个没实现的开关，等于给用户一个「看着开了、
-实际没编进去」的东西——比不提供开关更坏。故当前登记七个：`svg`（E1）、`formats`（E3）、`raw`（E4）、`native-shader`（E6）、`tray`（E19）、`yuv420`（E20）、`lottie`（E2，阶段四百七十二）。
+实际没编进去」的东西——比不提供开关更坏。故当前登记七个：`svg`（E1）、`formats`（E3）、`raw`（E4）、`native-shader`（E6）、`tray`（E19）、`yuv420`（E20）、`lottie`（E2，阶段四百七十五）。
 下表是当前生效的名字与宏（`--help` 与报错文案都列它）：
 
 | 名字 | 宏 | 可用的编译目标 | 开的通道 |
@@ -134,7 +134,7 @@ codec，于是**默认产物比 AIR 宽**：AIR 对 BMP/WebP/ICO/DNG 一律报 `
 | # | 增强项 | AIR 现状 | 我们的现状 | 目标端 | 成本 |
 |---|--------|---------|-----------|--------|------|
 | E1 | **SVG 运行时解码**（`Loader.load("*.svg")` → `Bitmap`） | ✗ 从不支持（实测 `#2124`） | ✅ **native 已实现（opt-in）**：`--features svg`（= `ASC_USE_SVG=1`）时四条解码入口全部支持；web 无 svg/sksg/expat 库，**不支持** | native 已完成 / web 需重编 | native **已完成** |
-| E2 | **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量直接 paint 进显示 canvas；native 链接层零改动，web 本阶段重编 Skia 补三归档 | 两端 | **已完成（阶段四百七十二）** |
+| E2 | **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量直接 paint 进显示 canvas；native 链接层零改动，web 本阶段重编 Skia 补三归档 | 两端 | **已完成（阶段四百七十五）** |
 | E3 | **多格式图片解码**（WebP / BMP / ICO） | 部分：仅 JPG / PNG / GIF（实测 `adl 51.4.1` 对 BMP/WebP/ICO 报 `#2124`） | ✅ **已实现、opt-in 具名开关 `--features formats`**：默认构建**与 AIR 同报 `#2124`**，开关打开后两端实测**全部解码正确**（见 §4.3）；`QOI` **不在内**（未编入 `SkQoiCodec`） | 两端 | **已完成（默认拒绝 + 开关）** |
 | E4 | **相机 RAW / DNG 解码** | ✗（实测 `adl 51.4.1` 对 `.dng` 报 `#2124`；`BitmapData.loadFile` 更是**不存在**，`#1069`） | ✅ **已实现、opt-in 具名开关 `--features raw`**：默认构建与 AIR 同报 `#2124`；开关打开后 native 四条解码入口全部解出 DNG 600×338（见 §4.5）；web 侧 wasm Skia **无** piex/dng_sdk 归档（`nm` 实测 0 个 `SkRawDecoder` 符号）⇒ 开关在 wasm 上被**前置拒绝**并点名缺哪个归档 | native 已完成 / web 与 AIR 同形 | **已完成（默认拒绝 + 开关）** |
 | E5 | **矢量图形直接上屏**（`Shape` 走 `SkPath`，无限分辨率） | ✗（`BitmapData` 只有位图） | Skia 已在，缺 AS3 面 | 两端 | 中 |
@@ -243,7 +243,7 @@ GC 空闲链（正是 `BitmapData_dispose` 早已注明的规则）。**实测 `
 examples 条目都是**裸清单（纯 C 模式）**运行的，故覆盖落在 `temp/codec-probe/svg-probe.as`（证据）
 + `test.ts` 的 `[svg]` 8 项结构钉子（含 4 个反向对照变异，全部被捕获）。
 
-### 4.2 E2 — Lottie 矢量动画 —— ✅ **已完成（阶段四百七十二，opt-in `--features lottie`）**
+### 4.2 E2 — Lottie 矢量动画 —— ✅ **已完成（阶段四百七十五，opt-in `--features lottie`）**
 
 AIR 完全没有对应物（`flash.display` 里没有矢量动画播放器）。`flash.display.Lottie` 已在 **native 与 web
 两端**实装并实机验收（`examples/lottie.as` 36 断言全绿，web 浏览器里同样 36/36）。

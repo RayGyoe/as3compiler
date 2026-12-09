@@ -78,7 +78,7 @@ macro directly:
 
 **Only channels that are truly implemented end-to-end are registered as names.** Registering an unimplemented
 switch is worse than not providing one — it gives the user something that "looks enabled but is not actually
-compiled in". So seven are currently registered: `svg` (E1), `formats` (E3), `raw` (E4), `native-shader` (E6), `tray` (E19), `yuv420` (E20), `lottie` (E2, stage 472).
+compiled in". So seven are currently registered: `svg` (E1), `formats` (E3), `raw` (E4), `native-shader` (E6), `tray` (E19), `yuv420` (E20), `lottie` (E2, stage 475).
 The table below lists the currently effective names and macros (`--help` and the
 error text both list them):
 
@@ -158,7 +158,7 @@ be `Error #2124: Loaded file is an unknown type.`, so "supporting SVG" is an enh
 | # | Enhancement | AIR status | Our status | Target ends | Cost |
 |---|--------|---------|-----------|--------|------|
 | E1 | **SVG runtime decoding** (`Loader.load("*.svg")` → `Bitmap`) | ✗ never supported (measured `#2124`) | ✅ **native implemented (opt-in)**: with `--features svg` (= `ASC_USE_SVG=1`) all four decode entry points support it; web has no svg/sksg/expat libraries and is **not supported** | native done / web needs rebuild | native **done** |
-| E2 | **Lottie vector animation** (Skottie playing `.json`) | ✗ no counterpart | ✅ **implemented on both ends, opt-in** (`--features lottie`): `flash.display.Lottie`, vector ops painted straight into the display canvas; native zero link-layer change, web's Skia rebuilt this stage to add the three archives | both | **done (stage 472)** |
+| E2 | **Lottie vector animation** (Skottie playing `.json`) | ✗ no counterpart | ✅ **implemented on both ends, opt-in** (`--features lottie`): `flash.display.Lottie`, vector ops painted straight into the display canvas; native zero link-layer change, web's Skia rebuilt this stage to add the three archives | both | **done (stage 475)** |
 | E3 | **Multi-format image decoding** (WebP / BMP / ICO) | partial: only JPG / PNG / GIF (measured: `adl 51.4.1` reports `#2124` for BMP/WebP/ICO) | ✅ **implemented, opt-in named switch `--features formats`**: the default build **reports `#2124` just like AIR**; once the switch is on, both ends measured to **decode correctly** (see §4.3); `QOI` is **not** included (no `SkQoiCodec` compiled in) | both ends | **done (default-refuse + switch)** |
 | E4 | **Camera RAW / DNG decoding** | ✗ (measured: `adl 51.4.1` reports `#2124` for `.dng`; `BitmapData.loadFile` **does not even exist**, `#1069`) | ✅ **implemented, opt-in named switch `--features raw`**: the default build reports `#2124` just like AIR; once the switch is on, all four native decode entry points decode DNG 600×338 (see §4.5); the web-side wasm Skia has **no** piex/dng_sdk archives (measured `nm`: 0 `SkRawDecoder` symbols) ⇒ the switch is **pre-rejected** on wasm, naming the missing archive | native done / web isomorphic to AIR | **done (default-refuse + switch)** |
 | E5 | **Vector graphics straight to screen** (`Shape` via `SkPath`, infinite resolution) | ✗ (`BitmapData` is bitmap-only) | Skia is already there, the AS3 surface is missing | both ends | medium |
@@ -275,7 +275,7 @@ examples entry in the regression suite runs on a **bare manifest (pure-C mode)**
 `temp/codec-probe/svg-probe.as` (evidence) + `test.ts`'s `[svg]` 8 structural nails (including 4 reverse-control
 mutations, all caught).
 
-### 4.2 E2 — Lottie vector animation — ✅ **done (stage 472, opt-in `--features lottie`)**
+### 4.2 E2 — Lottie vector animation — ✅ **done (stage 475, opt-in `--features lottie`)**
 
 AIR has no counterpart at all (there is no vector-animation player in `flash.display`).
 `flash.display.Lottie` is implemented and verified on real hardware on **both native and web**

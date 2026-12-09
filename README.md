@@ -594,7 +594,7 @@ the real app reached 1.5 GB of bake surfaces after 20 open/close cycles. It now 
   `int()` coercion (native speed preserved); mismatch throws
 - `examples/stage83.as` — Stage3D alignment hardening (CubeTexture/RectangleTexture, render-to-texture pixel assertions, instanced drawing)
 - `examples/vertex-texture.as` — AGAL4 vertex texture fetch: the three translators' vertex sampler declarations, the `tex`/`tld` stage and version gates (#3622/#3803/#3805/#3757, verbatim with `adl`), and on a real Metal device a 2x2 texture's texel mapping, NEAREST vs LINEAR, CLAMP vs REPEAT and per-vertex interpolation. Ships `vertex-texture.build.json` (hand-verified like `stage83.as`)
-- `examples/lottie.as` — **Lottie vector animation** (E2, stage 472, `--features lottie`): `flash.display.Lottie`
+- `examples/lottie.as` — **Lottie vector animation** (E2, stage 475, `--features lottie`): `flash.display.Lottie`
   plays Bodymovin JSON. **36 assertions**: metadata (duration in seconds / fps / totalFrames / version), three layers'
   per-frame pixels (static shape / linear position interpolation / linear alpha, including the **fractional frame** 59.5),
   `seekTime` seconds↔frame conversion, **still crisp under a 2× matrix draw** (vector resolution independence), the

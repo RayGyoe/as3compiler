@@ -1,4 +1,4 @@
-// Unit checks: E2 Lottie vector animation (--features lottie, 阶段四百七十二).
+// Unit checks: E2 Lottie vector animation (--features lottie, 阶段四百七十五).
 //
 // examples/lottie.as pins the RUNTIME half against Skottie's own reference rendering
 // (AIR has no vector-animation player, so there is no adl oracle). What an example
@@ -57,7 +57,7 @@ export function checkLottie(): string[] {
   // ---- the gate exists and is spelled the same everywhere ----
   ok(knownFeatures().includes('lottie'), 'lottie must be a known feature');
   validateFeatures(['lottie'], 'native');   // must not throw
-  validateFeatures(['lottie'], 'wasm');     // stage 472 rebuilt the wasm Skia with skottie
+  validateFeatures(['lottie'], 'wasm');     // stage 475 rebuilt the wasm Skia with skottie
 
   // ---- default build: the class does not exist ----
   let threw = false;
@@ -161,7 +161,7 @@ export function checkLottie(): string[] {
                    'modules/skottie/src/text/Font.h', 'modules/skottie/src/text/TextAnimator.h']) {
     ok(readNorm(join(root, 'vendor', 'skia', h)).length > 0, `vendored header must exist: ${h}`);
   }
-  // Both archive sets must carry skottie (native was already there; wasm is stage 472).
+  // Both archive sets must carry skottie (native was already there; wasm is stage 475).
   // Binary archives: existence + non-zero size, not a text read.
   for (const host of ['macos-arm64', 'wasm']) {
     for (const a of ['libskottie.a', 'libsksg.a', 'libskresources.a']) {

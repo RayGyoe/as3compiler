@@ -665,7 +665,7 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
   `docs/zh-cn/display3d.md` §9.16。
   **未链接 Stage3D 后端的构建**（纯 C 状态机）也报 `"baselineExtended"`：AIR 的 `software` 渲染模式在这里会直接
   异步抛 `#3702`（它锁死在 `baseline`），这是我们刻意保留的差异，登记为增强 E17，见 `docs/zh-cn/display3d.md` §9.14
-- `examples/lottie.as` — **Lottie 矢量动画**（E2，阶段四百七十二，`--features lottie`）：`flash.display.Lottie`
+- `examples/lottie.as` — **Lottie 矢量动画**（E2，阶段四百七十五，`--features lottie`）：`flash.display.Lottie`
   播放 Bodymovin JSON。**36 断言**：元信息（duration 秒 / fps / totalFrames / version）、三图层逐帧像素
   （静态形状 / 线性位置插值 / 线性 alpha，含**小数帧** 59.5）、`seekTime` 秒↔帧换算、**2 倍矩阵 draw 仍锐利**
   （矢量分辨率无关）、play/stop/gotoAndPlay/gotoAndStop 状态机、`dispose` 幂等、内嵌 base64 图片资产、

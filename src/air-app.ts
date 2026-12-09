@@ -600,7 +600,7 @@ export function airManifest(vendorRel: string, visible: boolean, resizable: bool
         'skia', 'skparagraph', 'skshaper', 'skunicode', 'skcms', 'wuffs',
         'png', 'jpeg', 'webp', 'webp_sse41', 'freetype2', 'harfbuzz', 'icu',
         // E2 (--features lottie): Skottie + its scene-graph/resource modules. The
-        // wasm archives were rebuilt with skia_enable_skottie=true in stage 472.
+        // wasm archives were rebuilt with skia_enable_skottie=true in stage 475.
         // Gated on the feature, unlike the native arm where they sit in the list
         // unconditionally and dead-strip removes them: a wasm payload is downloaded
         // over the network, so "the linker will drop it" is not a good enough reason

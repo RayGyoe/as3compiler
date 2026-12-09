@@ -1260,7 +1260,7 @@ const FEATURES: Readonly<Record<string, {
   // surface byte-for-byte AIR.
   //
   // BOTH targets. The archives (skottie/sksg/skresources) were already built and
-  // linked on native; stage 472 rebuilt the wasm Skia with skia_enable_skottie=true
+  // linked on native; stage 475 rebuilt the wasm Skia with skia_enable_skottie=true
   // and vendored the three archives, so the web arm links them too. Skottie emits
   // Skia VECTOR draw ops, so the same code path paints into a Ganesh/WebGL2 canvas
   // on web and a Metal/CPU canvas on native -- no backend-specific translation.
@@ -1386,7 +1386,7 @@ export function effectiveDefines(cfg: BuildConfig): string[] {
   // glue's own destructor still asserts refcount == 1 -- an ODR violation that
   // aborts with "assertf(this->getRefCnt() == 1): fRefCnt was 0".
   //
-  // Latent until stage 472: the existing glue only ever called Skia factories, so
+  // Latent until stage 475: the existing glue only ever called Skia factories, so
   // no glue-defined SkRefCnt subclass was ever destroyed. Lottie's custom
   // ResourceProvider (E2 M2) is the first one, and it aborted on the first load.
   // Aligning the whole build is the fix, not suppressing the assert.

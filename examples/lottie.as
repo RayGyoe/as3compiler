@@ -1,4 +1,4 @@
-// lottie.as -- E2 Lottie 矢量动画（--features lottie，阶段四百七十二）。
+// lottie.as -- E2 Lottie 矢量动画（--features lottie，阶段四百七十五）。
 //
 // AIR 完全没有矢量动画播放器，所以没有 adl 对照物：验收基准是 **Skottie 自己的参考
 // 渲染**（temp/lottie-probe/ref.cc 直接驱动 Animation 逐帧出 PNG），本例的期望值就是

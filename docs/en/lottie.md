@@ -1,6 +1,6 @@
 # Lottie vector animation (E2 — ✅ implemented, opt-in `--features lottie`)
 
-> **Status: done (stage 472, v0.4.456).** `flash.display.Lottie` is implemented and verified on real
+> **Status: done (stage 475, v0.4.456).** `flash.display.Lottie` is implemented and verified on real
 > hardware on BOTH native and web: `examples/lottie.as` passes **36 assertions**, and the web arm
 > passes the same **36/36 in a browser with empty stderr**. In a default build **the class does not
 > exist at all** (whole-class gate), so the symbol surface stays byte-for-byte AIR.
@@ -61,7 +61,7 @@ rejected before implementation.
 vendor/skia/lib/macos-arm64/libskottie.a      789 936 B   (already present)
 vendor/skia/lib/macos-arm64/libskresources.a   29 928 B
 vendor/skia/lib/macos-arm64/libsksg.a         150 744 B
-vendor/skia/lib/wasm/libskottie.a             755 240 B   (rebuilt in stage 472)
+vendor/skia/lib/wasm/libskottie.a             755 240 B   (rebuilt in stage 475)
 vendor/skia/lib/wasm/libskresources.a          26 190 B
 vendor/skia/lib/wasm/libsksg.a                129 082 B
 ```
