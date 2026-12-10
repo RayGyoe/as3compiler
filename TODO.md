@@ -25201,3 +25201,49 @@ additive 预乘 alpha=1、billboard 纹理垂直翻转、自检须在淡入完�
 **顺带修掉的同类地雷**：`test/unit/build.ts` 的 `build/Features` 原本也拿 **`lottie` 当「未知名字」的例子**
 （与 `compile.md` 正文同一处坑），实装后那 3 条钉必红。已改用打错字例 `sgg`，并把 `knownFeatures()`
 期望列表补上 `lottie`。**规划中的名字不能当「未实现」的反例**——这条已写进 `lottie.md` §8 与钉子注释。
+### 阶段四百七十六：D3D12 后端补齐 std140 uniform block（Mac/Win 对齐审计的产物，v0.4.457 → v0.4.458）✅ 已完成
+
+**起因是一次跨端对齐审计，不是一个新需求。** 逐条核对 Metal 与 D3D12 两臂的能力面时发现：显式
+uniform block（`layout(std140) uniform Block`）在 Metal 与 WebGL2 上都已落地，**D3D12 臂却直接返回 0**
+（`s3d_native_block` 写着「cbuffer needs a constant-buffer view and a root-signature slot this channel
+does not have yet」）。后果不是「功能缺一块」而是**合并进来的 `apps/shader-m33` 在 Windows 上每帧抛错**：
+A–E 七项 PASS，F 组 `Uncaught exception: Context3DNative.setUniformBlock('Globals'): D3D12 native
+uniform blocks are not implemented`，833 次/8 秒，`shader-m33 OK` 永远打印不出来。根因是 CI 的 Windows job
+只跑一条 `hello.as --package exe` 冒烟、全量回归只在 macOS 跑——提交是在 macOS 上写的，Windows 侧没有任何
+覆盖能拦住它。
+
+**修法（按 §0 在后端根部修，不在 demo 里绕）**：`vendor/stage3d_d3d.cc`
+
+- root signature 在原有 4 个参数（b0 VS / b0 PS / SRV 表 / sampler 表）**之后**追加 2×8 个 root CBV
+  （b8..b15，两个 stage 各自 visibility）。原有下标 0..3 不动 ⇒ 旧路径零影响。
+- 契约关键点：HLSL shim 把显式 block 钉在 `register(b8+i, space0)`
+  （`shader_compiler.cc` 的 `HLSL_UBO_REGISTER_BASE`），而反射报的 `binding` **就是那个 b 寄存器号**
+  （`ASC_SHADER_DUMP=1` 实测：`cbuffer Globals : register(b8, space0)`），所以 slot 不需要再查表。
+- 载荷按 **draw 版本化**拷进每帧一块上传缓冲的 bump 区域（与 `$Globals` 同理：D3D12 在**执行**命令列表时
+  才读常量）。区域取 `align256(max(载荷, D3DReflect 报的 cbuffer 大小))` 并整块清零——短载荷不会让尾部读到
+  上一个区域的残留。
+- 绑定只覆盖**当前程序声明的寄存器**（`s3d_native_reflect_stage` 记 `GetResourceBindingDescByName` 的
+  `BindPoint`）；声明了但本帧没上传的绑一块恒零缓冲；上传时记程序指针，跨程序不串。
+- **仍然拒绝**：寄存器落在 b8..b15 之外、当前程序的该 stage 没有声明这个 cbuffer、载荷为空——返回 0 +
+  文案由 AS3 层抛异常。cbuffer 没写进去时 shader 读零，和 shader 写错一模一样，所以不静默。
+
+**判据（全部实跑）**：`apps/shader-m33` F 组 **r=32 / g=64**，与 Metal / WebGL2 逐值一致，零错误、
+`ASC_S3D_DEBUG=1` 下 D3D12 校验层零告警；**顶点阶段**路径另做了一次带反向对照的临时实验（VS 用 block 成员
+缩放四边形：读到上传的 0.5 ⇒ 满屏并读回原色，改成 `uExposure*2.0-1.0` 后退化 ⇒ `r=0 g=0` FAIL），
+证明顶点 root CBV 拿到的就是上传的字节而不是恰好非零的垃圾，实验已 `git checkout` 还原；
+`apps/endtime-m37` 5/5 ALL PASS；`apps/shader-m30` 全 PASS 且读回 `#804020` / `#31190c`（与 Metal 臂逐位
+同色）；`apps/rotating-cube`（纯 AGAL）正常——根签名是所有 draw 共用的，这条必须验。
+
+**文档**：`docs/zh-cn/native-shader.md` §6.13 增「D3D12 臂」小节 + 判据补 D3D12 与顶点阶段反向对照，
+§6.14 容量表标注 b8..b15；`docs/en/native-shader.md` 两处「UBO not implemented」的过期陈述改为已落地并
+指明 zh §6.13 为权威口径（en 文件整体未逐节重译，如实写明）；`asaot3d/three-api-design.md` §37.3b 判据补
+D3D12。
+
+**新增 4 条单元钉**（`test/unit/stage3d.ts` 的 `d3d-glue`）：root CBV 追加在 4 个参数之后、区域覆盖反射
+大小并清零 + `s3d_wait_slot`、未声明寄存器拒绝（含「旧的 not implemented 文案已消失」）、声明未上传绑恒零
+缓冲且跨程序不串。
+
+**如实报明**：实测覆盖的是「1 个 block × 顶点+片元两 stage」；同一 stage **多个** block 走同一条路径但没有
+实测样例；b8..b15 之外的寄存器一律拒绝（shim 目前只会产生 b8 起）；`stage3d/d3d-glue` 组仍有 1 条**既有红**
+（「all four Stage3D composite paths draw with kSrc」断言 `vendor/skia_glue.cc` 里有 2 处 `kSrc`、实际 1 处，
+该文件 `git status` 为空、最近由并发的 Lottie 提交改动），与本阶段无关。

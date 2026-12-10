@@ -660,16 +660,33 @@ Windows 档案必须叫 `NAME.lib`（**不带 `lib` 前缀**，MSVC 的 `-lNAME`
   多写的填充）；block 名不存在 → `ArgumentError #2008`；block 反射不出大小 → `Error`（不猜布局）。
 - **后端**：Metal 用 `newBufferWithLength:`（按 block 字节数向上取 16 对齐）并在绘制时绑到反射槽位；
   WebGL2 `glBufferData` + `glBindBufferBase(GL_UNIFORM_BUFFER, stage*8+slot)`，binding point 由
-  `s3d_native_layout` 用 `glUniformBlockBinding` 钉一次；**D3D12 如实拒绝**（cbuffer 要 constant-buffer
-  view + root signature 槽位，本通道还没有），返回 0 + 文案，由 AS3 层抛异常。
+  `s3d_native_layout` 用 `glUniformBlockBinding` 钉一次；**D3D12 走 root CBV**（2026-12-11 补齐，见下）。
 - **为什么 `useProgram` 会释放 block**：block 与松散 uniform 共用 Metal 的 buffer 参数表，一个旧程序的
   block 留在 `buffer(2)` 上会被**下一个**程序的 `buffer(2)`（可能是另一个松散 uniform）读到。所以切换
   程序即释放，引擎因此必须在**每次 draw 之后重新上传**（`NativeShaderRenderer.setUniformBlock` 把载荷
   记在 material 上并逐 draw 重放）。
 
+**D3D12 臂（2026-12-11 补齐）**。HLSL shim 把显式 block 钉在 `register(b8+i, space0)`
+（`shader_compiler.cc` 的 `HLSL_UBO_REGISTER_BASE`），而反射报的 `binding` **就是那个 b 寄存器号**，所以
+`s3d_native_block(ctx, stage, slot, ...)` 的 slot 不需要再查表：
+
+- root signature 在原有 4 个参数（b0 VS / b0 PS / SRV 表 / sampler 表）**之后**追加 2×8 个 root CBV
+  （b8..b15，两个 stage 各自 visibility——与 b0 同理：HLSL 在两个 stage 声明同一个寄存器，D3D12 只在
+  两个参数的 visibility 不重叠时接受）。原有参数下标 0..3 不动，旧路径不受影响。
+- 载荷按 **draw 版本化**拷进每帧一块上传缓冲的 bump 区域，与 `$Globals` 同理：D3D12 在**执行**命令列表时
+  才读常量，一个被后续 draw 改写的区域会让前一个 draw 读到后一个的字节。区域大小取
+  `align256(max(载荷, D3DReflect 报的 cbuffer 大小))` 并整块清零——短载荷不会让尾部读到上一个区域的残留。
+- 绑定只覆盖**当前程序声明的寄存器**（`s3d_native_reflect_stage` 记 `GetResourceBindingDescByName` 的
+  `BindPoint`）：未声明的不碰，声明了但本帧没上传的绑一块恒零缓冲（读零，而不是别的 draw 的残留）。上传时
+  记下程序指针，跨程序不串——另一个程序的 block 字节对这个 shader 就是陌生人。
+- **仍然拒绝**：寄存器落在 b8..b15 之外、当前程序的该 stage 没有声明这个 cbuffer、载荷为空——都返回 0 +
+  文案，由 AS3 层抛异常。cbuffer 没写进去时 shader 读零，看起来和 shader 写错一模一样，所以不静默。
+
 **判据**：`apps/shader-m33` 第 F 组（vec4 + mat4 + float 的 84 字节 block，读三处不同偏移）——
-Metal 与 WebGL2 都读回 r=32 / g=64；`examples/native-shader-probe.as` 钉 CPU 侧（block 反射 kind/字节数、
-未知名字、短载荷、无后端四种表现）。
+Metal、WebGL2 与 **D3D12** 都读回 r=32 / g=64；`examples/native-shader-probe.as` 钉 CPU 侧（block 反射
+kind/字节数、未知名字、短载荷、无后端四种表现）。D3D12 的**顶点阶段**路径另做过一次带反向对照的实测
+（VS 用 block 成员缩放四边形：读到上传的 0.5 ⇒ 满屏并读回原色，读零 ⇒ 退化变黑），确认顶点 root CBV 拿到的
+就是上传的字节，而不是恰好非零的垃圾。
 
 ### 6.14 容量口径：宿主暂存表 vs SPIRV-Cross 的 31
 
@@ -679,7 +696,7 @@ Metal 与 WebGL2 都读回 r=32 / g=64；`examples/native-shader-probe.as` 钉 C
 | | 每 stage 槽位 | 每槽载荷 | 备注 |
 |---|---|---|---|
 | 松散 uniform | 32 | 256 字节（64 字） | `S3D_MAX_NATIVE_UNIFORM` / `S3D_MAX_NATIVE_PAYLOAD`；`setUniformFloats/Ints` 上限同步为 64 |
-| uniform block | 8 | block 自身的字节数 | 见 §6.13 |
+| uniform block | 8 | block 自身的字节数 | 见 §6.13；D3D12 落在 b8..b15（`S3D_MAX_BLOCKS 8`/stage） |
 | 采样器 | Metal 16 / WebGL2 16（两 stage **共享** 16 个 GL unit） | — | WebGL2 按 stage 首尾相接铺开，超 16 报一次 |
 
 Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23`）：顶点松散 uniform 只允许

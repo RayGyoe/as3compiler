@@ -119,6 +119,13 @@ extern "C" {
 // a region is always at least as large as the range its shader may read.
 #define S3D_CB_REGION 4096
 #define S3D_CB_BYTES (S3D_CB_REGION * S3D_DRAWS_PER_FRAME)
+// Explicit uniform blocks (`layout(std140) uniform Block`). The HLSL shim pins them to
+// register(b8+i, space0) so they can never collide with the loose uniforms that share
+// `$Globals` at b0 (shader_compiler.cc, HLSL_UBO_REGISTER_BASE), and the reflection
+// reports that SAME register as the block's slot -- so a slot here is a b-register.
+#define S3D_BLOCK_REG_BASE 8
+#define S3D_MAX_BLOCKS 8                 // per stage, the count the Metal arm stages
+#define S3D_BLOCK_BYTES (1024 * 1024)    // per frame slot; bump-allocated per upload
 #define S3D_KEY_CAP 256
 // Native channel tables. 24 declared slots is well beyond what the shim emits (the
 // ocean's biggest program has 11) and 64 `$Globals` variables per stage likewise.
@@ -260,6 +267,16 @@ typedef struct {
   UINT bytes;
 } S3DNativeRVar;
 
+// One explicit uniform block as D3DReflect sees it. `reg` is the authority for the
+// root parameter a draw binds: the shim's assumption and fxc's output must agree, and
+// this table is where a disagreement becomes a refusal instead of an unbound parameter
+// (which reads zeros and looks exactly like a shader bug).
+typedef struct {
+  char name[64];
+  UINT reg;
+  UINT bytes;
+} S3DNativeBlock;
+
 typedef struct {
   ID3D12Resource* buf;     // UPLOAD heap: written by the CPU, read by the IA
   int ub;                  // which pooled buffer owns `buf` (see S3DUploadBuf)
@@ -374,6 +391,17 @@ typedef struct S3DContext {
   int nrvn[2];
   UINT nglobalsSize[2];
   unsigned char nstage[2][S3D_CB_REGION];  // CPU staging of each stage's `$Globals`
+  // ---- explicit uniform blocks (b8..b15 per stage) ----
+  S3DNativeBlock nblk[2][S3D_MAX_BLOCKS];  // what the CURRENT program declares
+  int nblkn[2];
+  UINT blockOff[2][S3D_MAX_BLOCKS];        // region holding the CURRENT draw's payload
+  int blockSet[2][S3D_MAX_BLOCKS];         // uploaded for this frame, for THIS program
+  void* blockProg[2][S3D_MAX_BLOCKS];      // which program the upload was made for
+  ID3D12Resource* bcBuf[S3D_FRAMES_IN_FLIGHT];
+  void* bcMap[S3D_FRAMES_IN_FLIGHT];
+  UINT bcSlotBytes[S3D_FRAMES_IN_FLIGHT];
+  UINT bcCur;                              // bump cursor into bcBuf (per frame)
+  ID3D12Resource* zeroBuf;                 // bound for a declared block nothing uploaded
   S3DProg progs[S3D_MAX_PROGRAMS];
   int nprogs;
   S3DProg keyless;
@@ -640,6 +668,11 @@ static void s3d_batch_end(S3DContext* c, int wait) {
   // from this slot's previous frame.
   c->cbCurV = c->cbCurF = 0;
   c->cbOffV = c->cbOffF = 0;
+  // Block regions are handed out the same way, and the "uploaded" flags die with the
+  // frame: an offset from the previous frame now holds whatever the bump cursor handed
+  // out since, so reusing it would bind a stranger's bytes instead of zeros.
+  c->bcCur = 0;
+  memset(c->blockSet, 0, sizeof c->blockSet);
   if (FAILED(c->list->Close())) return;
   ID3D12CommandList* lists[1] = { (ID3D12CommandList*)c->list };
   c->queue->ExecuteCommandLists(1, lists);
@@ -745,7 +778,7 @@ static int s3d_make_root_sig(S3DContext* c) {
   ranges[1].RegisterSpace = 0;
   ranges[1].OffsetInDescriptorsFromTableStart = 0;
 
-  D3D12_ROOT_PARAMETER p[4] = {};
+  D3D12_ROOT_PARAMETER p[4 + 2 * S3D_MAX_BLOCKS] = {};
   // The translator emits `cbuffer VCBuf : register(b0)` in the vertex stage and
   // `cbuffer FCBuf : register(b0)` in the fragment stage: the SAME register b0 on
   // both, which D3D12 accepts only because the two parameters declare disjoint
@@ -774,8 +807,26 @@ static int s3d_make_root_sig(S3DContext* c) {
   p[3].DescriptorTable.pDescriptorRanges = &ranges[1];
   p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
+  // Explicit uniform blocks: one root CBV per register per stage, appended AFTER the
+  // four parameters the AGAL/native loose-uniform path uses so their indices (0..3)
+  // never move. The two stages get disjoint visibility for the same reason b0 does:
+  // HLSL declares the same register in both stages and D3D12 accepts that only because
+  // the two parameters do not overlap.
+  for (int i = 0; i < S3D_MAX_BLOCKS; i++) {
+    D3D12_ROOT_PARAMETER* pv = &p[4 + i];
+    pv->ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    pv->Descriptor.ShaderRegister = S3D_BLOCK_REG_BASE + i;
+    pv->Descriptor.RegisterSpace = 0;
+    pv->ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    D3D12_ROOT_PARAMETER* pf = &p[4 + S3D_MAX_BLOCKS + i];
+    pf->ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    pf->Descriptor.ShaderRegister = S3D_BLOCK_REG_BASE + i;
+    pf->Descriptor.RegisterSpace = 0;
+    pf->ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+  }
+
   D3D12_ROOT_SIGNATURE_DESC d = {};
-  d.NumParameters = 4;
+  d.NumParameters = 4 + 2 * S3D_MAX_BLOCKS;
   d.pParameters = p;
   d.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
@@ -1182,6 +1233,9 @@ static S3DTexture* s3d_cur_target(S3DContext* c);
 // Defined with the native channel further down; every native draw stages its
 // `$Globals` through it before the pipeline is picked.
 static int s3d_native_upload_globals(S3DContext* c);
+// Defined next to s3d_native_block (it is created lazily on the first program that
+// declares a block) but used by the draw, which comes first in the file.
+static int s3d_ensure_zero_buf(S3DContext* c);
 
 // Build (or fetch) the pipeline for the state currently recorded on the context.
 // The key is the WHOLE draw state -- see the file header for why D3D12 needs this
@@ -1747,8 +1801,10 @@ void s3d_destroy(void* ctx) {
   for (int i = 0; i < S3D_FRAMES_IN_FLIGHT; i++) {
     if (c->vcBuf[i]) c->vcBuf[i]->Release();
     if (c->fcBuf[i]) c->fcBuf[i]->Release();
+    if (c->bcBuf[i]) c->bcBuf[i]->Release();
   }
   if (c->rbBuf) c->rbBuf->Release();
+  if (c->zeroBuf) c->zeroBuf->Release();
   for (int i = 0; i < c->nprogs; i++) s3d_prog_release(&c->progs[i]);
   s3d_prog_release(&c->keyless);
   s3d_free_texture(c, c->target);
@@ -2766,6 +2822,29 @@ int s3d_draw(void* ctx, int numTriangles) {
   c->list->SetGraphicsRootConstantBufferView(0, vcb->GetGPUVirtualAddress() + c->cbOffV);
   c->list->SetGraphicsRootConstantBufferView(1, fcb->GetGPUVirtualAddress() + c->cbOffF);
 
+  // Explicit uniform blocks: bind exactly the registers the CURRENT program declares,
+  // so an unused root parameter is never touched and a declared one is never left
+  // unbound. An upload made for another program does not count -- that program's bytes
+  // are a stranger to this shader, and the alternative is binding zeros.
+  if (c->nblkn[0] > 0 || c->nblkn[1] > 0) {
+    const S3DProg* live = s3d_live_prog(c);
+    ID3D12Resource* bb = c->bcBuf[c->slot];
+    if (c->zeroBuf == NULL) s3d_ensure_zero_buf(c);
+    const D3D12_GPU_VIRTUAL_ADDRESS zeroVa =
+        c->zeroBuf != NULL ? c->zeroBuf->GetGPUVirtualAddress() : 0;
+    for (int st = 0; st < 2; st++) {
+      for (int k = 0; k < c->nblkn[st]; k++) {
+        const int idx = (int)c->nblk[st][k].reg - S3D_BLOCK_REG_BASE;
+        if (idx < 0 || idx >= S3D_MAX_BLOCKS) continue;
+        const int rootIdx = 4 + (st == 0 ? 0 : S3D_MAX_BLOCKS) + idx;
+        D3D12_GPU_VIRTUAL_ADDRESS va = zeroVa;
+        if (c->blockSet[st][idx] && bb != NULL && c->blockProg[st][idx] == (void*)live)
+          va = bb->GetGPUVirtualAddress() + c->blockOff[st][idx];
+        if (va != 0) c->list->SetGraphicsRootConstantBufferView(rootIdx, va);
+      }
+    }
+  }
+
   // Stage3D's stencil reference is per-draw state (setStencilReferenceValue): the
   // generated C walks it while stencilling, so it is re-set on every draw.
   if (c->stencilCompare != NULL) c->list->OMSetStencilRef(c->stencilRef);
@@ -2829,6 +2908,7 @@ static int s3d_readback_into(S3DContext* c, S3DTexture* src, uint8_t* out);
 
 static void s3d_native_reflect_stage(S3DContext* c, ID3DBlob* blob, int stage) {
   c->nrvn[stage] = 0;
+  c->nblkn[stage] = 0;
   c->nglobalsSize[stage] = 0;
   if (blob == NULL) return;
   ID3D12ShaderReflection* refl = NULL;
@@ -2852,10 +2932,32 @@ static void s3d_native_reflect_stage(S3DContext* c, ID3DBlob* blob, int stage) {
     // root parameter -- the shim lifts those to b8+ and this channel has no slot for
     // them, so they are reported instead of silently dropped.
     if (!s3d_streq(bd.Name, "$Globals")) {
-      fprintf(stderr, "stage3d_d3d: native %s stage declares cbuffer '%s'; explicit uniform "
-                      "blocks are not wired on this backend yet (only loose uniforms at b0)\n",
-              stage == 0 ? "vertex" : "fragment", bd.Name);
-      fflush(stderr);
+      // An explicit block. Record the register fxc ACTUALLY bound it to: the shim pins
+      // b8+i, and a draw binds exactly the parameters this table lists.
+      D3D12_SHADER_INPUT_BIND_DESC ibd = {};
+      UINT reg = 0;
+      if (SUCCEEDED(refl->GetResourceBindingDescByName(bd.Name, &ibd)) &&
+          ibd.Type == D3D_SIT_CBUFFER) {
+        reg = ibd.BindPoint;
+      }
+      if (reg < (UINT)S3D_BLOCK_REG_BASE || reg >= (UINT)(S3D_BLOCK_REG_BASE + S3D_MAX_BLOCKS)) {
+        fprintf(stderr, "stage3d_d3d: native %s stage declares cbuffer '%s' at b%u, outside the "
+                        "b%d..b%d window this backend binds; it reads zeros\n",
+                stage == 0 ? "vertex" : "fragment", bd.Name, (unsigned)reg,
+                S3D_BLOCK_REG_BASE, S3D_BLOCK_REG_BASE + S3D_MAX_BLOCKS - 1);
+        fflush(stderr);
+        continue;
+      }
+      if (c->nblkn[stage] >= S3D_MAX_BLOCKS) {
+        fprintf(stderr, "stage3d_d3d: native %s stage declares more than %d uniform blocks\n",
+                stage == 0 ? "vertex" : "fragment", S3D_MAX_BLOCKS);
+        fflush(stderr);
+        continue;
+      }
+      S3DNativeBlock* nb = &c->nblk[stage][c->nblkn[stage]++];
+      snprintf(nb->name, sizeof nb->name, "%s", bd.Name);
+      nb->reg = reg;
+      nb->bytes = bd.Size;
       continue;
     }
     c->nglobalsSize[stage] = bd.Size;
@@ -3032,19 +3134,160 @@ static int s3d_native_upload_globals(S3DContext* c) {
   return 1;
 }
 
-// Uniform blocks are REFLECTED here (kind BLOCK, size in bytes) so the AS3 API has one
-// shape on every backend, but D3D12 needs a constant-buffer view per block and a
-// per-stage root signature slot to feed one -- neither exists in this channel yet.
-// Refusing with a message is the honest answer: a cbuffer that is never written makes
-// the shader read zeros, which looks exactly like a shader bug.
-int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes, char* err, int errcap) {
-  (void)ctx; (void)stage; (void)slot; (void)bytes; (void)nbytes;
-  if (err != NULL && errcap > 0) {
-    snprintf(err, (size_t)errcap,
-             "D3D12 native uniform blocks are not implemented: a cbuffer needs a constant-buffer "
-             "view and a root-signature slot this channel does not have yet");
+// The per-frame upload buffer every explicit block is copied into. One fresh region
+// per upload, for the same reason `$Globals` gets one: D3D12 reads a constant buffer
+// when it EXECUTES the command list, so a region rewritten between two recorded draws
+// would hand the earlier draw the later draw's bytes.
+static int s3d_ensure_block_buf(S3DContext* c, int slot, UINT need) {
+  const UINT want = s3d_align256(need > (UINT)S3D_BLOCK_BYTES ? need : (UINT)S3D_BLOCK_BYTES);
+  if (c->bcBuf[slot] != NULL && c->bcSlotBytes[slot] >= want) return 1;
+  D3D12_HEAP_PROPERTIES hp = {};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = want;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource* nb = NULL;
+  if (FAILED(c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                __uuidof(ID3D12Resource), (void**)&nb)))
+    return 0;
+  void* map = NULL;
+  D3D12_RANGE rr = { 0, 0 };
+  if (FAILED(nb->Map(0, &rr, &map)) || map == NULL) { nb->Release(); return 0; }
+  if (c->bcBuf[slot] != NULL) s3d_defer_release(c, (IUnknown*)c->bcBuf[slot]);
+  c->bcBuf[slot] = nb;
+  c->bcMap[slot] = map;
+  c->bcSlotBytes[slot] = want;
+  return 1;
+}
+
+// A block the program declares but nothing uploaded must read ZEROS, not whatever the
+// last draw left in its region, so one always-zero buffer exists to bind in that case.
+static int s3d_ensure_zero_buf(S3DContext* c) {
+  if (c->zeroBuf != NULL) return 1;
+  D3D12_HEAP_PROPERTIES hp = {};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = 256;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource* nb = NULL;
+  if (FAILED(c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                __uuidof(ID3D12Resource), (void**)&nb)))
+    return 0;
+  void* map = NULL;
+  D3D12_RANGE rr = { 0, 0 };
+  if (FAILED(nb->Map(0, &rr, &map)) || map == NULL) { nb->Release(); return 0; }
+  memset(map, 0, 256);
+  c->zeroBuf = nb;
+  return 1;
+}
+
+// Uniform blocks (`layout(std140) uniform Block`). `slot` is the b-register the HLSL
+// shim pinned the block to and the reflection reported (see S3D_BLOCK_REG_BASE), so the
+// payload goes straight into the root CBV for that register at draw time. The bytes are
+// the AUTHOR's std140 bytes, copied verbatim: HLSL emits one `packoffset(cN)` per member
+// from the same std140 layout (measured on a vec4+mat4+float block: c0 / c1 / c5).
+//
+// REFUSED, never silently dropped: a block the current program does not declare, and a
+// register outside this backend's window. A cbuffer that is never written makes the
+// shader read zeros, which looks exactly like a shader bug.
+int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes,
+                     char* err, int errcap) {
+  if (ctx == NULL || bytes == NULL || nbytes <= 0) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform block: no context, no payload, or an empty payload");
+    }
+    return 0;
   }
-  return 0;
+  if (stage != 0 && stage != 1) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform block: stage %d is neither 0 (vertex) nor 1 (fragment)", stage);
+    }
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  const int idx = slot - S3D_BLOCK_REG_BASE;
+  if (idx < 0 || idx >= S3D_MAX_BLOCKS) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform block: register b%d is outside the b%d..b%d window this backend binds",
+               slot, S3D_BLOCK_REG_BASE, S3D_BLOCK_REG_BASE + S3D_MAX_BLOCKS - 1);
+    }
+    return 0;
+  }
+  // D3DReflect is the authority on what the CURRENT program reads: a register that is
+  // not in its table cannot be bound to anything the shader uses. The engine calls
+  // useProgram BEFORE the block uploads, so the live program is the one about to draw.
+  UINT declBytes = 0;
+  int declared = 0;
+  for (int k = 0; k < c->nblkn[stage]; k++) {
+    if (c->nblk[stage][k].reg != (UINT)slot) continue;
+    declBytes = c->nblk[stage][k].bytes;
+    declared = 1;
+    break;
+  }
+  if (!declared) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform block: the current program's %s stage declares no cbuffer at b%d "
+               "(a block is bound per program; upload it after the program is in use)",
+               stage == 0 ? "vertex" : "fragment", slot);
+    }
+    return 0;
+  }
+  // The region must cover what HLSL DECLARED, not just what the caller supplied: a
+  // shorter payload would leave the tail reading whatever the previous region held.
+  const UINT need = s3d_align256((UINT)nbytes > declBytes ? (UINT)nbytes : declBytes);
+  const int fslot = c->slot;
+  if (!s3d_ensure_block_buf(c, fslot, need)) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform block: could not allocate a %u byte constant region", (unsigned)need);
+    }
+    return 0;
+  }
+  if (c->bcCur + need > c->bcSlotBytes[fslot]) {
+    // Same wrap the `$Globals` allocator does, with the same consequence.
+    static int warned = 0;
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "stage3d_d3d: uniform block regions exhausted -- reusing the first region; "
+                      "later draws may read stale block data\n");
+      fflush(stderr);
+    }
+    c->bcCur = 0;
+  }
+  const UINT off = c->bcCur;
+  c->bcCur = off + need;
+  // The first upload of a frame happens before the batch opens, so this is what keeps
+  // the CPU from overwriting a region the GPU may still be reading.
+  s3d_wait_slot(c, fslot);
+  char* base = (char*)c->bcMap[fslot];
+  if (base == NULL) return 0;
+  memset(base + off, 0, need);
+  memcpy(base + off, bytes, (size_t)nbytes);
+  c->blockOff[stage][idx] = off;
+  c->blockSet[stage][idx] = 1;
+  c->blockProg[stage][idx] = (void*)s3d_live_prog(c);
+  if (s3d_env("ASC_S3D_DUMP")) {
+    fprintf(stderr, "S3DBLK %s b%d off=%u bytes=%d decl=%u\n", stage == 0 ? "vs" : "fs",
+            slot, (unsigned)off, nbytes, (unsigned)declBytes);
+    fflush(stderr);
+  }
+  return 1;
 }
 
 int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,

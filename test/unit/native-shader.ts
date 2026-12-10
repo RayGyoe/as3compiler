@@ -261,8 +261,9 @@ registerGroup('native-shader/uniform-limits', checkNativeShaderUniformLimits);
 //     can never be fed through the four-word loose-uniform path;
 //   * Context3DNative.setUniformBlock exists, takes the author's std140 bytes and
 //     throws (rather than truncating) when the payload cannot fill the block;
-//   * every backend answers the seam -- Metal and WebGL2 stage the bytes, D3D refuses
-//     with a message instead of leaving a cbuffer unwritten.
+//   * every backend answers the seam -- Metal, WebGL2 and D3D12 all stage the bytes, and
+//     a block the program does not declare is REFUSED with a message instead of leaving
+//     a cbuffer unwritten (which reads zeros and looks exactly like a shader bug).
 export function checkNativeShaderUniformBlocks(): string[] {
   const bad: string[] = [];
   const runtime = readNorm(join(root, 'src', 'runtime.ts'));
@@ -292,7 +293,10 @@ export function checkNativeShaderUniformBlocks(): string[] {
     bad.push('runtime.ts: as_s3d_native_block must return the backend verdict');
   }
   for (const [name, src] of [['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl], ['stage3d_d3d.cc', d3d]] as const) {
-    if (!/int s3d_native_block\(void\* ctx, int stage, int slot, const void\* bytes, int nbytes, char\* err, int errcap\)/.test(src)) {
+    // `\s*` between the payload and the error buffer: the ABI is what this pins, and a
+    // backend is free to wrap the signature (the runtime.ts declaration above already
+    // allows it).
+    if (!/int s3d_native_block\(void\* ctx, int stage, int slot, const void\* bytes, int nbytes,\s*char\* err, int errcap\)/.test(src)) {
       bad.push(`${name}: s3d_native_block must exist with the same ABI`);
     }
   }
@@ -302,8 +306,13 @@ export function checkNativeShaderUniformBlocks(): string[] {
   if (!/glUniformBlockBinding\(/.test(webgl)) {
     bad.push('stage3d_webgl.cc: the layout pass must map a block to its UBO binding point');
   }
-  if (!/not implemented/.test(d3d)) {
-    bad.push('stage3d_d3d.cc: the missing cbuffer path must be reported, not silently accepted');
+  // D3D12 binds blocks through root CBVs at b8..b15 (pinned in stage3d.ts), so the old
+  // "not implemented" refusal is gone on purpose. What must survive is the OTHER half of
+  // that rule: a register the current program does not declare, and one outside the
+  // window, are still reported instead of being accepted and left unwritten.
+  if (!/the current program's %s stage declares no cbuffer at b%d/.test(d3d)
+      || !/register b%d is outside the b%d\.\.b%d window this backend binds/.test(d3d)) {
+    bad.push('stage3d_d3d.cc: a block the program does not declare must be reported, not silently accepted');
   }
 
   if (!/static int as_shader_find_block\(/.test(emit)) bad.push('emit.ts: setUniformBlock needs a block-only reflection lookup');

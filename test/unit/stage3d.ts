@@ -1353,6 +1353,31 @@ function checkStage3dD3dGlue(): string[] {
     && /67,728 → 147,488 对象/.test(win32Doc)
     && /s3d_stamp_uploads/.test(win32Doc) && /listOpen/.test(win32Doc));
 
+  // ---- THE UNIFORM-BLOCK PIN (D3D12 arm, 2026-12-11) ----------------------------
+  // The shim pins explicit blocks to register(b8+i) and the reflection reports that SAME
+  // register as the slot, so the backend binds root CBVs by register. Three things here
+  // are load-bearing and none of them is a style choice: the new root parameters are
+  // APPENDED (indices 0..3 must not move, every existing draw depends on them); the region
+  // covers the REFLECTED extent (a short payload would otherwise leave the tail reading
+  // the previous region); and an undeclared register is REFUSED (an unwritten cbuffer
+  // reads zeros, which looks exactly like a shader bug).
+  check('explicit blocks get their own root CBVs at b8..b15, appended after the four existing parameters',
+    /D3D12_ROOT_PARAMETER p\[4 \+ 2 \* S3D_MAX_BLOCKS\] = \{\};/.test(d3d)
+    && /d\.NumParameters = 4 \+ 2 \* S3D_MAX_BLOCKS;/.test(d3d)
+    && /pv->Descriptor\.ShaderRegister = S3D_BLOCK_REG_BASE \+ i;/.test(d3d)
+    && /pf->ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;/.test(d3d));
+  check('a block upload is versioned per draw and covers the REFLECTED extent, not just the payload',
+    /const UINT need = s3d_align256\(\(UINT\)nbytes > declBytes \? \(UINT\)nbytes : declBytes\);/.test(d3d)
+    && /memset\(base \+ off, 0, need\);/.test(d3d)
+    && /s3d_wait_slot\(c, fslot\);/.test(d3d));
+  check('an undeclared block register is refused, never silently left unbound',
+    /the current program's %s stage declares no cbuffer at b%d/.test(d3d)
+    && /register b%d is outside the b%d\.\.b%d window this backend binds/.test(d3d)
+    && !/D3D12 native uniform blocks are not implemented/.test(d3d));
+  check('a declared block nothing uploaded binds the always-zero buffer, not the region of another draw',
+    /c->blockSet\[st\]\[idx\] && bb != NULL && c->blockProg\[st\]\[idx\] == \(void\*\)live/.test(d3d)
+    && /c->zeroBuf != NULL \? c->zeroBuf->GetGPUVirtualAddress\(\) : 0/.test(d3d));
+
   console.log(`     [stage3d] ${ok} check(s) passed`);
   return bad;
 }

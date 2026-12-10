@@ -363,8 +363,12 @@ source**; E6 cannot assume fixed register numbers.
 
 **d. Uniform buffer objects (UBO, optional)**: ES 3.00 supports `layout(std140) uniform`. Ultra-Water does not
 use it (few uniforms), but E6 as a complete surface should, otherwise future shaders hit "uniform count
-limit" with no way out. (Interim as-built: UBO is **not implemented**; nothing in the runtime computes std140
-offsets, and `ShaderMaterial` carries no `uniformsGroups`.)
+limit" with no way out. **Implemented** (P2): the reflection reports a block as its own
+`ASC_SHADER_KIND_BLOCK` whose `size` is the byte count, and the upload goes through
+`Context3DNative.setUniformBlock(prog, name, data:ByteArray)`. Metal, WebGL2 and D3D12 all read a
+vec4+mat4+float block back as r=32 / g=64 (the D3D12 arm was wired on 2026-12-11; before that it refused
+loudly). The authoritative section is the zh `native-shader.md` §6.13 -- this en file has not been re-synced
+section by section.
 
 **e. Program cache**: cross-compilation and backend compilation cost time; key the program object by
 "vertexSource + fragmentSource + defines hash" and reuse the `AGALTranslator` cache idea
@@ -1312,7 +1316,8 @@ verified from unverified** so "the code landed" is never confused with "it was a
   are `String`s (`"rgba32f"` etc., nine of them), matching `Context3DTextureFormat`'s shape.
 - **④ Reachability hook**: the manifest field **`extra-roots`** (plus CLI `--extra-roots`), not `[WasmExport]` —
   that annotation would have to serve two masters (JS export / closure root), which is not a single meaning.
-- **⑤ UBO**: not implemented (nothing computes std140 offsets); `uniformsGroups` is not borrowed.
+- **⑤ UBO**: implemented (P2) on Metal / WebGL2 / D3D12; `uniformsGroups` is still not borrowed --
+  the entry point is `setUniformBlock(material, name, ByteArray)`.
 - **⑥ `RawShaderMaterial`**: not implemented — `ShaderMaterial` already takes raw source, a separate class would
   have carried three.js's "no built-in uniforms/attributes" semantics that we inject anyway.
 - **⑦ Offscreen MSAA**: per-target `setRenderTargetSamples(tex, n)`, default 1 (§6.10). Not a `Context3D`-wide
