@@ -3032,10 +3032,42 @@ static int s3d_native_upload_globals(S3DContext* c) {
   return 1;
 }
 
-void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats) {
-  if (ctx == NULL || f == NULL || nfloats <= 0) return;
+// Uniform blocks are REFLECTED here (kind BLOCK, size in bytes) so the AS3 API has one
+// shape on every backend, but D3D12 needs a constant-buffer view per block and a
+// per-stage root signature slot to feed one -- neither exists in this channel yet.
+// Refusing with a message is the honest answer: a cbuffer that is never written makes
+// the shader read zeros, which looks exactly like a shader bug.
+int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+  (void)ctx; (void)stage; (void)slot; (void)bytes; (void)nbytes;
+  if (err != NULL && errcap > 0) {
+    snprintf(err, (size_t)errcap,
+             "D3D12 native uniform blocks are not implemented: a cbuffer needs a constant-buffer "
+             "view and a root-signature slot this channel does not have yet");
+  }
+  return 0;
+}
+
+int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,
+                       char* err, int errcap) {
+  if (ctx == NULL || f == NULL || nfloats <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native uniform: no context, no payload, or an empty payload");
+    return 0;
+  }
   S3DContext* c = (S3DContext*)ctx;
   const int st = (stage == 0) ? 0 : 1;
+  if (stage != 0 && stage != 1) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native uniform: stage %d is neither 0 (vertex) nor 1 (fragment)", stage);
+    return 0;
+  }
+  if (slot < 0 || slot >= S3D_MAX_NRV) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform slot %d is outside this backend's 0..%d range (the reflected slot is "
+               "a key here; D3DReflect answers the byte offset by NAME)",
+               slot, S3D_MAX_NRV - 1);
+    }
+    return 0;
+  }
   S3DNativeVar* v = NULL;
   for (int i = 0; i < c->nnvar; i++) {
     if (c->nvar[i].kind == 1 && c->nvar[i].stage == st && c->nvar[i].slot == slot) {
@@ -3044,9 +3076,10 @@ void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nflo
     }
   }
   if (v == NULL || !v->found) {
-    // Once per run: a uniform fxc eliminated as unused is legitimate and a name
-    // mismatch is not, and from here the two are indistinguishable -- so say it
-    // once rather than per frame.
+    // Once per run, and NOT an error: a uniform fxc eliminated as unused is legitimate
+    // and a name mismatch is not, and from here the two are indistinguishable -- so say
+    // it once rather than per frame, and let the draw proceed (this is the one place
+    // the D3D arm stays lenient; every out-of-contract slot/payload above throws).
     static int warned = 0;
     if (!warned) {
       warned = 1;
@@ -3056,7 +3089,7 @@ void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nflo
               v ? v->name : "(undeclared)", slot, st == 0 ? "vertex" : "fragment");
       fflush(stderr);
     }
-    return;
+    return 1;
   }
   if (s3d_env("ASC_S3D_DUMP")) {
     static int dbgn = 0;
@@ -3068,8 +3101,17 @@ void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nflo
   }
   UINT n = (UINT)nfloats * 4u;
   if (v->bytes != 0 && n > v->bytes) n = v->bytes;   // the block cannot hold more
-  if ((UINT)v->offset + n > (UINT)S3D_CB_REGION) return;
+  if ((UINT)v->offset + n > (UINT)S3D_CB_REGION) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform '%s' does not fit this backend's %d-byte `$Globals` staging region "
+               "(offset %u + %u bytes)",
+               v->name, (int)S3D_CB_REGION, (unsigned)v->offset, (unsigned)n);
+    }
+    return 0;
+  }
   memcpy(c->nstage[st] + v->offset, f, n);
+  return 1;
 }
 
 void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {

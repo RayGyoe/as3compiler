@@ -11,10 +11,13 @@
 //  3. #version 100（ES 1.00）被拒绝，infoLog 带 glslang 原文与行号
 //  4. `attribute` 等 legacy 语法被拒绝（ES 3.00 只认 in/out）
 //  5. 成功编译时 infoLog 为空串，getTranslatedSource 非空
+//  6. std140 uniform block：反射成独立的 BLOCK kind + 字节数（84），绝不冒充松散 uniform；
+//     setUniformBlock 对未知名字 / 短载荷 / 无后端三种情况都抛错，不静默成功
 
 // 反射 kind 的取值，与 runtime.ts 的 ASC_SHADER_KIND_* 一一对应。
 const K_UNIFORM:int = 1;
 const K_TEXTURE:int = 2;
+const K_BLOCK:int = 4;
 const STAGE_VERTEX:int = 0;
 const STAGE_FRAGMENT:int = 1;
 
@@ -45,6 +48,33 @@ const FS_OK:String =
   "  vec4 s = texture(uSpectrum, vUV);\n" +
   "  oDisplacement = vec4(s.xy * uTime, 0.0, 1.0);\n" +
   "  oDerivatives = vec4(s.zw, 0.0, 1.0);\n" +
+  "}\n";
+
+// 一个带 std140 uniform block 的程序对：block 必须被反射成独立的 kind（BLOCK）并带
+// 字节数，绝不能被当成松散 uniform 交给 setUniformFloats —— 那会把 84 字节的块写成
+// 前 4 个字节，而着色器照读不误。
+const VS_BLOCK:String =
+  "#version 300 es\n" +
+  "layout(location=0) in vec2 aPos;\n" +
+  "out vec2 vUV;\n" +
+  "void main() {\n" +
+  "  vUV = aPos * 0.5 + 0.5;\n" +
+  "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
+  "}\n";
+
+const FS_BLOCK:String =
+  "#version 300 es\n" +
+  "precision highp float;\n" +
+  "in vec2 vUV;\n" +
+  "layout(std140) uniform Globals {\n" +
+  "  vec4 uTint;\n" +
+  "  mat4 uViewProj;\n" +
+  "  float uExposure;\n" +
+  "};\n" +
+  "uniform sampler2D uTex;\n" +
+  "layout(location=0) out vec4 oCol;\n" +
+  "void main() {\n" +
+  "  oCol = texture(uTex, vUV) * uTint * uExposure * uViewProj[0];\n" +
   "}\n";
 
 // ES 1.00：glslang 在 `#version 300 es` 之外一律拒绝。这条断言是「不静默降级」的
@@ -94,7 +124,42 @@ check(bad.infoLog.length > 0, "a rejected program must carry a non-empty infoLog
 const legacy:NativeProgram3D = c3n.uploadProgram(VS_LEGACY, FS_OK);
 check(!legacy.ok, "'attribute' must be rejected in ES 3.00");
 
+// ---- 6: uniform block ----
+const pb:NativeProgram3D = c3n.uploadProgram(VS_BLOCK, FS_BLOCK);
+check(pb.ok, "block program should compile, infoLog=" + pb.infoLog);
+check(pb.findSlot("Globals", K_BLOCK, STAGE_FRAGMENT) >= 0, "Globals must be reflected as a uniform BLOCK");
+// 关键反例：block 不是松散 uniform。把它当 uniform 上传只会写前 4 个字节。
+check(pb.findSlot("Globals", K_UNIFORM, STAGE_FRAGMENT) == -1, "a block must never answer the loose-uniform lookup");
+var blockBytes:int = -1;
+for (var i:int = 0; i < pb.bindingNames.length; i++) {
+  if (pb.bindingNames[i] == "Globals") {
+    check(pb.bindingKinds[i] == K_BLOCK, "Globals kind should be BLOCK, got " + pb.bindingKinds[i]);
+    blockBytes = pb.bindingSizes[i];
+  }
+}
+// vec4(16) + mat4(64) + float(4) = 84 字节；跨编译器的 declared struct size 就是这个。
+check(blockBytes == 84, "block byte size should be 84, got " + blockBytes);
+
+const full:ByteArray = new ByteArray();
+full.length = 84;
+const short:ByteArray = new ByteArray();
+short.length = 16;
+
+var threwName:Boolean = false;
+try { c3n.setUniformBlock(pb, "GlobalsX", full); } catch (e:ArgumentError) { threwName = true; }
+check(threwName, "an unknown block name must throw rather than upload nothing");
+
+var threwShort:Boolean = false;
+try { c3n.setUniformBlock(pb, "Globals", short); } catch (e:ArgumentError) { threwShort = true; }
+check(threwShort, "a payload shorter than the block must throw rather than zero-pad the rest");
+
+// 这个探针没有 GPU：上传必须以「没有绑定 Context3D」失败，而不是假装成功。
+var threwCtx:Boolean = false;
+try { c3n.setUniformBlock(pb, "Globals", full); } catch (e:Error) { threwCtx = true; }
+check(threwCtx, "a CPU-only build must refuse the upload, not report success");
+
 trace("native-shader-probe OK");
+trace("  block byte size: " + blockBytes);
 trace("  MRT colour attachments: " + p.colorAttachments);
 trace("  reflection entries: " + p.bindingNames.length);
 trace("  ES1.00 rejection: " + bad.infoLog);

@@ -240,6 +240,31 @@ typedef struct {
 // hardware comfortably provides (Metal allows 31) and what our binding loops are written
 // for; the AGAL path keeps using only the first eight.
 #define S3D_MAX_TEX 16
+// ---- E6 native uniform staging (Context3DNative) ----
+//
+// A native program's loose uniforms each get their OWN [[buffer(N)]] in the MSL
+// SPIRV-Cross emits, and the host stages them here until the draw binds them with
+// setVertexBytes/setFragmentBytes. Three numbers bound that table, and every one of
+// them used to fail SILENTLY (the write was dropped, the shader read 0, glError/Metal
+// said nothing):
+//
+//   * slots per stage. Metal's buffer argument table has 31 entries (indices 0..30)
+//     and the VERTEX stage shares it with the vertex streams, which start at
+//     S3D_STREAM_BASE -- so a vertex uniform that SPIRV-Cross numbered at 8..15 was
+//     not merely dropped, it was OVERWRITTEN by the stream buffer bound after it.
+//     Vertex uniforms may therefore use 0..S3D_STREAM_BASE-1, fragment 0..30.
+//   * payload per slot: the staging capacity, i.e. how many words one uniform may
+//     carry. 256 bytes = 64 floats, which is mat4[4] / vec4[16].
+//   * both caps are ENFORCED, never clamped: s3d_native_uniform returns 0 with a
+//     message and the AS3 layer turns that into an exception (AGENTS.md §0 -- a
+//     half-uploaded uniform is a wrong picture with no symptom).
+#define S3D_MAX_NATIVE_UNIFORM 32
+#define S3D_MAX_NATIVE_PAYLOAD 256
+// Uniform blocks per stage. They live in the SAME Metal buffer table as the loose
+// uniforms above (SPIRV-Cross numbers both from one counter), so a block is bound at
+// its reflected index and the two never overlap: a program either has a loose uniform
+// at buffer(3) or a block at buffer(3), never both.
+#define S3D_MAX_NATIVE_BLOCK 8
 // The stage numbers used by `asc_shader_program` reflection and therefore by
 // Context3DNative_bindTexture: 0 = vertex, 1 = fragment (shader_compiler.cc
 // `stage == 0 ? SpvExecutionModelVertex : ...`). The per-stage texture rows below are
@@ -375,8 +400,14 @@ struct S3DContext {
   int nativeColorFmt[4];           // MTLPixelFormat of each (0 = BGRA8Unorm)
   id<MTLTexture> nativeColor[4];   // explicit attachments; [0] nil = normal target
   id<MTLTexture> nativeDepth;      // explicit depth attachment, nil = the usual one
-  unsigned char nativeUniform[2][16][64];   // by stage, by binding slot
-  unsigned char nativeUniformSet[2][16];
+  unsigned char nativeUniform[2][S3D_MAX_NATIVE_UNIFORM][S3D_MAX_NATIVE_PAYLOAD];  // by stage, by binding slot
+  unsigned char nativeUniformSet[2][S3D_MAX_NATIVE_UNIFORM];
+  // Uniform BLOCKS (`layout(std140) uniform Block {...}`), by stage and by the
+  // [[buffer(N)]] index SPIRV-Cross gave them. A block is an MTLBuffer rather than
+  // setVertexBytes/setFragmentBytes because its size is the author's, not ours: a
+  // 400-byte camera block must not be squeezed into the fixed uniform payload.
+  id<MTLBuffer> nativeBlock[2][S3D_MAX_NATIVE_BLOCK];
+  int nativeBlockBytes[2][S3D_MAX_NATIVE_BLOCK];
   int clearPending;                // set by s3d_clear, consumed by the next s3d_draw
   // Per-attachment clear flags for the next draw (Stage3D's clear() takes a
   // Context3DClearMask: COLOR=1/DEPTH=2/STENCIL=4). Each applies to exactly one
@@ -1129,6 +1160,9 @@ void* s3d_create(int width, int height) {
   c->target = nil;
   c->renderOverride = nil;
   for (int i = 0; i < 4; i++) c->rtSlots[i] = nil;
+  for (int s = 0; s < 2; s++) {
+    for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) { c->nativeBlock[s][i] = nil; c->nativeBlockBytes[s][i] = 0; }
+  }
   c->rtCount = 0;
   c->depthStencil = nil;
   c->rtDepthStencil = nil;
@@ -1542,7 +1576,13 @@ void* s3d_upload_cube_texture(void* ctx, int unit, int size, const uint32_t* con
 // vertex descriptor's `bufferIndex`, so attribute i reads buffer STREAM_BASE+i
 // without colliding with the constants. This mirrors the demo shaders that read
 // va0/va1 while also using vc0..vc3.
-#define S3D_STREAM_BASE 8
+//
+// 23, not 8. The eight stream slots and the native uniforms share ONE argument
+// table of 31 entries (0..30), so the base is what decides how many native vertex
+// uniforms exist: at 8 a program with nine loose vertex uniforms had its ninth
+// uniform silently overwritten by stream 0. 23 leaves 0..22 for native vertex
+// uniforms and 23..30 for the streams.
+#define S3D_STREAM_BASE 23
 
 // Map an AGAL vertex-buffer component count to a Metal vertex format. Metal
 // fetches 1/2/3 floats and expands the float4 register with (0,0,1) padding,
@@ -2460,9 +2500,24 @@ int s3d_draw(void* ctx, int numTriangles) {
   // uniform at its own reflected index. Binding both would silently overwrite the
   // native program's first uniform, so exactly one of the two runs.
   if (c->nativeMode) {
-    for (int i = 0; i < 16; i++) {
-      if (c->nativeUniformSet[0][i]) [enc setVertexBytes:&c->nativeUniform[0][i][0] length:64 atIndex:i];
-      if (c->nativeUniformSet[1][i]) [enc setFragmentBytes:&c->nativeUniform[1][i][0] length:64 atIndex:i];
+    for (int i = 0; i < S3D_MAX_NATIVE_UNIFORM; i++) {
+      // The vertex stage may not reach into the stream range even if a stale flag says
+      // so (s3d_native_uniform already refuses those slots; this keeps a bind from
+      // ever clobbering a stream if that guard is ever relaxed).
+      if (c->nativeUniformSet[0][i] && i < S3D_STREAM_BASE)
+        [enc setVertexBytes:&c->nativeUniform[0][i][0] length:S3D_MAX_NATIVE_PAYLOAD atIndex:i];
+      if (c->nativeUniformSet[1][i])
+        [enc setFragmentBytes:&c->nativeUniform[1][i][0] length:S3D_MAX_NATIVE_PAYLOAD atIndex:i];
+    }
+    // Uniform blocks are real buffers, bound at the index the cross-compiler gave
+    // them. A block that was never uploaded stays unbound and Metal then fails the
+    // draw loudly rather than reading a stale one -- which is the right trade for a
+    // shader whose camera would otherwise come from the previous pass.
+    for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) {
+      if (c->nativeBlock[0][i] != nil && i < S3D_STREAM_BASE)
+        [enc setVertexBuffer:c->nativeBlock[0][i] offset:0 atIndex:i];
+      if (c->nativeBlock[1][i] != nil)
+        [enc setFragmentBuffer:c->nativeBlock[1][i] offset:0 atIndex:i];
     }
   } else {
     if (c->vc != nil) [enc setVertexBuffer:c->vc offset:0 atIndex:0];
@@ -2941,6 +2996,16 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   if (ncolor > 4) ncolor = 4;
   // The uniform slots belong to the program that was current, not to this one.
   memset(c->nativeUniformSet, 0, sizeof(c->nativeUniformSet));
+  // Same for blocks, and for a stronger reason: a stale block buffer left at
+  // buffer(2) would be bound under a program whose buffer(2) is a LOOSE uniform, so
+  // the new program would read the old program's camera. Releasing here makes the
+  // bind set exactly what the new program uploaded.
+  for (int s = 0; s < 2; s++) {
+    for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) {
+      c->nativeBlock[s][i] = nil;
+      c->nativeBlockBytes[s][i] = 0;
+    }
+  }
   c->nativeMode = 1;
   c->nativeNColor = ncolor;
   // The program's identity for the compile cache is the translated vertex text the
@@ -2953,28 +3018,106 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   return 1;
 }
 
-void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats) {
-  if (ctx == NULL || f == NULL || nfloats <= 0) return;
+// How many native uniform slots one stage may use. The fragment stage owns the whole
+// 31-entry argument table; the vertex stage shares it with the vertex streams.
+static int s3d_native_uniform_cap(int stage) {
+  return (stage == S3D_STAGE_VS) ? S3D_STREAM_BASE : 31;
+}
+
+int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,
+                       char* err, int errcap) {
+  if (ctx == NULL || f == NULL || nfloats <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native uniform: no context, no payload, or an empty payload");
+    return 0;
+  }
   S3DContext* c = (S3DContext*)ctx;
-  if (stage < 0 || stage > 1 || slot < 0 || slot > 15) return;
-  // 64 bytes is the payload ceiling of the whole channel (vec4, mat4). A uniform
-  // that needs more is not expressible through Context3DNative, so this clamps
-  // instead of writing out of bounds -- the reflected `size` is what a future
-  // buffer-object API would need.
+  if (stage != S3D_STAGE_VS && stage != S3D_STAGE_FS) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native uniform: stage %d is neither 0 (vertex) nor 1 (fragment)", stage);
+    return 0;
+  }
+  int cap = s3d_native_uniform_cap(stage);
+  if (slot < 0 || slot >= cap) {
+    // Reported, never dropped: this is the write that used to vanish and leave the
+    // shader reading 0 (or, on the vertex stage, reading a vertex stream).
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform slot %d is outside the %s stage's 0..%d range (the vertex stage shares "
+               "Metal's 31-entry buffer table with the vertex streams, which start at %d; the fragment "
+               "stage owns 0..30)",
+               slot, stage == S3D_STAGE_VS ? "vertex" : "fragment", cap - 1, S3D_STREAM_BASE);
+    }
+    return 0;
+  }
   int n = nfloats * 4;
-  if (n > 64) n = 64;
+  if (n > S3D_MAX_NATIVE_PAYLOAD) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform slot %d needs %d bytes (%d floats) but one slot stages at most %d "
+               "(%d floats); split the array or use a uniform block",
+               slot, n, nfloats, S3D_MAX_NATIVE_PAYLOAD, S3D_MAX_NATIVE_PAYLOAD / 4);
+    }
+    return 0;
+  }
   memcpy(c->nativeUniform[stage][slot], f, (size_t)n);
   c->nativeUniformSet[stage][slot] = 1;
+  return 1;
+}
+
+// A uniform block arrives as raw std140 bytes and is staged into an MTLBuffer owned by
+// the context, keyed by (stage, buffer index). The buffer is allocated at the block's
+// own extent rounded up to 16 (Metal's struct alignment), never at a fixed payload
+// size, so a large camera/tile block costs what it costs and nothing is truncated.
+int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+  if (ctx == NULL || bytes == NULL || nbytes <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block: no context, no payload, or an empty payload");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (stage != S3D_STAGE_VS && stage != S3D_STAGE_FS) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block: stage %d is neither 0 (vertex) nor 1 (fragment)", stage);
+    return 0;
+  }
+  int cap = s3d_native_uniform_cap(stage);
+  if (slot < 0 || slot >= cap || slot >= S3D_MAX_NATIVE_BLOCK) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native block slot %d is outside the %s stage's 0..%d range (the vertex stage shares "
+               "Metal's 31-entry buffer table with the vertex streams, which start at %d; this channel "
+               "stages at most %d blocks per stage)",
+               slot, stage == S3D_STAGE_VS ? "vertex" : "fragment", cap - 1, S3D_STREAM_BASE, S3D_MAX_NATIVE_BLOCK);
+    }
+    return 0;
+  }
+  int len = (nbytes + 15) & ~15;  // Metal rounds a struct's size up to its alignment
+  id<MTLBuffer> buf = c->nativeBlock[stage][slot];
+  if (buf == nil || (int)[buf length] < len) {
+    buf = [c->device newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
+    if (buf == nil) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block slot %d: the device refused a %d-byte buffer", slot, len);
+      return 0;
+    }
+    c->nativeBlock[stage][slot] = buf;
+  }
+  memset([buf contents], 0, (size_t)len);
+  memcpy([buf contents], bytes, (size_t)nbytes);
+  c->nativeBlockBytes[stage][slot] = nbytes;
+  return 1;
 }
 
 void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {
   if (ctx == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
   if (slot < 0 || slot >= S3D_MAX_TEX) {
-    // Beyond the units the draw path binds. Report instead of dropping the bind:
-    // a shader sampling an out-of-range unit would otherwise read black forever.
-    if (asc_s3d_dump())
-      fprintf(stderr, "stage3d_glue: native texture unit %d is outside 0..7 (not bound)\n", slot);
+    // Beyond the units the draw path binds. Report instead of dropping the bind: a
+    // shader sampling an out-of-range unit would otherwise read black forever. It used
+    // to print only under ASC_S3D_DUMP and say "0..7" while the bound is S3D_MAX_TEX
+    // (16) -- i.e. the one case where the author needs the message never got it.
+    static int warned = 0;
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "stage3d_glue: native texture unit %d is outside 0..%d (not bound)\n",
+              slot, S3D_MAX_TEX - 1);
+    }
     return;
   }
   // `stage` is the compiler's: 0 = vertex, 1 = fragment.

@@ -194,3 +194,134 @@ export function checkNativeShaderBuildInputs(): string[] {
   }
   return bad;
 }
+
+// ---- the uniform channel must REFUSE what it cannot carry, never drop it ----
+//
+// A native program's loose uniforms are staged per (stage, slot) and bound at draw
+// time. Metal and WebGL used to clamp silently: any slot past 15 was dropped (and on
+// Metal's vertex stage slots 8..15 were not merely dropped but OVERWRITTEN, because
+// the vertex streams share the same 31-entry buffer table from S3D_STREAM_BASE), and a
+// payload past 64 bytes was truncated. The D3D arm had already been raised to 64 slots
+// after a 20-uniform shader silently lost four of them; the other two never were.
+//
+// These pins are the contract, not the numbers: what must not come back is a `void`
+// entry point that returns on an out-of-range slot.
+export function checkNativeShaderUniformLimits(): string[] {
+  const bad: string[] = [];
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+
+  if (!/extern int s3d_native_uniform\(void\* ctx, int stage, int slot, const float\* f, int nfloats,\s*char\* err, int errcap\);/.test(runtime)) {
+    bad.push('runtime.ts: s3d_native_uniform must be declared as `extern int ...(..., char* err, int errcap)`');
+  }
+  if (!/static inline int as_s3d_native_uniform\(/.test(runtime)) {
+    bad.push('runtime.ts: as_s3d_native_uniform must return the backend verdict (it was void)');
+  }
+  for (const [name, src] of [['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl], ['stage3d_d3d.cc', d3d]] as const) {
+    if (!/int s3d_native_uniform\(void\* ctx, int stage, int slot, const float\* f, int nfloats,\s*char\* err, int errcap\)/.test(src)) {
+      bad.push(`${name}: s3d_native_uniform must return int and take an error buffer`);
+    }
+    if (/slot > 15\) return;/.test(src)) {
+      bad.push(`${name}: the silent "slot > 15 -> return" drop is back`);
+    }
+  }
+
+  // Metal: the vertex stage's uniforms must stay below the vertex-stream range.
+  if (!/#define S3D_STREAM_BASE 23/.test(metal)) {
+    bad.push('stage3d_glue.mm: S3D_STREAM_BASE must leave room for native vertex uniforms (23)');
+  }
+  if (!/static int s3d_native_uniform_cap\(int stage\)/.test(metal)) {
+    bad.push('stage3d_glue.mm: the per-stage uniform cap must be a function of the stage');
+  }
+  for (const name of ['S3D_MAX_NATIVE_UNIFORM', 'S3D_MAX_NATIVE_PAYLOAD']) {
+    if (!new RegExp(`#define ${name} `).test(metal)) bad.push(`stage3d_glue.mm: ${name} is missing`);
+    if (!new RegExp(`#define ${name} `).test(webgl)) bad.push(`stage3d_webgl.cc: ${name} is missing`);
+  }
+
+  // The AS3 layer turns both refusals into exceptions.
+  if (!/int cap = words > 4 \? words : 4;/.test(emit)) {
+    bad.push('emit.ts: setUniform must compare the payload against the REFLECTED capacity');
+  }
+  if (!/if \(!as_s3d_native_uniform\(self->context->gpu, stage, slot, f, nf, err, \(int\)sizeof\(err\)\)\)/.test(emit)) {
+    bad.push('emit.ts: setUniform must throw when the backend refuses the uniform');
+  }
+  if (!/at most 64 floats/.test(emit) || !/at most 64 integers/.test(emit)) {
+    bad.push('emit.ts: setUniformFloats/Ints must carry the raised 64-word ceiling');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/uniform-limits', checkNativeShaderUniformLimits);
+
+// P2: uniform blocks. Three properties, all of them about NOT being silent:
+//   * the cross-compiler reflects a block as its OWN kind with a BYTE size, so a block
+//     can never be fed through the four-word loose-uniform path;
+//   * Context3DNative.setUniformBlock exists, takes the author's std140 bytes and
+//     throws (rather than truncating) when the payload cannot fill the block;
+//   * every backend answers the seam -- Metal and WebGL2 stage the bytes, D3D refuses
+//     with a message instead of leaving a cbuffer unwritten.
+export function checkNativeShaderUniformBlocks(): string[] {
+  const bad: string[] = [];
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const shim = readNorm(join(root, 'vendor', 'shader_compiler.cc'));
+  const header = readNorm(join(root, 'vendor', 'shader_compiler.h'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+
+  if (!/#define ASC_SHADER_KIND_BLOCK 4/.test(header)) bad.push('shader_compiler.h: ASC_SHADER_KIND_BLOCK 4 is missing');
+  if (!/#define ASC_SHADER_KIND_BLOCK 4/.test(runtime)) bad.push('runtime.ts: the pure-C mirror of ASC_SHADER_KIND_BLOCK is missing');
+  if (!/int block_bytes\(spvc_compiler comp, spvc_type_id type_id\)/.test(shim)) {
+    bad.push('shader_compiler.cc: block reflection must ask the cross-compiler for the block BYTE size');
+  }
+  // Both reflection paths must use the block kind; a block reported as UNIFORM would be
+  // uploaded through setUniformFloats into its first four bytes.
+  const blockKindUses = shim.match(/ASC_SHADER_KIND_BLOCK, /g) ?? [];
+  if (blockKindUses.length < 2) {
+    bad.push(`shader_compiler.cc: both the MSL and the HLSL reflection must report blocks as ASC_SHADER_KIND_BLOCK (found ${blockKindUses.length})`);
+  }
+
+  if (!/extern int s3d_native_block\(void\* ctx, int stage, int slot, const void\* bytes, int nbytes,\s*char\* err, int errcap\);/.test(runtime)) {
+    bad.push('runtime.ts: s3d_native_block must be declared with its error buffer');
+  }
+  if (!/static inline int as_s3d_native_block\(/.test(runtime)) {
+    bad.push('runtime.ts: as_s3d_native_block must return the backend verdict');
+  }
+  for (const [name, src] of [['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl], ['stage3d_d3d.cc', d3d]] as const) {
+    if (!/int s3d_native_block\(void\* ctx, int stage, int slot, const void\* bytes, int nbytes, char\* err, int errcap\)/.test(src)) {
+      bad.push(`${name}: s3d_native_block must exist with the same ABI`);
+    }
+  }
+  if (!/newBufferWithLength/.test(metal) || !/glBindBufferBase\(GL_UNIFORM_BUFFER/.test(webgl)) {
+    bad.push('Metal must stage a block in an MTLBuffer and WebGL2 must bind it to a UBO binding point');
+  }
+  if (!/glUniformBlockBinding\(/.test(webgl)) {
+    bad.push('stage3d_webgl.cc: the layout pass must map a block to its UBO binding point');
+  }
+  if (!/not implemented/.test(d3d)) {
+    bad.push('stage3d_d3d.cc: the missing cbuffer path must be reported, not silently accepted');
+  }
+
+  if (!/static int as_shader_find_block\(/.test(emit)) bad.push('emit.ts: setUniformBlock needs a block-only reflection lookup');
+  if (!/void Context3DNative_setUniformBlock\(void\* _this, NativeProgram3D\* p, char\* name, ByteArray\* data\)/.test(emit)) {
+    bad.push('emit.ts: Context3DNative_setUniformBlock must take the author\'s bytes as a ByteArray');
+  }
+  if (!/data->length < bbytes\[stage\]/.test(emit)) {
+    bad.push('emit.ts: a payload shorter than the reflected block must be rejected, not zero-padded');
+  }
+  if (!/as_s3d_native_block\(self->context->gpu, stage, bslot\[stage\], data->data, bbytes\[stage\], err, \(int\)sizeof\(err\)\)/.test(emit)) {
+    bad.push('emit.ts: setUniformBlock must upload exactly the reflected extent and throw on refusal');
+  }
+  // The block must be resolved BEFORE the context is touched, so a wrong name and a
+  // short payload are answerable on a build with no GPU (the compiler-side probe).
+  if (!/int bslot\[2\] = \{ -1, -1 \};/.test(emit) || !/if \(nfound == 0\)/.test(emit)) {
+    bad.push('emit.ts: setUniformBlock must resolve the block first and report an unknown name');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/uniform-blocks', checkNativeShaderUniformBlocks);

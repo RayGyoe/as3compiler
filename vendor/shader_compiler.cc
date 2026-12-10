@@ -209,6 +209,19 @@ void add_binding(asc_shader_program* out, int* cap, const char* name, int kind, 
   b->base_type = base_type;
 }
 
+// Byte size of a uniform block as the emitted backend declares it. A block is
+// uploaded as raw bytes (setUniformBlock), so the host needs its real extent, not a
+// member count: SPIRV-Cross's declared struct size is exactly the std140 layout the
+// author wrote, which is the layout the emitted MSL/HLSL struct uses. Returns 0 when
+// the compiler cannot answer, and the caller then reports rather than guessing.
+int block_bytes(spvc_compiler comp, spvc_type_id type_id) {
+  spvc_type handle = spvc_compiler_get_type_handle(comp, type_id);
+  if (handle == nullptr) return 0;
+  size_t bytes = 0;
+  if (spvc_compiler_get_declared_struct_size(comp, handle, &bytes) != SPVC_SUCCESS) return 0;
+  return (int)bytes;
+}
+
 // Scalar count and scalar category of a uniform type, looking THROUGH an array to
 // its element type (`uniform vec4 uSpecA[2]` -> components 4, size 2).
 void type_info(spvc_compiler comp, spvc_type_id type_id, int* size_out, int* components_out,
@@ -605,7 +618,15 @@ static int varying_slot(const VaryingTable& vt, const char* name) {
 // or the fragment stage's inputs. Attributes (the vertex stage's inputs) are NOT
 // touched here -- they keep pin_stage_input_locations' rule, and the host binds
 // streams by the slots that reflection reports for it.
-static void pin_hlsl_varyings(spvc_compiler comp, int stage, const VaryingTable* vt) {
+//
+// This is a SPIR-V Location decoration, so it is BACKEND-AGNOSTIC: HLSL needs it
+// because D3D validates TEXCOORD registers across the two stages, and MSL needs it
+// because Metal links varyings by [[user(locnN)]] and SPIRV-Cross emits a vertex
+// output with NO location at all when the decoration is absent -- which is exactly
+// the "Fragment input(s) `user(locn0)` mismatching vertex shader output type(s) or
+// not written by vertex shader" failure every native program hit once the fragment
+// stage's inputs were pinned on their own (see cross_compile).
+static void pin_varyings(spvc_compiler comp, int stage, const VaryingTable* vt) {
   if (vt == nullptr || vt->empty()) return;
   const spvc_resource_type rt = (stage == 0) ? SPVC_RESOURCE_TYPE_STAGE_OUTPUT
                                              : SPVC_RESOURCE_TYPE_STAGE_INPUT;
@@ -697,7 +718,9 @@ void reflect_msl(spvc_compiler comp, int stage, asc_shader_program* out, int* ca
     for (size_t i = 0; i < count; i++) {
       unsigned idx = spvc_compiler_msl_get_automatic_resource_binding(comp, list[i].id);
       if (idx == (unsigned)-1) continue;
-      add_binding(out, cap, list[i].name, ASC_SHADER_KIND_UNIFORM, (int)idx, stage, 1);
+      // size = BYTES here (see ASC_SHADER_KIND_BLOCK). 0 means the compiler could
+      // not size the struct; the host refuses such a block instead of guessing.
+      add_binding(out, cap, list[i].name, ASC_SHADER_KIND_BLOCK, (int)idx, stage, block_bytes(comp, list[i].type_id));
     }
   }
   // Combined image samplers: primary = texture slot, secondary = sampler slot.
@@ -825,7 +848,12 @@ void reflect_hlsl(spvc_compiler comp, int stage, asc_shader_program* out, int* c
   }
   if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &list, &count) == SPVC_SUCCESS) {
     for (size_t i = 0; i < count; i++)
-      add_binding(out, cap, list[i].name, ASC_SHADER_KIND_UNIFORM, HLSL_UBO_REGISTER_BASE + (int)i, stage, 1);
+      // Reflected like the MSL side (kind BLOCK, size in BYTES) so the host API is
+      // one shape on every backend. The D3D glue itself still refuses the upload and
+      // says so: a cbuffer is fed through a constant-buffer view, which this channel
+      // does not have yet.
+      add_binding(out, cap, list[i].name, ASC_SHADER_KIND_BLOCK, HLSL_UBO_REGISTER_BASE + (int)i, stage,
+                  block_bytes(comp, list[i].type_id));
   }
   const spvc_resource_type image_types[2] = {SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, SPVC_RESOURCE_TYPE_SEPARATE_IMAGE};
   for (int t = 0; t < 2; t++) {
@@ -926,13 +954,17 @@ bool cross_compile(const std::vector<uint32_t>& spv, spvc_backend backend, int s
   // TEXCOORD/attribute indices must be the same numbering (see the helper).
   //
   // The VERTEX stage's inputs are its attributes, so they are pinned there on both
-  // backends. The FRAGMENT stage's inputs are varyings, whose numbering only works
-  // out if it is shared with the vertex stage -- on HLSL that comes from the table
-  // below, on MSL from the per-stage id rule as before (Metal's varyings are
-  // [[user(locnN)]] and the pair has always linked there).
-  if (stage == 0 || backend == SPVC_BACKEND_MSL) pin_stage_input_locations(comp);
+  // backends. VARYINGS are a different story and must come from ONE table for the
+  // pair (see VaryingTable): the fragment stage's inputs and the vertex stage's
+  // outputs have to agree, and pinning only the fragment side leaves the vertex
+  // output undecorated -- SPIRV-Cross then emits `float2 vUV;` with no
+  // [[user(locnN)]] while the fragment side asks for locn0, and Metal refuses the
+  // pipeline with "Fragment input(s) `user(locnN)` mismatching vertex shader output
+  // type(s) or not written by vertex shader". That was the state of the MSL arm:
+  // stage 1 ran pin_stage_input_locations and nothing pinned the vertex outputs.
+  if (stage == 0) pin_stage_input_locations(comp);
+  pin_varyings(comp, stage, vt);
   if (backend == SPVC_BACKEND_HLSL) {
-    pin_hlsl_varyings(comp, stage, vt);
     pin_hlsl_registers(comp, stage);
   }
   const char* src = nullptr;
@@ -1026,10 +1058,10 @@ int asc_shader_translate(const char* vs, const char* fs, int target, asc_shader_
 
   const spvc_backend backend = (target == ASC_SHADER_TARGET_MSL) ? SPVC_BACKEND_MSL : SPVC_BACKEND_HLSL;
   // One varying name -> slot table for the PAIR (see VaryingTable): HLSL links
-  // varyings by TEXCOORD name+index, so the two stages cannot be numbered
-  // independently.
+  // varyings by TEXCOORD name+index and MSL by [[user(locnN)]], so in both arms the
+  // two stages cannot be numbered independently.
   VaryingTable varyings;
-  if (backend == SPVC_BACKEND_HLSL) build_varying_table(vs_spv, fs_spv, &varyings);
+  build_varying_table(vs_spv, fs_spv, &varyings);
   StageResult vres, fres;
   int cap = 0;
   // The message has to survive the cleanup: asc_shader_program_free() memsets the

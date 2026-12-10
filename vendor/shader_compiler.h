@@ -25,10 +25,18 @@ extern "C" {
 #define ASC_SHADER_TARGET_GLSL_ES3 1
 #define ASC_SHADER_TARGET_HLSL 2
 
-/* What a binding names. */
+/* What a binding names.
+ *
+ * BLOCK is a `layout(std140) uniform Block { ... }` declaration, i.e. a uniform
+ * BUFFER rather than a loose uniform. It is deliberately a kind of its own: a
+ * block is uploaded as raw bytes at its binding (Context3DNative.setUniformBlock)
+ * and its `size` is the block's BYTE size, not an array element count. Folding it
+ * into UNIFORM would make `setUniformFloats` silently write four words into a
+ * 64-byte block. */
 #define ASC_SHADER_KIND_UNIFORM 1
 #define ASC_SHADER_KIND_TEXTURE 2
 #define ASC_SHADER_KIND_ATTRIBUTE 3
+#define ASC_SHADER_KIND_BLOCK 4
 
 /* Scalar category of a uniform, so the host can upload the right BIT PATTERN.
  *
@@ -47,7 +55,8 @@ typedef struct {
   int kind;      /* ASC_SHADER_KIND_* */
   int binding;   /* MSL/HLSL slot index. For attributes: the vertex location. */
   int stage;     /* 0 = vertex, 1 = fragment (uniforms/attributes differ) */
-  int size;      /* array element count; 1 when not an array */
+  int size;      /* array element count; 1 when not an array.
+                   * For ASC_SHADER_KIND_BLOCK: the block's size in BYTES. */
   /* Scalars in ONE element: 1 for a scalar, 2..4 for a vector, 4/9/16 for a
    * mat2/mat3/mat4. `size * components` is the number of words to upload. */
   int components;

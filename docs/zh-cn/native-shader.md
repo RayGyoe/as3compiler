@@ -327,9 +327,10 @@ E6 提交 MRT 时要**逐附件**传 blend，不能只给一个全局 blend。
 「属性名/位置 → 顶点缓冲 + 步长 + 偏移」的绑定（对应 three.js `BufferGeometry` 的 attribute）。与 AGAL 的
 `va0..va7` 寄存器不同，原生 shader 的属性位置是**作者源码里声明的**，E6 不能假设固定的寄存器编号。
 
-**d. uniform buffer object（UBO，可选）**：ES 3.00 支持 `layout(std140) uniform`，把大量 uniform 打包成
+**d. uniform buffer object（UBO）**：ES 3.00 支持 `layout(std140) uniform`，把大量 uniform 打包成
 一块 buffer。Ultra-Water 没用（它 uniform 少），但 E6 作为完整能力面应支持，否则未来 shader 遇到
-「uniform 超上限」时无路可走。
+「uniform 超上限」时无路可走。**已落地**（见 §6.13）：反射把 block 报成独立的 `ASC_SHADER_KIND_BLOCK`
+（`size` 是**字节数**），上传走 `Context3DNative.setUniformBlock(prog, name, ByteArray)`。
 
 **e. 程序缓存**：交叉编译 + 后端编译有开销，第一次编译后按「vertexSource + fragmentSource + defines
 哈希」缓存程序对象，复用现有 `AGALTranslator` 程序缓存思路（[`display3d.md`](display3d.md) §9.11）。
@@ -357,6 +358,7 @@ if (nat != null) {
 | `setUniformFloats(prog, name, Vector.<Number>)` | **>4** 个 float 字（`vec4 uSpecA[2]` 是 8 个字） | M3 |
 | `setUniformInts(prog, name, Vector.<int>)` | `int`/`uint`/`bool`（**不能**用 float 入口，见 §6.9 #3） | M3 |
 | `setUniformMatrix4` | 16 字矩阵 | M2 |
+| `setUniformBlock(prog, name, ByteArray)` | **std140 uniform block**：按反射的字节数上传作者自己的字节（见 §6.13） | P2 |
 | `createTexture(w, h, format, renderable, mipmapped = false)` | 11 个格式 id；`renderable` = 可做渲染目标 | M2 / M3（`mipmapped`） |
 | `createDepthTexture(w, h, format)` | `DEPTH_32F` / `DEPTH_16`（只作附件，见 §6.4f） | M3 |
 | `generateMipmaps(tex)` | Metal blit 编码器生成 mip 链 | M3 |
@@ -482,7 +484,7 @@ Metal/D3D 的顶点阶段采样无此限制，但 WebGL2 有 `MAX_VERTEX_TEXTURE
 
 | # | 约束 | 症状（看到的） | 正确写法 |
 |---|---|---|---|
-| 1 | **顶点属性必须给 `layout(location = N)`** | `MSL(vertex) compile failed: invalid type 'vs_main_in' of input declaration with attribute 'stage_in'` / `field with missing attribute 'attribute'` | `layout(location = 0) in vec3 aPos;`，按 0..n 连续编号 |
+| 1 | **顶点属性建议给 `layout(location = N)`**（未装饰的输入会被按声明顺序**自动钉** location，最多 32 个） | `MSL(vertex) compile failed: invalid type 'vs_main_in' of input declaration with attribute 'stage_in'` / `field with missing attribute 'attribute'` | 仍然写 `layout(location = 0) in vec3 aPos;`，按 0..n 连续编号——自动钉位是**兜底**（`pin_stage_input_locations`），不是推荐写法：隐式编号一旦改声明顺序就会整体错位，而这类错位只在画面里显形 |
 | 2 | **读 `uniform` 的 GLSL 辅助函数不翻译** | `cannot bind reference in address space 'constant' to object in default address space` | 内联；或先把 uniform 抄进局部 `vec3 w = uFoo;` 再传给函数（局部量在 `thread` 地址空间） |
 | 3 | **整数 uniform 不能走 `setUniform1f`** | 值 2 传进去，shader 里读到 `1073741824`（`2.0` 的 IEEE 位模式） | `Context3DNative.setUniformInts(program, name, values)`；绑定反射里 `base_type` 决定派发，`components`/`size` 决定是 `setUniform1f..4f` / `setUniformFloats` / `setUniformMatrix4` |
 | 4 | **不能给「空」渲染目标集提交绘制** | Metal 绘制中止、进程崩在 `MTLResourceListAddResource` 附近 | 读后台缓冲用 `setBackBuffer()`（或 `setRenderToBackBuffer()`），不要 `setRenderTargets([], null)` |
@@ -531,13 +533,15 @@ Metal 要求一次 pass 的所有附件采样数相同。**为什么 `generateMi
 | 链接的工具库 | 链接 `vendor/glslang`、`vendor/SPIRV-Cross`（宿主档案） | **不链接**（`shader_compiler.cc` 不编，wasm 里没有 SPIRV-Cross） |
 | 反射来源 | SPIRV-Cross 的 `spvc_*` 资源列表 | **驱动**：`glGetActiveUniform` / `glGetActiveAttrib`（链接后的 program） |
 | 槽位语义 | `spvc_compiler_msl_get_automatic_resource_binding`：`[[buffer(N)]]` / `[[texture(N)]]` | 同一语义：**按 (kind, stage) 各自从 0 编号**（见下） |
-| 上限 | 31 buffer / 31 texture（每 stage） | 16 texture unit（两 stage **共享**一个全局 unit 命名空间） |
+| 上限 | **宿主暂存表**（不是 SPIRV-Cross 的 31）：松散 uniform **32 槽/stage、每槽 256 字节**；block **8/stage**；采样器 16/stage。Metal 的顶点 stage 还要让出 `S3D_STREAM_BASE`(23) 之后的 buffer 段给顶点流，所以顶点 uniform 只能 0..22、片元 0..30（见 §6.14） | 16 texture unit（两 stage **共享**一个全局 unit 命名空间）；松散 uniform 同样 32 槽 / 256 字节；block 8/stage |
 
 `test/unit/native-shader.ts` 把这段契约钉成四条：wasm 接受该 feature、wasm 不编 `shader_compiler.cc`、
 wasm 不链 `glslang`/`SPIRV-Cross`、native 在有档案时仍编 shim。
 
 **接线（`vendor/stage3d_webgl.cc`，全在 `S3DContext` 内）**：`s3d_native_use` 建程序、`s3d_native_uniform`
-按 (stage, slot) 暂存 64 字节载荷、`s3d_native_bind_texture` / `s3d_native_set_sampler_state` 记绑定、
+按 (stage, slot) 暂存 **256 字节**载荷（越界槽位 / 超限载荷**报错返回 0**，由 AS3 层抛异常，不再静默丢）、
+`s3d_native_block` 上传 std140 块并绑到 UBO binding point `stage*8+slot`、
+`s3d_native_bind_texture` / `s3d_native_set_sampler_state` 记绑定、
 `s3d_native_set_targets` / `s3d_native_target_create` 建 FBO、`s3d_native_reflect` 顶替
 `asc_shader_translate` 填同一份 `asc_shader_program`（`translatedVertex/Fragment` 就是作者源码本身，
 `asc_shader_backend_info` 如实报「driver reflection」）。`s3d_native_layout` 在 Metal 侧是 **no-op**
@@ -639,6 +643,50 @@ Windows 档案必须叫 `NAME.lib`（**不带 `lib` 前缀**，MSVC 的 `-lNAME`
 `examples/native-shader-probe.build.json`）在 Windows 上会以 `could not open 'MachineIndependent.lib'`
 死在一个符号都没解析之前；② 该示例清单原来把 `../vendor/shader/lib/macos-arm64` 写死，Windows 上
 还得另给 zlib——现在改 `${host}` + `${win:z}`，一份清单四个宿主通用。
+
+---
+
+### 6.13 uniform block：`setUniformBlock`（P2）
+
+`layout(std140) uniform Block { ... }` 是一条**独立的**通道，不是「大号 uniform」：
+
+- **反射**：`shader_compiler.cc` 把 block 报成 `ASC_SHADER_KIND_BLOCK`，`binding` 是它的
+  `[[buffer(N)]]` / `bN` 槽位，`size` 是**字节数**（`spvc_compiler_get_declared_struct_size`，即作者写的
+  std140 布局）。WebGL2 臂由驱动回答同一份表（`GL_ACTIVE_UNIFORM_BLOCKS` +
+  `GL_UNIFORM_BLOCK_DATA_SIZE`），slot 按 (kind, stage) 各自从 0 编号。
+- **上传**：`Context3DNative.setUniformBlock(program, name, data:ByteArray)`。载荷是**作者自己的字节**，
+  小端（即 GPU 读的口径；AS3 默认 `Endian.BIG_ENDIAN`，写入前要 `data.endian = Endian.LITTLE_ENDIAN`）。
+  长度**短于**反射字节数 → 抛 `ArgumentError`（不零填充）；长于 → 只上传 block 的字节数（尾部是作者
+  多写的填充）；block 名不存在 → `ArgumentError #2008`；block 反射不出大小 → `Error`（不猜布局）。
+- **后端**：Metal 用 `newBufferWithLength:`（按 block 字节数向上取 16 对齐）并在绘制时绑到反射槽位；
+  WebGL2 `glBufferData` + `glBindBufferBase(GL_UNIFORM_BUFFER, stage*8+slot)`，binding point 由
+  `s3d_native_layout` 用 `glUniformBlockBinding` 钉一次；**D3D12 如实拒绝**（cbuffer 要 constant-buffer
+  view + root signature 槽位，本通道还没有），返回 0 + 文案，由 AS3 层抛异常。
+- **为什么 `useProgram` 会释放 block**：block 与松散 uniform 共用 Metal 的 buffer 参数表，一个旧程序的
+  block 留在 `buffer(2)` 上会被**下一个**程序的 `buffer(2)`（可能是另一个松散 uniform）读到。所以切换
+  程序即释放，引擎因此必须在**每次 draw 之后重新上传**（`NativeShaderRenderer.setUniformBlock` 把载荷
+  记在 material 上并逐 draw 重放）。
+
+**判据**：`apps/shader-m33` 第 F 组（vec4 + mat4 + float 的 84 字节 block，读三处不同偏移）——
+Metal 与 WebGL2 都读回 r=32 / g=64；`examples/native-shader-probe.as` 钉 CPU 侧（block 反射 kind/字节数、
+未知名字、短载荷、无后端四种表现）。
+
+### 6.14 容量口径：宿主暂存表 vs SPIRV-Cross 的 31
+
+文档曾经把「31 buffer / 31 texture（每 stage）」写成宿主能力——**那是错的**：31 是 SPIRV-Cross/Metal
+自动绑定编号的上限，宿主自己还有一张暂存表。现状（两臂一致，且**越界即报错，不截断**）：
+
+| | 每 stage 槽位 | 每槽载荷 | 备注 |
+|---|---|---|---|
+| 松散 uniform | 32 | 256 字节（64 字） | `S3D_MAX_NATIVE_UNIFORM` / `S3D_MAX_NATIVE_PAYLOAD`；`setUniformFloats/Ints` 上限同步为 64 |
+| uniform block | 8 | block 自身的字节数 | 见 §6.13 |
+| 采样器 | Metal 16 / WebGL2 16（两 stage **共享** 16 个 GL unit） | — | WebGL2 按 stage 首尾相接铺开，超 16 报一次 |
+
+Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23`）：顶点松散 uniform 只允许
+0..22，片元 0..30；越界**报错**（`s3d_native_uniform` 返回 0，AS3 层抛异常）——早期版本「slot > 15
+就静默 return」曾让一个 20 个松散 uniform 的城市着色器丢掉 4 个（含 `uExposure`），画面全黑且无任何
+报错，这就是本次 P1 修的缺陷。D3D 臂用更大的按名反射表（`S3D_MAX_NRV 64`），仍会拒绝越界与
+`$Globals` 区域外的写入。
 
 ---
 
@@ -1146,7 +1194,7 @@ R119–R123）与 `asaot3d/apps/endtime-m37/README.md`。
 | **P1 · Metal 单后端起步** | glslang+SPIRV-Cross 入 `build-tools/`；`--features native-shader` 注册；`stage3d_glue.mm` 增 float RT + MRT + 原生 MSL 编译；`NativeShaderRenderer` + `ShaderMaterial` | AOT-macOS 出画面，float RT 可渲可读，MSL **真编译** | Metal | ✅ **M3 + M6 已验收**：`shader-m30` 15 项 PASS、像素 `#804020`/`#361b0e`。验收方式从 `xcrun metal` 改运行期 `newLibraryWithSource:`（§3.4：本机无离线工具链） |
 | **P2 · Web 免费点** | `stage3d_webgl.cc` 直通 GLSL ES 3.00 + `EXT_color_buffer_float`；同一套 `ShaderMaterial` 跑 `--target wasm` | 浏览器出同一画面，零交叉编译 | WebGL2 | ✅ 2026-11-03 落地，见 §6.11 |
 | **P3 · D3D12** | `stage3d_d3d.cc` 增 float `DXGI_FORMAT` + 原生 HLSL 编译 | Windows 出画面 | D3D12 | ✅ 2026-11-14 落地（§6.12；`shader-m30` 15 项 PASS、像素 `#804020`） |
-| **P4 · Ultra-Water 对齐** | caustics / 大气 LUT / 水下 / 泡沫 / 漂浮物浮力，逐项搬 + 对拍 | 与 three.js 参考逐项接近 | 三端 | ✅ **已落地（引擎侧）**：`asaot3d/apps/ocean-m34` 完成 Ultra-Water 全量对齐（4 级 FFT + 大气 LUT + caustics + 平面反射 + 延迟水面 + spray + 水下光柱 + 合成，86 pass/帧，7 条自检全 PASS，见 `asaot3d/three-api-design.md` §39），起点是 `ocean-m32` 的 Tessendorf FFT（256²×2 cascade、顶点纹理取值位移、MRT 位移+法线、高度读回 ±1.6 m）。**与 three.js 参考的残余**（直接光镜面项偏亮 3.4×、雾抬升偏弱）记在 `three-api-design.md` §29.8 / §30.7，属引擎侧账，不占编译器 DoD |
+| **P4 · Ultra-Water 对齐** | caustics / 大气 LUT / 水下 / 泡沫 / 漂浮物浮力，逐项搬 + 对拍 | 与 three.js 参考逐项接近 | 三端 | ✅ **已落地（引擎侧）**：`asaot3d/apps/ocean-m34` 完成 Ultra-Water 全量对齐（4 级 FFT + 大气 LUT + caustics + 平面反射 + 延迟水面 + spray + 水下光柱 + 合成，86 pass/帧，7 条自检全 PASS，见 `asaot3d/three-api-design.md` §39），起点是 `ocean-m32` 的 Tessendorf FFT（256²×2 cascade、顶点纹理取值位移、MRT 位移+法线、高度读回 ±1.6 m）。**ocean-m34 自身的残余**是岸线波浪（岸距 SDF / 行进时间图 / 浅化 / 岸泡）尚未实现、水下自动测光调校不足，漂浮物视图刻意未搬；另有一条已知的 **WebGL2 侧 wasm 越界崩溃**（首帧附近，HEAD 可复现，与原生通道改动无关）。`three-api-design.md` §29.8 / §30.7 记的「直接光镜面项偏亮 3.4×、雾抬升偏弱」属于 **`walk-m26`**（AGAL/PBR 侧），不是 ocean-m34；其中雾的结论后来已被 §30.7/§32 撤回 |
 
 **第一批只落 Metal** 的理由成立：本机 macOS + Metal，MSL 与 GLSL ES 3.00 语法接近，先把
 「E6 + float RT + MRT + texelFetch」的最小闭环钉死，再铺开。

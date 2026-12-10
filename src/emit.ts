@@ -29560,6 +29560,51 @@ void FileStream_writeObject(void* _this, as_value v) {
     // ArgumentError, never a silent no-op -- a typo'd uniform is the single most
     // common native-shader bug, and silently keeping the old value would look like
     // "the shader ignores my light".
+    //
+    // The lookup also answers HOW MANY WORDS the uniform holds (size * components),
+    // which is what makes an over-upload an error instead of a half-written array,
+    // and the backend's own answer is checked: a slot outside that stage's range (or
+    // a payload larger than one slot stages) used to be dropped without a word.
+    this.line('static int as_shader_find_uniform(NativeProgram3D* p, const char* name, int stage, int* slot, int* size, int* comps) {');
+    this.indent++;
+    this.line('if (p == NULL || name == NULL) return 0;');
+    this.line('int n = p->bindingNames != NULL ? p->bindingNames->length : 0;');
+    this.line('for (int i = 0; i < n; i++) {');
+    this.indent++;
+    this.line('const char* bn = as_v_str_val(p->bindingNames->data[i]);');
+    this.line('if (bn == NULL || strcmp(bn, name) != 0) continue;');
+    this.line('if (as_v_int_val(p->bindingKinds->data[i]) != ASC_SHADER_KIND_UNIFORM) continue;');
+    this.line('if (as_v_int_val(p->bindingStages->data[i]) != stage) continue;');
+    this.line('if (slot != NULL) *slot = as_v_int_val(p->bindingSlots->data[i]);');
+    this.line('if (size != NULL) *size = as_v_int_val(p->bindingSizes->data[i]);');
+    this.line('if (comps != NULL) *comps = as_v_int_val(p->bindingComponents->data[i]);');
+    this.line('return 1;');
+    this.indent--;
+    this.line('}');
+    this.line('return 0;');
+    this.indent--;
+    this.line('}');
+    // A uniform BLOCK is a different kind of binding: its `size` is the block's extent
+    // in BYTES and its payload is the author's std140 bytes, so it never goes through
+    // as_shader_find_uniform (which would hand a 64-byte block to a 4-word upload).
+    this.line('static int as_shader_find_block(NativeProgram3D* p, const char* name, int stage, int* slot, int* bytes) {');
+    this.indent++;
+    this.line('if (p == NULL || name == NULL) return 0;');
+    this.line('int n = p->bindingNames != NULL ? p->bindingNames->length : 0;');
+    this.line('for (int i = 0; i < n; i++) {');
+    this.indent++;
+    this.line('const char* bn = as_v_str_val(p->bindingNames->data[i]);');
+    this.line('if (bn == NULL || strcmp(bn, name) != 0) continue;');
+    this.line('if (as_v_int_val(p->bindingKinds->data[i]) != ASC_SHADER_KIND_BLOCK) continue;');
+    this.line('if (as_v_int_val(p->bindingStages->data[i]) != stage) continue;');
+    this.line('if (slot != NULL) *slot = as_v_int_val(p->bindingSlots->data[i]);');
+    this.line('if (bytes != NULL) *bytes = as_v_int_val(p->bindingSizes->data[i]);');
+    this.line('return 1;');
+    this.indent--;
+    this.line('}');
+    this.line('return 0;');
+    this.indent--;
+    this.line('}');
     this.line('static void as_shader_set_uniform_vec(Context3DNative* self, NativeProgram3D* p, char* name, const float* f, int nf) {');
     this.indent++;
     this.line('as_shader_require_ok(p, "setUniform");');
@@ -29567,10 +29612,27 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('int found = 0;');
     this.line('for (int stage = 0; stage < 2; stage++) {');
     this.indent++;
-    this.line('int slot = NativeProgram3D_findSlot(p, name, ASC_SHADER_KIND_UNIFORM, stage);');
-    this.line('if (slot < 0) continue;');
+    this.line('int slot = -1, usize = 0, ucomps = 0;');
+    this.line('if (!as_shader_find_uniform(p, name, stage, &slot, &usize, &ucomps)) continue;');
     this.line('found = 1;');
-    this.line('as_s3d_native_uniform(self->context->gpu, stage, slot, f, nf);');
+    this.line('/* A scalar/vec3 is routinely uploaded as 4 words (the padding Metal wants), so the floor is 4; anything longer is compared against the REFLECTED capacity. */');
+    this.line('int words = usize * ucomps;');
+    this.line('int cap = words > 4 ? words : 4;');
+    this.line('if (nf > cap) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.setUniform: \'%s\' holds %d word(s) (%d element(s) x %d component(s)) but %d were given", name != NULL ? name : "null", words, usize, ucomps, nf);');
+    this.line('as_throw(ArgumentError_new(msg, 2004));');
+    this.indent--;
+    this.line('}');
+    this.line('char err[256]; err[0] = 0;');
+    this.line('if (!as_s3d_native_uniform(self->context->gpu, stage, slot, f, nf, err, (int)sizeof(err))) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.setUniform: the backend refused \'%s\' (stage %d, slot %d): %s", name != NULL ? name : "null", stage, slot, err[0] != 0 ? err : "(no message)");');
+    this.line('as_throw(Error_new(msg, 0));');
+    this.indent--;
+    this.line('}');
     this.indent--;
     this.line('}');
     this.line('if (!found) {');
@@ -29608,15 +29670,16 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('as_shader_set_uniform_vec((Context3DNative*)_this, p, name, f, 16);');
     this.indent--;
     this.line('}');
-    // Arrays and integer uniforms. The backend stores a 64-byte payload per
-    // [[buffer(N)]], so 16 words is the ceiling; a longer vector is truncated HERE
-    // with an exception rather than silently half-uploaded, because a partially
-    // written uniform array is a wrong picture with no symptom.
+    // Arrays and integer uniforms. One staged slot carries 256 bytes (64 words, i.e.
+    // mat4[4] / vec4[16]) on every backend, and the REFLECTED capacity is checked again
+    // in as_shader_set_uniform_vec -- a longer vector is rejected HERE with an exception
+    // rather than silently half-uploaded, because a partially written uniform array is a
+    // wrong picture with no symptom.
     this.line('void Context3DNative_setUniformFloats(void* _this, NativeProgram3D* p, char* name, as_vector_number* v) {');
     this.indent++;
     this.line('if (v == NULL) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformFloats: values is null", 2004));');
-    this.line('if (v->length > 16) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformFloats: at most 16 floats (the backend uniform payload is 64 bytes)", 2004));');
-    this.line('float f[16];');
+    this.line('if (v->length > 64) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformFloats: at most 64 floats (one staged uniform slot holds 256 bytes)", 2004));');
+    this.line('float f[64];');
     this.line('int n = v->length;');
     this.line('for (int i = 0; i < n; i++) f[i] = (float)v->data[i];');
     this.line('as_shader_set_uniform_vec((Context3DNative*)_this, p, name, f, n > 0 ? n : 1);');
@@ -29629,11 +29692,73 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('void Context3DNative_setUniformInts(void* _this, NativeProgram3D* p, char* name, as_vector_int* v) {');
     this.indent++;
     this.line('if (v == NULL) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformInts: values is null", 2004));');
-    this.line('if (v->length > 16) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformInts: at most 16 integers", 2004));');
-    this.line('float f[16];');
+    this.line('if (v->length > 64) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformInts: at most 64 integers (one staged uniform slot holds 256 bytes)", 2004));');
+    this.line('float f[64];');
     this.line('int n = v->length;');
     this.line('for (int i = 0; i < n; i++) { int32_t bits = (int32_t)v->data[i]; memcpy(&f[i], &bits, 4); }');
     this.line('as_shader_set_uniform_vec((Context3DNative*)_this, p, name, f, n > 0 ? n : 1);');
+    this.indent--;
+    this.line('}');
+    // Uniform blocks (`layout(std140) uniform Block { ... }`). The payload is the
+    // author's own std140 bytes, so the whole ByteArray goes to the backend verbatim
+    // up to the REFLECTED extent: a shorter payload cannot fill the block (rejected,
+    // not zero-padded), and a longer one is cut at the block's end rather than
+    // silently writing past what the shader declares.
+    this.line('void Context3DNative_setUniformBlock(void* _this, NativeProgram3D* p, char* name, ByteArray* data) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('as_shader_require_ok(p, "setUniformBlock");');
+    this.line('if (data == NULL || data->data == NULL) as_throw(ArgumentError_new((char*)"Context3DNative.setUniformBlock: data is null", 2004));');
+    // Resolve the block BEFORE touching the context: a wrong name and a short payload
+    // are the two mistakes an author actually makes, and both must be answerable on a
+    // build with no GPU at all (the compiler-side probe runs exactly that way).
+    this.line('int bslot[2] = { -1, -1 };');
+    this.line('int bbytes[2] = { 0, 0 };');
+    this.line('int nfound = 0;');
+    this.line('for (int stage = 0; stage < 2; stage++) {');
+    this.indent++;
+    this.line('int slot = -1, bytes = 0;');
+    this.line('if (!as_shader_find_block(p, name, stage, &slot, &bytes)) continue;');
+    this.line('bslot[stage] = slot; bbytes[stage] = bytes; nfound++;');
+    this.indent--;
+    this.line('}');
+    this.line('char msg[512];');
+    this.line('if (nfound == 0) {');
+    this.indent++;
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.setUniformBlock: no uniform block named \'%s\'", name != NULL ? name : "null");');
+    this.line('as_throw(ArgumentError_new(msg, 2008));');
+    this.indent--;
+    this.line('}');
+    this.line('for (int stage = 0; stage < 2; stage++) {');
+    this.indent++;
+    this.line('if (bslot[stage] < 0) continue;');
+    this.line('if (bbytes[stage] <= 0) {');
+    this.indent++;
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.setUniformBlock: block \'%s\' was reflected without a size; refusing to guess its layout", name != NULL ? name : "null");');
+    this.line('as_throw(Error_new(msg, 0));');
+    this.indent--;
+    this.line('}');
+    this.line('if (data->length < bbytes[stage]) {');
+    this.indent++;
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.setUniformBlock: block \'%s\' is %d bytes but only %d were supplied", name != NULL ? name : "null", bbytes[stage], data->length);');
+    this.line('as_throw(ArgumentError_new(msg, 2004));');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
+    this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
+    this.line('for (int stage = 0; stage < 2; stage++) {');
+    this.indent++;
+    this.line('if (bslot[stage] < 0) continue;');
+    this.line('char err[256]; err[0] = 0;');
+    this.line('if (!as_s3d_native_block(self->context->gpu, stage, bslot[stage], data->data, bbytes[stage], err, (int)sizeof(err))) {');
+    this.indent++;
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.setUniformBlock(\'%s\'): %s", name != NULL ? name : "null", err[0] != 0 ? err : "the backend refused the upload");');
+    this.line('as_throw(Error_new(msg, 0));');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
     this.indent--;
     this.line('}');
     this.line('void Context3DNative_bindTexture(void* _this, NativeProgram3D* p, char* name, TextureBase* tex) {');

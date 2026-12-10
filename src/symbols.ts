@@ -8394,6 +8394,10 @@ export class SymbolTable {
           ['setUniformFloats', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('values', 'Vector.<Number>')])],
           ['setUniformInts', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('values', 'Vector.<int>')])],
           ['setUniformMatrix4', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('m', 'Vector.<Number>')])],
+          // A uniform BLOCK, uploaded as the author's own std140 bytes. It is a
+          // ByteArray rather than a Vector.<Number> because a block may hold ints,
+          // uints and packed members: the host must not repack them into floats.
+          ['setUniformBlock', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('data', 'ByteArray')])],
           ['bindTexture', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('texture', 'TextureBase')])],
           ['drawTriangles', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('indexBuffer', 'IndexBuffer3D'), p('firstIndex', 'int', { kind: 'Num', value: 0, isInt: true }), p('numTriangles', 'int', { kind: 'Num', value: -1, isInt: true })])],
           ['createTexture', im({ kind: 'object', className: 'Texture' }, [p('width', 'int'), p('height', 'int'), p('format', 'String'), p('renderable', 'Boolean', { kind: 'Bool', value: true }), p('mipmapped', 'Boolean', { kind: 'Bool', value: false })])],

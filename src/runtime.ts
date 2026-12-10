@@ -21053,6 +21053,9 @@ extern void* s3d_get_render_target(void* ctx);
 #define ASC_SHADER_KIND_UNIFORM 1
 #define ASC_SHADER_KIND_TEXTURE 2
 #define ASC_SHADER_KIND_ATTRIBUTE 3
+// A std140 uniform block: uploaded as raw BYTES at its slot
+// (Context3DNative.setUniformBlock), never through the float/int uniform path.
+#define ASC_SHADER_KIND_BLOCK 4
 // Scalar category of a uniform. A float uploaded into an int slot is read as a
 // BIT PATTERN (2.0f == 1073741824), so the host must know which one it has.
 #define ASC_SHADER_BASE_FLOAT 0
@@ -21610,7 +21613,19 @@ static inline int as_s3d_bind_video(void* ctx, int unit, int ns, void** gpuY, vo
 // native channel was enabled (temp: apps/shader-m30), because every other s3d_*
 // name in this file had its declaration and these were assumed to come along.
 extern int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* err, int errcap);
-extern void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats);
+// Returns 1 when the payload was staged, 0 with a message in the err buffer when the
+// backend refuses it (slot outside that stage's range, payload larger than one slot
+// stages). It used to be void with a silent return, which is how a seventeenth uniform
+// -- or a vertex-stage uniform that Metal numbered into the vertex-stream range -- ended
+// up reading 0 / reading a vertex stream with no error anywhere.
+extern int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,
+                              char* err, int errcap);
+// A uniform BLOCK (layout(std140) uniform Block { ... }) is uploaded as raw bytes at
+// the slot the cross-compiler gave it. Returns 1 when the bytes were staged, 0 with a
+// message in err when the backend refuses (unknown slot, D3D's missing constant-buffer
+// path, ...). The payload is copied, so the caller may free the ByteArray afterwards.
+extern int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes,
+                            char* err, int errcap);
 extern void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex);
 extern void s3d_native_set_sampler_state(void* ctx, int stage, int unit, int filter, int wrap, int mip);
 extern void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth);
@@ -21637,11 +21652,15 @@ static inline int as_s3d_native_use(void* ctx, const char* vs, const char* fs, i
     return 0;
 #endif
 }
-static inline void as_s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats) {
+static inline int as_s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,
+                                        char* err, int errcap) {
 #ifdef ASC_RENDER_STAGE3D
-    s3d_native_uniform(ctx, stage, slot, f, nfloats);
+    return s3d_native_uniform(ctx, stage, slot, f, nfloats, err, errcap);
 #else
+    // No GPU backend in this build: report, never pretend the uniform was staged.
     (void)ctx; (void)stage; (void)slot; (void)f; (void)nfloats;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
 #endif
 }
 // Reflected name->slot table for the live program (see the declaration above for
@@ -21656,6 +21675,16 @@ static inline void as_s3d_native_layout(void* ctx, const char* const* names, con
 #else
     (void)ctx; (void)names; (void)kinds; (void)stages; (void)slots; (void)base_types;
     (void)components; (void)sizes; (void)count;
+#endif
+}
+static inline int as_s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes,
+                                       char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_native_block(ctx, stage, slot, bytes, nbytes, err, errcap);
+#else
+    (void)ctx; (void)stage; (void)slot; (void)bytes; (void)nbytes;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "Context3DNative.setUniformBlock: this build has no Stage3D backend");
+    return 0;
 #endif
 }
 static inline void as_s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {

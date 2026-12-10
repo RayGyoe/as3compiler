@@ -172,6 +172,20 @@ struct S3DNativeTarget {
 // AGAL limit on texture *registers*, and a translated GLSL ES 3.00 program is not
 // written in AGAL. GLES3 guarantees 16 per stage, which is the real ceiling here.
 #define S3D_MAX_NATIVE_TEX 16
+// Uniform blocks per stage. Each gets its own GL buffer and its own UBO binding point
+// (stage*S3D_MAX_NATIVE_BLOCK + slot), because GL's binding points are one namespace
+// shared by both stages -- the same trap the sampler units above are laid out around.
+#define S3D_MAX_NATIVE_BLOCK 8
+// Loose uniforms a native program may declare in one stage, and the payload one of
+// them may carry. GL addresses uniforms by NAME (s3d_native_layout resolves each
+// reflected slot to a glGetUniformLocation), so unlike Metal there is no argument
+// table to share with the vertex streams -- the ceiling here is ours, and it is
+// ENFORCED rather than clamped: s3d_native_uniform returns 0 with a message and the
+// AS3 layer turns that into an exception. Both numbers used to be 16 / 64 bytes with
+// a silent `return`, which is how a program with a seventeenth uniform ended up
+// reading 0 with glError == 0.
+#define S3D_MAX_NATIVE_UNIFORM 32
+#define S3D_MAX_NATIVE_PAYLOAD 256   // bytes; 64 floats = mat4[4] / vec4[16]
 
 // Registry entry for a texture object's GL target. A cube map can only ever be
 // bound to GL_TEXTURE_CUBE_MAP (and its sampler parameters live on that target),
@@ -322,12 +336,12 @@ struct S3DContext {
   // native program is live the constant-register model is off for this context.
   int nativeMode;
   int nativeNColor;                       // colour attachments the live program writes
-  unsigned char nativeUniform[2][16][64]; // staged floats, by stage and reflected slot
-  unsigned char nativeUniformSet[2][16];
-  int nativeLoc[2][16];                   // glGetUniformLocation per (stage, slot)
-  int nativeBase[2][16];                  // ASC_SHADER_BASE_* of that uniform
-  int nativeComps[2][16];                 // scalars per element (1..4, 4/9/16 for mats)
-  int nativeSize[2][16];                  // array element count (1 for a plain uniform)
+  unsigned char nativeUniform[2][S3D_MAX_NATIVE_UNIFORM][S3D_MAX_NATIVE_PAYLOAD]; // staged floats, by stage and reflected slot
+  unsigned char nativeUniformSet[2][S3D_MAX_NATIVE_UNIFORM];
+  int nativeLoc[2][S3D_MAX_NATIVE_UNIFORM];   // glGetUniformLocation per (stage, slot)
+  int nativeBase[2][S3D_MAX_NATIVE_UNIFORM];  // ASC_SHADER_BASE_* of that uniform
+  int nativeComps[2][S3D_MAX_NATIVE_UNIFORM]; // scalars per element (1..4, 4/9/16 for mats)
+  int nativeSize[2][S3D_MAX_NATIVE_UNIFORM];  // array element count (1 for a plain uniform)
   int nativeUnit[2][S3D_MAX_NATIVE_TEX];  // sampler (stage, slot) -> GL texture unit
   GLuint nativeTex[2][S3D_MAX_NATIVE_TEX];   // texture bound at that sampler
   int nativeSampler[2][S3D_MAX_NATIVE_TEX][3];  // filter, wrap, mip per (stage, slot)
@@ -337,6 +351,11 @@ struct S3DContext {
   // the previous program's texture on it: an unbound sampler then samples black, which is
   // the loud failure, instead of silently sampling a plausible-looking wrong texture.
   unsigned char nativeTexTable[2][S3D_MAX_NATIVE_TEX];
+  // Uniform blocks: a GL buffer per (stage, slot), bound to the UBO binding point
+  // stage*S3D_MAX_NATIVE_BLOCK + slot by s3d_native_layout. GL binding points are a
+  // context-wide namespace (like texture units), so the two stages must not collide.
+  GLuint nativeBlockBuf[2][S3D_MAX_NATIVE_BLOCK];
+  int nativeBlockIndex[2][S3D_MAX_NATIVE_BLOCK];  // glGetUniformBlockIndex, -1 = not declared
   S3DNativeTarget nativeTargets[S3D_MAX_NATIVE_TARGETS];
   S3DNativeTarget* nativeTarget;          // NULL = draw to the back buffer
   GLuint nativeLayoutProg;                // program the layout table was resolved for
@@ -570,7 +589,7 @@ void* s3d_create(int width, int height) {
   c->colorMaskR = c->colorMaskG = c->colorMaskB = c->colorMaskA = 1;
   c->nativeLoc[0][0] = c->nativeLoc[1][0] = -1;
   for (int s = 0; s < 2; s++)
-    for (int i = 0; i < 16; i++) { c->nativeLoc[s][i] = -1; c->nativeBase[s][i] = 0; c->nativeComps[s][i] = 1; }
+    for (int i = 0; i < S3D_MAX_NATIVE_UNIFORM; i++) { c->nativeLoc[s][i] = -1; c->nativeBase[s][i] = 0; c->nativeComps[s][i] = 1; }
   for (int s = 0; s < 2; s++)
     for (int i = 0; i < S3D_MAX_NATIVE_TEX; i++) c->nativeUnit[s][i] = (s == 0) ? (8 + i) : i;
   c->nativeLayoutProg = 0;
@@ -987,10 +1006,16 @@ static int s3d_glsl_ncolor(const char* src) {
 // Bind the render override. tex == NULL restores the back buffer. (The Metal glue
 // also checks for missing render-target usage; GL has no such flag, and the same
 // texture is always created through s3d_create_render_texture.)
+//
+// The forward declaration has to come BEFORE the wrapper: this file is compiled as
+// C++ for the wasm target, and the MRT stage (v0.4.454) landed the declaration after
+// the first call, so every `--target wasm` build died on "use of undeclared
+// identifier 's3d_set_render_target_at'" while the native arms kept building (their
+// glue files declare the seam in a header).
+void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex);
 void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
   s3d_set_render_target_at(ctx, tex, enableDepthAndStencil, 0);
 }
-void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex);
 
 // MRT（阶段四百五十四）：slot 表 + 组合 FBO。slot0 缺失而高 slot 活跃是未定标
 // 边界：降级为 backbuffer（与 D3D 同口径，不静默画错）。
@@ -1468,6 +1493,54 @@ static int s3d_declares_uniform(const char* src, const char* name) {
   return 0;
 }
 
+// Uniform BLOCKS are not in GL_ACTIVE_UNIFORMS -- GLES3 keeps its own enum for them --
+// so they are walked separately. Their slot numbering is per (kind, stage) too, but on
+// this backend a block's slot means a UBO BINDING POINT, not a [[buffer(N)]] index:
+// the layout pass reserves stage*S3D_MAX_NATIVE_BLOCK + slot and s3d_native_block
+// uploads into exactly that point.
+static int s3d_reflect_blocks(GLuint prog, const char* vs, const char* fs,
+                              asc_shader_binding** buf, int* n, int* cap) {
+  GLint count = 0;
+  glGetProgramiv(prog, GL_ACTIVE_UNIFORM_BLOCKS, &count);
+  int nextSlot[2] = { 0, 0 };
+  for (GLint i = 0; i < count; i++) {
+    char name[256];
+    GLsizei len = 0;
+    name[0] = '\0';
+    glGetActiveUniformBlockName(prog, (GLuint)i, (GLsizei)sizeof(name), &len, name);
+    if (len <= 0 || name[0] == '\0') continue;
+    GLint bytes = 0;
+    glGetActiveUniformBlockiv(prog, (GLuint)i, GL_UNIFORM_BLOCK_DATA_SIZE, &bytes);
+    int in_vs = s3d_declares_uniform(vs, name);
+    int in_fs = s3d_declares_uniform(fs, name);
+    if (!in_vs && !in_fs) in_fs = 1;
+    for (int stage = 0; stage < 2; stage++) {
+      if (stage == 0 && !in_vs) continue;
+      if (stage == 1 && !in_fs) continue;
+      if (*n >= *cap) {
+        int ncap = (*cap) * 2;
+        asc_shader_binding* nb = (asc_shader_binding*)realloc(*buf, (size_t)ncap * sizeof **buf);
+        if (nb == NULL) return 0;
+        *buf = nb;
+        *cap = ncap;
+      }
+      asc_shader_binding* b = &(*buf)[(*n)++];
+      memset(b, 0, sizeof *b);
+      b->name = strdup(name);
+      b->kind = ASC_SHADER_KIND_BLOCK;
+      b->binding = nextSlot[stage]++;
+      b->stage = stage;
+      // size = BYTES for a block (see ASC_SHADER_KIND_BLOCK). A driver that cannot
+      // size it leaves 0 and the AS3 layer then refuses the upload rather than
+      // guessing a layout.
+      b->size = bytes > 0 ? (int)bytes : 0;
+      b->components = 1;
+      b->base_type = ASC_SHADER_BASE_FLOAT;
+    }
+  }
+  return 1;
+}
+
 // Fill the reflection table from the linked PROGRAM. One entry per stage that declares
 // the uniform (two when both do, which is how Metal reports it too -- the AS3 side keys
 // setUniform on (stage, slot)).
@@ -1581,6 +1654,7 @@ int s3d_native_reflect(void* ctx, const char* vs, const char* fs, asc_shader_pro
   // Reflection is program-level (see s3d_declares_uniform for why), so it happens here,
   // after the link, with both sources at hand to attribute each uniform to its stage.
   s3d_reflect_uniforms(prog, v3, f3, &bindings, &n, &cap);
+  s3d_reflect_blocks(prog, v3, f3, &bindings, &n, &cap);
   // Attributes need the linked program (glGetAttribLocation takes one). Their
   // `binding` is the vertex location, which is exactly the vertex-stream index the
   // draw binds -- that is the contract a native vertex shader signs by declaring
@@ -1654,6 +1728,15 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   if (ncolor > 4) ncolor = 4;
   // The staged uniforms belong to the program that was current, not to this one.
   memset(c->nativeUniformSet, 0, sizeof c->nativeUniformSet);
+  // Blocks too: a stale buffer left on binding point N would be read by a DIFFERENT
+  // program whose block N is something else entirely.
+  for (int s = 0; s < 2; s++) {
+    for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) {
+      if (c->nativeBlockBuf[s][i] != 0) glDeleteBuffers(1, &c->nativeBlockBuf[s][i]);
+      c->nativeBlockBuf[s][i] = 0;
+      c->nativeBlockIndex[s][i] = -1;
+    }
+  }
   c->nativeMode = 1;
   c->nativeNColor = ncolor;
   // The same submit path as Metal: `vs` is the translated text the caller owns and one
@@ -1666,14 +1749,86 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   return 1;
 }
 
-void s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats) {
-  if (ctx == NULL || f == NULL || nfloats <= 0) return;
+int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,
+                       char* err, int errcap) {
+  if (ctx == NULL || f == NULL || nfloats <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native uniform: no context, no payload, or an empty payload");
+    return 0;
+  }
   S3DContext* c = (S3DContext*)ctx;
-  if (stage < 0 || stage > 1 || slot < 0 || slot > 15) return;
+  if (stage != 0 && stage != 1) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native uniform: stage %d is neither 0 (vertex) nor 1 (fragment)", stage);
+    return 0;
+  }
+  if (slot < 0 || slot >= S3D_MAX_NATIVE_UNIFORM) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform slot %d is outside this seam's 0..%d range (GL addresses uniforms by "
+               "name, so this is our own table size, not a GL limit)",
+               slot, S3D_MAX_NATIVE_UNIFORM - 1);
+    }
+    return 0;
+  }
   int n = nfloats * 4;
-  if (n > 64) n = 64;   // the 64-byte per-slot payload ceiling of the whole channel
+  if (n > S3D_MAX_NATIVE_PAYLOAD) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap,
+               "native uniform slot %d needs %d bytes (%d floats) but one slot stages at most %d "
+               "(%d floats); split the array or use a uniform block",
+               slot, n, nfloats, S3D_MAX_NATIVE_PAYLOAD, S3D_MAX_NATIVE_PAYLOAD / 4);
+    }
+    return 0;
+  }
   memcpy(c->nativeUniform[stage][slot], f, (size_t)n);
   c->nativeUniformSet[stage][slot] = 1;
+  return 1;
+}
+
+// A uniform block arrives as raw std140 bytes and is uploaded into a context-owned GL
+// buffer, then bound to the UBO binding point s3d_native_layout reserved for it. The
+// tail is zero-padded up to a 16-byte multiple because the driver's own block size can
+// exceed the cross-compiler's declared size (std140 pads a trailing scalar), and
+// reading past the payload must see zeros, not heap garbage.
+int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+  if (ctx == NULL || bytes == NULL || nbytes <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block: no context, no payload, or an empty payload");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (stage != 0 && stage != 1) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block: stage %d is neither 0 (vertex) nor 1 (fragment)", stage);
+    return 0;
+  }
+  if (slot < 0 || slot >= S3D_MAX_NATIVE_BLOCK) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block slot %d is outside this seam's 0..%d table", slot, S3D_MAX_NATIVE_BLOCK - 1);
+    return 0;
+  }
+  int len = (nbytes + 15) & ~15;
+  void* padded = calloc((size_t)len, 1);
+  if (padded == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block slot %d: out of memory staging %d bytes", slot, len);
+    return 0;
+  }
+  memcpy(padded, bytes, (size_t)nbytes);
+  GLuint buf = c->nativeBlockBuf[stage][slot];
+  if (buf == 0) {
+    glGenBuffers(1, &buf);
+    if (buf == 0) {
+      free(padded);
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block slot %d: glGenBuffers failed", slot);
+      return 0;
+    }
+    c->nativeBlockBuf[stage][slot] = buf;
+  }
+  GLint prev = 0;
+  glGetIntegerv(GL_UNIFORM_BUFFER_BINDING, &prev);
+  glBindBuffer(GL_UNIFORM_BUFFER, buf);
+  glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)len, padded, GL_DYNAMIC_DRAW);
+  glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)(stage * S3D_MAX_NATIVE_BLOCK + slot), buf);
+  glBindBuffer(GL_UNIFORM_BUFFER, (GLuint)prev);
+  free(padded);
+  sk_gr_reset_context();
+  return 1;
 }
 
 void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {
@@ -1744,8 +1899,9 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds, co
     }
   }
   for (int s = 0; s < 2; s++) {
-    for (int i = 0; i < 16; i++) { c->nativeLoc[s][i] = -1; c->nativeComps[s][i] = 1; c->nativeSize[s][i] = 1; }
+    for (int i = 0; i < S3D_MAX_NATIVE_UNIFORM; i++) { c->nativeLoc[s][i] = -1; c->nativeComps[s][i] = 1; c->nativeSize[s][i] = 1; }
     memset(c->nativeTexTable[s], 0, sizeof c->nativeTexTable[s]);
+    for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) c->nativeBlockIndex[s][i] = -1;
   }
   for (int i = 0; i < count; i++) {
     if (names[i] == NULL || names[i][0] == '\0') continue;
@@ -1767,7 +1923,44 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds, co
       if (sloc >= 0) glUniform1i(sloc, unit);
       continue;
     }
-    if (slot > 15) continue;
+    if (kinds[i] == ASC_SHADER_KIND_BLOCK) {
+      // A uniform block is a BUFFER bound to a UBO binding point, not a glUniform*
+      // target: the block index comes from the name and the point from (stage, slot),
+      // and the bytes arrive later through s3d_native_block.
+      if (slot >= S3D_MAX_NATIVE_BLOCK) {
+        static int warnedBlock = 0;
+        if (!warnedBlock) {
+          fprintf(stderr, "stage3d_webgl: native block '%s' has reflected slot %d, outside this seam's 0..%d table; it is never uploaded\n",
+                  names[i], slot, S3D_MAX_NATIVE_BLOCK - 1);
+          warnedBlock = 1;
+        }
+        continue;
+      }
+      GLuint bi = glGetUniformBlockIndex(c->prog, names[i]);
+      if (bi == GL_INVALID_INDEX) {
+        static int warnedMissing = 0;
+        if (!warnedMissing) {
+          fprintf(stderr, "stage3d_webgl: native block '%s' is not a uniform block of the linked program (optimized out or renamed)\n", names[i]);
+          warnedMissing = 1;
+        }
+        continue;
+      }
+      c->nativeBlockIndex[stage][slot] = (int)bi;
+      glUniformBlockBinding(c->prog, bi, (GLuint)(stage * S3D_MAX_NATIVE_BLOCK + slot));
+      continue;
+    }
+    if (slot < 0 || slot >= S3D_MAX_NATIVE_UNIFORM) {
+      // A reflected slot this seam cannot hold is reported once. Silently skipping it
+      // is how "the uniform is always 0" starts (it was `slot > 15` -> continue).
+      static int warned = 0;
+      if (!warned) {
+        fprintf(stderr, "stage3d_webgl: native uniform '%s' has reflected slot %d, outside this "
+                        "seam's 0..%d table; it is never uploaded\n",
+                names[i], slot, S3D_MAX_NATIVE_UNIFORM - 1);
+        warned = 1;
+      }
+      continue;
+    }
     GLint loc = glGetUniformLocation(c->prog, names[i]);
     c->nativeLoc[stage][slot] = loc;
     c->nativeBase[stage][slot] = base_types[i];
@@ -1786,7 +1979,7 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds, co
 // uniforms through the *iv entry points (the payload carries int bits, not floats).
 static void s3d_apply_native_uniforms(S3DContext* c) {
   for (int stage = 0; stage < 2; stage++) {
-    for (int slot = 0; slot < 16; slot++) {
+    for (int slot = 0; slot < S3D_MAX_NATIVE_UNIFORM; slot++) {
       if (!c->nativeUniformSet[stage][slot]) continue;
       int loc = c->nativeLoc[stage][slot];
       if (loc < 0) continue;   // optimized out by the driver: same as Metal's unused buffer
