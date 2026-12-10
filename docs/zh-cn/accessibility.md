@@ -1,14 +1,19 @@
 # 无障碍（`flash.accessibility`）
 
-> **状态横幅（2026-12-06，阶段四百七十三，v0.4.455 → v0.4.456）**：`flash.accessibility` 的
+> **状态横幅（2026-12-06 阶段四百七十三，v0.4.455 → v0.4.456；同日阶段四百七十四，v0.4.456 → v0.4.457）**：`flash.accessibility` 的
 > **AS3 API 面已全量落地**——`Accessibility`（final、纯静态）、`AccessibilityProperties`（6 个公共字段）、
 > `AccessibilityImplementation`（`stub`/`errno` + 12 个可覆盖方法）、`ISearchableText`、
 > `ISimpleTextSelection`，以及 AIR 声明在显示类上的两个挂点
 > （`DisplayObject.accessibilityProperties`、`InteractiveObject.accessibilityImplementation`）。
-> **平台桥接仍未实现**：Windows UIA / macOS NSAccessibility 是独立的后续工作，因此
-> `Accessibility.active` 恒为 `false`、两个静态方法**不回调任何** `AccessibilityImplementation`
-> （这正是 adl 在无读屏器时的实测行为），而 `Capabilities.hasAccessibility` 如实答 `false`
-> （AIR 桌面端答 `true`）——**不谎报能力**（AGENTS.md §1.5）。
+> **平台桥：Windows 已有，macOS 仍无。** 阶段四百七十四补上了 **Windows MSAA `IAccessible` 桥**
+> （`vendor/a11y_win.cc` + `vendor/a11y_ops.h`，`ASC_USE_A11Y=1` **只在 Windows native desktop** 定义，
+> 详见 §4）：`Accessibility.active` 读 `sk_a11y_is_active()`（首次 `WM_GETOBJECT` 之后为 `true`）、
+> `sendEvent` 走 `NotifyWinEvent`、`updateProperties` 发 `EVENT_OBJECT_NAMECHANGE`、
+> `Capabilities.hasAccessibility` 问 `as_cap_has_accessibility()`（桥链接时 `true`）。
+> **macOS `NSAccessibility` 仍未实现**：darwin 构建不链接桥，因此 `Accessibility.active` 恒为 `false`、
+> 两个静态方法**不回调任何** `AccessibilityImplementation`（这正是 adl 在无读屏器时的实测行为），
+> 而 `Capabilities.hasAccessibility` 如实答 `false`（AIR 桌面端答 `true`）——**不谎报能力**（AGENTS.md §1.5）。
+> 非 native / 非 Windows（wasm、web、纯 C）同样没有桥。
 >
 > 验收：`examples/accessibility.as`（63 条断言，end-to-end 跑真实生成物）+
 > `test/unit/accessibility.ts`（生成 C 级结构钉 + 两条负例）。所有语义口径均以

@@ -1,16 +1,23 @@
 # Accessibility (`flash.accessibility`)
 
-> **Status banner (2026-12-06, stage 473, v0.4.455 → v0.4.456)**: the **AS3 API surface** of
+> **Status banner (2026-12-06 stage 473, v0.4.455 → v0.4.456; same day stage 474, v0.4.456 → v0.4.457)**: the **AS3 API surface** of
 > `flash.accessibility` is implemented in full — `Accessibility` (final, static-only),
 > `AccessibilityProperties` (six public fields), `AccessibilityImplementation` (`stub`/`errno`
 > plus the twelve overridable methods), `ISearchableText`, `ISimpleTextSelection`, and the two
 > hooks AIR declares on the display classes (`DisplayObject.accessibilityProperties`,
 > `InteractiveObject.accessibilityImplementation`).
-> **The platform bridge is still missing**: Windows UIA / macOS NSAccessibility are separate
-> follow-up work, so `Accessibility.active` is always `false`, neither static method calls back
-> into any `AccessibilityImplementation` (exactly what adl does with no screen reader attached),
-> and `Capabilities.hasAccessibility` honestly answers `false` (AIR desktop answers `true`) —
-> **no capability is simulated** (AGENTS.md §1.5).
+> **Platform bridge: Windows has one, macOS still does not.** Stage 474 added the **Windows MSAA
+> `IAccessible` bridge** (`vendor/a11y_win.cc` + `vendor/a11y_ops.h`; `ASC_USE_A11Y=1` is defined
+> **only for a Windows native desktop build**, see §4): `Accessibility.active` reads
+> `sk_a11y_is_active()` (`true` after the first `WM_GETOBJECT`), `sendEvent` goes through
+> `NotifyWinEvent`, `updateProperties` raises `EVENT_OBJECT_NAMECHANGE`, and
+> `Capabilities.hasAccessibility` asks `as_cap_has_accessibility()` (`true` when the bridge is linked).
+> **macOS `NSAccessibility` is still unimplemented**: a darwin build links no bridge, so
+> `Accessibility.active` is always `false`, neither static method calls back into any
+> `AccessibilityImplementation` (exactly what adl does with no screen reader attached), and
+> `Capabilities.hasAccessibility` honestly answers `false` (AIR desktop answers `true`) —
+> **no capability is simulated** (AGENTS.md §1.5). Non-native / non-Windows targets (wasm, web,
+> plain C) have no bridge either.
 >
 > Acceptance: `examples/accessibility.as` (63 assertions, end-to-end against the real output) plus
 > `test/unit/accessibility.ts` (generated-C structural pins and two negative cases). Every

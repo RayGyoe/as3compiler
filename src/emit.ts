@@ -16251,10 +16251,11 @@ this.line('AS_bake_pend_n = 0;');
     // (measured, temp/accprobe/adl/Probe6.as K). The `$` in the message is AIR's
     // own spelling for a class with no instantiable constructor.
     this.line('Accessibility* Accessibility_new(void) { as_throw(ArgumentError_new((char*)"Error #2012: Accessibility$ class cannot be instantiated.", 2012)); return NULL; }');
-    // `active` reports whether a screen reader is attached. This build has no
-    // platform bridge (Windows UIA / macOS NSAccessibility are open items), so the
-    // honest answer is false -- the same value adl gives on a host with no screen
-    // reader (Probe4 K, Probe6 §4).
+    // `active` reports whether a screen reader is attached. A Windows native desktop
+    // build links the MSAA bridge (stage 474, vendor/a11y_win.cc) and answers
+    // sk_a11y_is_active(); every other host has no bridge -- macOS NSAccessibility
+    // is still open -- so the honest answer there is false, the same value adl
+    // gives on a host with no screen reader (Probe4 K, Probe6 §4).
     this.line('bool Accessibility_get_active_static(void* _this) { (void)_this;');
     this.line('#ifdef ASC_USE_A11Y');
     this.line('    return sk_a11y_is_active() != 0;');
@@ -44833,10 +44834,11 @@ void FileStream_writeObject(void* _this, as_value v) {
       case 'hasAudio': return { code: 'true', type: { kind: 'bool' } };
       // hasAccessibility: AIR desktop answers TRUE (measured on adl 51.4.1,
       // temp/accprobe/adl/Probe10.as) because the runtime can talk to a screen
-      // reader; `Accessibility.active` is what reports an ATTACHED one. This build
-      // has no platform bridge (Windows UIA / macOS NSAccessibility are open
-      // items), so the honest answer is false: reporting true would tell a caller
-      // to expect callbacks that never come (AGENTS.md §1.5 -- report a missing
+      // reader; `Accessibility.active` is what reports an ATTACHED one. A Windows
+      // native desktop build links the MSAA bridge (stage 474) and answers true;
+      // every other host has no bridge (macOS NSAccessibility is still open), so
+      // the honest answer there is false: reporting true would tell a caller to
+      // expect callbacks that never come (AGENTS.md §1.5 -- report a missing
       // capability, never simulate it).
       case 'hasAccessibility': return { code: 'as_cap_has_accessibility()', type: { kind: 'bool' } };
       default:

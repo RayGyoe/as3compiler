@@ -3875,9 +3875,9 @@ export class SymbolTable {
     // `updateProperties`) but it IS in playerglobal and adl runs it: three required
     // arguments plus an optional fourth Boolean, and a null `source` is TypeError
     // #2007. With no screen reader attached neither static method calls back into
-    // any AccessibilityImplementation (0 callbacks measured), which is also what
-    // this build answers -- the platform bridge (Windows UIA / macOS
-    // NSAccessibility) is a separate, still-open item.
+    // any AccessibilityImplementation (0 callbacks measured). A Windows native
+    // desktop build forwards both to the MSAA bridge (stage 474); macOS
+    // NSAccessibility is a separate, still-open item.
     {
       const accStatic = (ret: CType, params: Param[]): MethodInfo => ({ returnType: ret, params, owner: 'Accessibility', visibility: 'public', isStatic: true, isFinal: false, isGetter: false, isSetter: false });
       this.classMap.set('Accessibility', {
