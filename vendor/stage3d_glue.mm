@@ -175,6 +175,12 @@ typedef struct {
   // native program can name RGBA32F, R32F, R16F... so the format has to join the
   // key on its own (MTLPixelFormat is small, +1000 keeps it clear of the AGAL ids).
   unsigned int fmtKey;
+  // Attachments 1..7 of a native program. fmtKey only carries attachment 0, yet
+  // s3d_make_pso bakes EVERY attachment's format into the pipeline, so two target
+  // sets differing only above attachment 0 would otherwise share one pipeline and
+  // Metal would refuse the pass. Explicit slots rather than a hash: a collision
+  // here is a silently wrong pipeline, not a cache miss.
+  unsigned int fmtRest[7];
   int ncolor;               // number of colour attachments the pipeline declares
   id<MTLRenderPipelineState> pso;
   unsigned long stamp;
@@ -388,7 +394,9 @@ struct S3DContext {
   // buffer(0) would collide), uniforms come from nativeUniform, and the pass may
   // have more than one colour attachment.
   int nativeMode;
-  int nativeNColor;                // colour attachments the live native program writes
+  int compilingNative;          // one-shot: the next s3d_compile is the native path's
+  int nativeNColor;                // colour attachments the live native target set has bound
+  int nativeProgNColor;            // colour attachments the live native program writes
   // A native program's pipeline can only be built once its vertex streams are
   // known, and a program is USED (s3d_native_use) long before the first draw binds
   // them: the engine sets the program, then setVertexBufferAt, then draws. Building
@@ -397,8 +405,8 @@ struct S3DContext {
   // (apps/shader-m30). AGAL never hit this because its pipeline is built lazily on
   // the first draw; native mode now defers the same way.
   int nativePsoPending;
-  int nativeColorFmt[4];           // MTLPixelFormat of each (0 = BGRA8Unorm)
-  id<MTLTexture> nativeColor[4];   // explicit attachments; [0] nil = normal target
+  int nativeColorFmt[8];           // MTLPixelFormat of each (0 = BGRA8Unorm)
+  id<MTLTexture> nativeColor[8];   // explicit attachments; [0] nil = normal target
   id<MTLTexture> nativeDepth;      // explicit depth attachment, nil = the usual one
   unsigned char nativeUniform[2][S3D_MAX_NATIVE_UNIFORM][S3D_MAX_NATIVE_PAYLOAD];  // by stage, by binding slot
   unsigned char nativeUniformSet[2][S3D_MAX_NATIVE_UNIFORM];
@@ -701,7 +709,7 @@ static int s3d_pass_samples(S3DContext* c) {
     S3DRttMsaa* s0 = s3d_msaa_find(c, c->nativeColor[0]);
     if (s0 == NULL) return 1;
     const int n = s0->samples;
-    for (int i = 1; i < c->nativeNColor && i < 4; i++) {
+    for (int i = 1; i < c->nativeNColor && i < 8; i++) {
       S3DRttMsaa* si = s3d_msaa_find(c, c->nativeColor[i]);
       if (si == NULL || si->samples != n) return 1;
     }
@@ -1647,7 +1655,7 @@ static id<MTLRenderPipelineState> s3d_make_pso(S3DContext* c, const char* blendS
   MTLPixelFormat fmt0 = isHalf ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
   if (c->nativeMode) {
     nc = c->nativeNColor > 0 ? c->nativeNColor : 1;
-    if (nc > 4) nc = 4;
+    if (nc > 8) nc = 8;
     if (c->nativeColorFmt[0] != 0) fmt0 = (MTLPixelFormat)c->nativeColorFmt[0];
   } else if (c->rtCount > 1) {
     // MRT（AGAL 路）：附件数与逐 slot 格式同 native 路一样烘进 PSO。
@@ -1774,9 +1782,12 @@ static void s3d_select_pso(S3DContext* c) {
   // the pipeline's. AGAL only ever had two formats, so it keeps the cheap key.
   unsigned int fmtKey = isHalf ? 4u : 0u;
   int ncolor = 1;
+  unsigned int fmtRest[7];
+  for (int k = 0; k < 7; k++) fmtRest[k] = 0;
   if (c->nativeMode) {
     fmtKey = 1000u + (unsigned int)(c->nativeColorFmt[0] != 0 ? c->nativeColorFmt[0] : (int)MTLPixelFormatBGRA8Unorm);
-    ncolor = c->nativeNColor > 0 ? (c->nativeNColor > 4 ? 4 : c->nativeNColor) : 1;
+    ncolor = c->nativeNColor > 0 ? (c->nativeNColor > 8 ? 8 : c->nativeNColor) : 1;
+    for (int k = 1; k < 8; k++) fmtRest[k - 1] = (unsigned int)c->nativeColorFmt[k];
   } else if (c->rtCount > 1) {
     // MRT：附件数 + 逐 slot 半浮点位图进变体键（AGAL slot 只有 BGRA8/RGBA16F）。
     ncolor = c->rtCount > 4 ? 4 : c->rtCount;
@@ -1789,6 +1800,11 @@ static void s3d_select_pso(S3DContext* c) {
     if (strcmp(c->bvars[i].sf, sf) == 0 && strcmp(c->bvars[i].df, df) == 0 &&
         c->bvars[i].writeMask == wm && c->bvars[i].samples == samples &&
         c->bvars[i].fmtKey == fmtKey && c->bvars[i].ncolor == ncolor) {
+      int sameRest = 1;
+      for (int k = 0; k < 7; k++) {
+        if (c->bvars[i].fmtRest[k] != fmtRest[k]) { sameRest = 0; break; }
+      }
+      if (!sameRest) continue;
       c->bvars[i].stamp = ++c->bstamp;
       c->pso = c->bvars[i].pso;
       return;
@@ -1817,6 +1833,7 @@ static void s3d_select_pso(S3DContext* c) {
   c->bvars[idx].writeMask = wm;
   c->bvars[idx].samples = samples;
   c->bvars[idx].fmtKey = fmtKey;
+  for (int k = 0; k < 7; k++) c->bvars[idx].fmtRest[k] = fmtRest[k];
   c->bvars[idx].ncolor = ncolor;
   c->bvars[idx].pso = pso;
   c->bvars[idx].stamp = ++c->bstamp;
@@ -1925,7 +1942,7 @@ static int s3d_msl_ncolor(const char* src) {
   int n = 1;
   if (src == NULL) return n;
   for (const char* p = src; (p = strstr(p, "[[color(")) != NULL; p += 8) {
-    if (p[8] >= '0' && p[8] <= '3') { int k = p[8] - '0' + 1; if (k > n) n = k; }
+    if (p[8] >= '0' && p[8] <= '7') { int k = p[8] - '0' + 1; if (k > n) n = k; }
   }
   return n;
 }
@@ -1933,6 +1950,13 @@ static int s3d_msl_ncolor(const char* src) {
 int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_msl, char* errbuf, int errbuf_size) {
   if (ctx == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  // Any program switch leaves the other channel: the native uniform model (named
+  // uniforms) and the AGAL one (a 256-register file) are not interchangeable, and a
+  // draw that mixed them would read whatever the other channel last staged. The
+  // native path sets nativeMode BEFORE compiling because the seeded pipeline below
+  // reads it, so it says so through a one-shot flag.
+  if (!c->compilingNative) c->nativeMode = 0;
+  c->compilingNative = 0;
   asc_tr_compile++;
   // away3d alternates its two materials on every frame, so this entry point runs
   // on nearly every draw. A program whose source is already compiled is merely
@@ -2231,7 +2255,8 @@ int s3d_draw(void* ctx, int numTriangles) {
     c->bvars[0].samples = pendSamples;
     c->bvars[0].isHalf = s3d_target_is_half(c);
     c->bvars[0].fmtKey = 1000u + (unsigned int)(c->nativeColorFmt[0] != 0 ? c->nativeColorFmt[0] : (int)MTLPixelFormatBGRA8Unorm);
-    c->bvars[0].ncolor = c->nativeNColor > 0 ? (c->nativeNColor > 4 ? 4 : c->nativeNColor) : 1;
+    for (int k = 0; k < 7; k++) c->bvars[0].fmtRest[k] = (unsigned int)c->nativeColorFmt[k + 1];
+    c->bvars[0].ncolor = c->nativeNColor > 0 ? (c->nativeNColor > 8 ? 8 : c->nativeNColor) : 1;
     c->bvars[0].pso = pso;
     c->bvars[0].stamp = ++c->bstamp;
     c->nbvars = 1;
@@ -2295,6 +2320,18 @@ int s3d_draw(void* ctx, int numTriangles) {
   // AIR 实测（temp/mrtprobe/air）：活跃 slot 数超过程序输出数 ⇒ 整笔 draw 静默
   // 丢弃，clear 仍生效（先 settle pending clear 再退）。
   if (!c->nativeMode && c->rtCount > c->agalNColor) { s3d_apply_pending_clear(c); return 0; }
+  // Native channel, opposite direction: an output with no attachment behind it makes
+  // Metal refuse the whole pass, so name the mismatch instead of letting the draw
+  // vanish. Binding MORE targets than the program writes stays legal here -- each
+  // native attachment loads and stores on its own, so an unwritten slot keeps its
+  // contents (a G-buffer pass that fills only part of the set).
+  if (c->nativeMode && c->nativeProgNColor > c->nativeNColor) {
+    fprintf(stderr, "stage3d_glue: native program writes %d colour attachments but the "
+                    "target set binds %d; the draw is dropped\n",
+            c->nativeProgNColor, c->nativeNColor);
+    s3d_apply_pending_clear(c);
+    return 0;
+  }
   if (asc_s3d_dump()) {
     int ntex = 0; for (int i = 0; i < S3D_MAX_TEX; i++) if (c->samplerStateSet[S3D_STAGE_FS][i]) ntex++;
     fprintf(stderr, "S3DDRAW tris=%d streams=%d depth=(%s,w=%d) cull=%s blend=(%s,%s) cmask=%d%d%d%d samplers=%d\n",
@@ -2359,7 +2396,7 @@ int s3d_draw(void* ctx, int numTriangles) {
     // Every attachment renders into its own companion and accumulates there; the
     // resolve into the app's texture happens on first read (s3d_msaa_resolve_texture)
     // or at the frame boundary, never per draw.
-    for (int ai = 0; ai < c->nativeNColor && ai < 4; ai++) {
+    for (int ai = 0; ai < c->nativeNColor && ai < 8; ai++) {
       S3DRttMsaa* s = s3d_msaa_find(c, c->nativeColor[ai]);
       rp.colorAttachments[ai].texture = s->msaa;
       rp.colorAttachments[ai].storeAction = MTLStoreActionStore;
@@ -2367,7 +2404,7 @@ int s3d_draw(void* ctx, int numTriangles) {
       s->dirty = 1;
     }
   } else if (c->nativeMode && c->nativeNColor > 1) {
-    int nn = c->nativeNColor > 4 ? 4 : c->nativeNColor;
+    int nn = c->nativeNColor > 8 ? 8 : c->nativeNColor;
     for (int ai = 1; ai < nn; ai++) {
       rp.colorAttachments[ai].texture = c->nativeColor[ai];
       rp.colorAttachments[ai].loadAction = MTLLoadActionLoad;
@@ -2992,8 +3029,15 @@ void s3d_generate_mips(void* ctx, void* tex) {
 int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* err, int errcap) {
   if (ctx == NULL || vs == NULL || fs == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  if (ncolor > 8) {
+    // Refused, not clamped: a program that writes a ninth attachment would draw a
+    // picture missing an output the author believes it set (AGENTS.md 1.5).
+    const char* msg = "a native program may declare at most 8 colour attachments";
+    if (err && errcap > 0) snprintf(err, errcap, "stage3d_glue: %s (got %d)", msg, ncolor);
+    fprintf(stderr, "stage3d_glue: native program: %s (got %d)\n", msg, ncolor);
+    return 0;
+  }
   if (ncolor < 1) ncolor = 1;
-  if (ncolor > 4) ncolor = 4;
   // The uniform slots belong to the program that was current, not to this one.
   memset(c->nativeUniformSet, 0, sizeof(c->nativeUniformSet));
   // Same for blocks, and for a stronger reason: a stale block buffer left at
@@ -3007,7 +3051,8 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
     }
   }
   c->nativeMode = 1;
-  c->nativeNColor = ncolor;
+  c->compilingNative = 1;
+  c->nativeProgNColor = ncolor;
   // The program's identity for the compile cache is the translated vertex text the
   // caller owns: GC never moves it and one NativeProgram3D has exactly one.
   if (!s3d_compile(ctx, (void*)vs, vs, fs, err, errcap)) {
@@ -3159,13 +3204,19 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
 void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
   if (ctx == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 8; i++) {
     c->nativeColor[i] = (colors != NULL && i < ncolors) ? (id<MTLTexture>)colors[i] : nil;
     c->nativeColorFmt[i] = 0;
   }
   c->nativeDepth = (id<MTLTexture>)depth;
   int n = colors != NULL ? ncolors : 0;
-  if (n > 4) n = 4;
+  if (n > 8) {
+    // The AS3 side throws for this (setRenderTargets), so reaching here means a C
+    // caller bypassed it: say what was dropped rather than binding a shorter set.
+    fprintf(stderr, "stage3d_glue: native pass binds %d colour attachments; at most 8 "
+                    "are supported (the rest are not bound)\n", ncolors);
+    n = 8;
+  }
   c->nativeNColor = n > 0 ? n : 1;
   for (int i = 0; i < n; i++) {
     if (c->nativeColor[i] != nil) c->nativeColorFmt[i] = (int)c->nativeColor[i].pixelFormat;

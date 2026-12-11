@@ -161,7 +161,7 @@ struct S3DRtTex {
 struct S3DNativeTarget {
   int used;
   GLuint fbo;
-  GLuint colors[4];
+  GLuint colors[8];
   int ncolors;
   GLuint depth;
   int width, height;
@@ -335,7 +335,9 @@ struct S3DContext {
   // Context3DNative program is bound). `nativeMode` mirrors the Metal glue: once a
   // native program is live the constant-register model is off for this context.
   int nativeMode;
-  int nativeNColor;                       // colour attachments the live program writes
+  int compilingNative;          // one-shot: the next s3d_compile is the native path's
+  int nativeNColor;                       // colour attachments the live target set has bound
+  int nativeProgNColor;                   // colour attachments the live program writes
   unsigned char nativeUniform[2][S3D_MAX_NATIVE_UNIFORM][S3D_MAX_NATIVE_PAYLOAD]; // staged floats, by stage and reflected slot
   unsigned char nativeUniformSet[2][S3D_MAX_NATIVE_UNIFORM];
   int nativeLoc[2][S3D_MAX_NATIVE_UNIFORM];   // glGetUniformLocation per (stage, slot)
@@ -998,7 +1000,7 @@ static int s3d_glsl_ncolor(const char* src) {
   int n = 1;
   if (src == NULL) return n;
   for (const char* p = src; (p = strstr(p, "layout(location = ")) != NULL; p += 18) {
-    if (p[18] >= '0' && p[18] <= '3') { int k = p[18] - '0' + 1; if (k > n) n = k; }
+    if (p[18] >= '0' && p[18] <= '7') { int k = p[18] - '0' + 1; if (k > n) n = k; }
   }
   return n;
 }
@@ -1169,6 +1171,13 @@ static unsigned long long s3d_src_hash(const char* vs, const char* fs) {
 int s3d_compile(void* ctx, void* key, const char* vs_glsl, const char* fs_glsl, char* errbuf, int errbuf_size) {
   if (ctx == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  // Any program switch leaves the other channel: the native uniform model (named
+  // uniforms) and the AGAL one (a 256-register file) are not interchangeable, and a
+  // draw that mixed them would read whatever the other channel last staged. The
+  // native path sets nativeMode BEFORE compiling because the seeded pipeline below
+  // reads it, so it says so through a one-shot flag.
+  if (!c->compilingNative) c->nativeMode = 0;
+  c->compilingNative = 0;
   const unsigned long long srchash = s3d_src_hash(vs_glsl, fs_glsl);
   if (key != NULL) {
     int cached = -1;
@@ -1724,8 +1733,14 @@ const char* asc_shader_backend_info(void) {
 int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* err, int errcap) {
   if (ctx == NULL || vs == NULL || fs == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  if (ncolor > 8) {
+    // Refused, not clamped: see stage3d_glue.mm for the same rule.
+    const char* msg = "a native program may declare at most 8 colour attachments";
+    if (err && errcap > 0) snprintf(err, errcap, "stage3d_webgl: %s (got %d)", msg, ncolor);
+    fprintf(stderr, "stage3d_webgl: native program: %s (got %d)\n", msg, ncolor);
+    return 0;
+  }
   if (ncolor < 1) ncolor = 1;
-  if (ncolor > 4) ncolor = 4;
   // The staged uniforms belong to the program that was current, not to this one.
   memset(c->nativeUniformSet, 0, sizeof c->nativeUniformSet);
   // Blocks too: a stale buffer left on binding point N would be read by a DIFFERENT
@@ -1738,7 +1753,8 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
     }
   }
   c->nativeMode = 1;
-  c->nativeNColor = ncolor;
+  c->compilingNative = 1;
+  c->nativeProgNColor = ncolor;
   // The same submit path as Metal: `vs` is the translated text the caller owns and one
   // NativeProgram3D has exactly one, so it is the compile-cache key.
   if (!s3d_compile(ctx, (void*)vs, vs, fs, err, errcap)) {
@@ -2076,7 +2092,7 @@ static S3DNativeTarget* s3d_native_target_create(S3DContext* c, const GLuint* co
   memset(t, 0, sizeof *t);
   t->ncolors = ncolors;
   t->depth = depth;
-  for (int i = 0; i < ncolors && i < 4; i++) t->colors[i] = colors[i];
+  for (int i = 0; i < ncolors && i < 8; i++) t->colors[i] = colors[i];
   // Size comes from the registry: WebGL2 has no glGetTexLevelParameteriv (that is ES
   // 3.1), so every texture this file creates records its dimensions at creation.
   int w = 0, h = 0;
@@ -2089,8 +2105,9 @@ static S3DNativeTarget* s3d_native_target_create(S3DContext* c, const GLuint* co
   t->height = h;
   glGenFramebuffers(1, &t->fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
-  GLenum bufs[4] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3 };
-  for (int i = 0; i < ncolors && i < 4; i++) {
+  GLenum bufs[8] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3,
+                     GL_COLOR_ATTACHMENT4, GL_COLOR_ATTACHMENT5, GL_COLOR_ATTACHMENT6, GL_COLOR_ATTACHMENT7 };
+  for (int i = 0; i < ncolors && i < 8; i++) {
     if (colors[i] != 0) glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, colors[i], 0);
   }
   if (ncolors > 0) glDrawBuffers(ncolors, bufs);
@@ -2105,9 +2122,10 @@ static S3DNativeTarget* s3d_native_target_create(S3DContext* c, const GLuint* co
     // incomplete native target is otherwise a silently black picture. The most common
     // cause on WebGL2 is a MRT set whose attachments differ in FORMAT (the spec
     // requires them to match), which no amount of correct shader code fixes.
-    fprintf(stderr, "stage3d_webgl: native target FBO incomplete (0x%x) colors=%u,%u,%u,%u depth=%u %dx%d\n",
+    fprintf(stderr, "stage3d_webgl: native target FBO incomplete (0x%x) colors=%u,%u,%u,%u,%u,%u,%u,%u depth=%u %dx%d\n",
             (unsigned)st, (unsigned)t->colors[0], (unsigned)t->colors[1], (unsigned)t->colors[2],
-            (unsigned)t->colors[3], (unsigned)depth, w, h);
+            (unsigned)t->colors[3], (unsigned)t->colors[4], (unsigned)t->colors[5],
+            (unsigned)t->colors[6], (unsigned)t->colors[7], (unsigned)depth, w, h);
   }
   return t;
 }
@@ -2116,9 +2134,13 @@ void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) 
   if (ctx == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
   int n = colors != NULL ? ncolors : 0;
-  if (n > 4) n = 4;
+  if (n > 8) {
+    fprintf(stderr, "stage3d_webgl: native pass binds %d colour attachments; at most 8 "
+                    "are supported (the rest are not bound)\n", ncolors);
+    n = 8;
+  }
   if (n < 0) n = 0;
-  GLuint col[4] = { 0, 0, 0, 0 };
+  GLuint col[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
   for (int i = 0; i < n; i++) col[i] = (GLuint)(uintptr_t)(colors[i]);
   GLuint d = (GLuint)(uintptr_t)depth;
   if (n == 0 && d == 0) { c->nativeTarget = NULL; sk_gr_reset_context(); return; }
@@ -2395,6 +2417,17 @@ int s3d_draw(void* ctx, int numTriangles) {
     for (int i = 0; i < c->overrideRt->ncolors; i++) bufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
     glDrawBuffers(c->overrideRt->ncolors, bufs);
   }
+  // The native target set is cached by identity and its draw buffers were set once
+  // in s3d_native_target_create, so another pass that changed them would leave this
+  // one writing the wrong attachments. Re-state them on every bind, as above.
+  if (c->nativeMode && c->nativeTarget != NULL && fbo == c->nativeTarget->fbo &&
+      c->nativeTarget->ncolors > 1) {
+    GLenum nbufs[8];
+    for (int i = 0; i < c->nativeTarget->ncolors && i < 8; i++) {
+      nbufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
+    }
+    glDrawBuffers(c->nativeTarget->ncolors, nbufs);
+  }
   glViewport(0, 0, tw, th);
 
   // Deferred clear (only the first draw after clear() clears; the rest accumulate).
@@ -2438,6 +2471,16 @@ int s3d_draw(void* ctx, int numTriangles) {
   // AIR 实测（temp/mrtprobe/air）：活跃 slot 数超过程序输出数 ⇒ 整笔 draw 静默
   // 丢弃（clear 已生效）。放在 deferred clear 之后，与 mip-drop 同口径。
   if (!c->nativeMode && c->rtCount > c->agalNColor) return 0;
+  // Native channel, opposite direction from the AGAL rule above (same reasoning as
+  // stage3d_glue.mm): an output the target set has no attachment for goes nowhere,
+  // and GL drops it without a word. Binding more targets than the program writes
+  // stays legal -- each native attachment keeps its own contents.
+  if (c->nativeMode && c->nativeProgNColor > c->nativeNColor) {
+    fprintf(stderr, "stage3d_webgl: native program writes %d colour attachments but the "
+                    "target set binds %d; the draw is dropped\n",
+            c->nativeProgNColor, c->nativeNColor);
+    return 0;
+  }
 
   // AIR fidelity: a mip-filtered sampler (miplinear/mipnearest) on a texture
   // that has NO mip chain makes AIR drop the whole draw (temp/sampprobe A6: a

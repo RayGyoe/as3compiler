@@ -29655,7 +29655,14 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('int w = (wrap != NULL && strcmp(wrap, "repeat") == 0) ? 1 : 0;');
     this.line('int f = (filter != NULL && strcmp(filter, "nearest") == 0) ? 1 : 0;');
     this.line('int m = 0;');
-    this.line('if (mip != NULL) { if (strcmp(mip, "nearest") == 0) m = 1; else if (strcmp(mip, "linear") == 0) m = 2; }');
+    // Context3DMipFilter's values are "mipnone" / "mipnearest" / "miplinear" -- the
+    // same strings the AGAL arm parses in the backends. Comparing only the bare
+    // "nearest"/"linear" (the Context3DTextureFilter spellings) made every
+    // mip-filtered native sampler fall through to m = 0, i.e. MIPNONE, which the
+    // D3D12 backend expresses as MaxLOD = 0: an explicit textureLod(tex, uv, 6.0)
+    // was clamped to level 0 with no diagnostic. Both spellings are accepted so a
+    // caller that passes a texture-filter name is not silently dropped either.
+    this.line('if (mip != NULL) { if (strcmp(mip, "mipnearest") == 0 || strcmp(mip, "nearest") == 0) m = 1; else if (strcmp(mip, "miplinear") == 0 || strcmp(mip, "linear") == 0) m = 2; }');
     this.line('as_s3d_native_set_sampler_state(self->context->gpu, stage, unit, f, w, m);');
     this.indent--;
     this.line('}');
@@ -29925,8 +29932,8 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
     this.line('if (colors == NULL) { as_s3d_native_set_targets(self->context->gpu, NULL, 0, NULL); return; }');
     this.line('int n = colors->length;');
-    this.line('if (n > 4) as_throw(ArgumentError_new((char*)"Context3DNative.setRenderTargets: at most 4 colour attachments", 2004));');
-    this.line('void* gpu[4];');
+    this.line('if (n > 8) as_throw(ArgumentError_new((char*)"Context3DNative.setRenderTargets: at most 8 colour attachments", 2004));');
+    this.line('void* gpu[8];');
     this.line('int w = 0, h = 0;');
     this.line('for (int i = 0; i < n; i++) {');
     this.indent++;

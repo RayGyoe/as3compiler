@@ -1095,12 +1095,23 @@ function checkStage3dD3dGlue(): string[] {
   // 新内容（RT 多 pass slot 复用的间歇假红：p3 9-layer parity 5/8 红 ⇒ 退休后 8/8 绿）。
   // 按函数边界提取 body（固定字符窗会随 body 增长静默丢断言，EP-C 教训）。
   const upBody = (name: string): string => {
-    const i = d3d.indexOf(name);
+    let i = d3d.indexOf(name);
     if (i < 0) return '';
+    // A forward declaration has no body, and a name may now be declared before it is
+    // defined (s3d_upload_region_bpp is, because its 8-bit wrapper calls it). Walk past
+    // any declaration to the definition -- the occurrence whose signature ends in '{'.
+    const brace = d3d.indexOf('{', i);
+    const semi = d3d.indexOf(';', i);
+    if (semi >= 0 && (brace < 0 || semi < brace)) {
+      const k = d3d.indexOf(name, semi);
+      if (k >= 0) i = k;
+    }
     const j = d3d.indexOf('\nstatic ', i + name.length);
     return d3d.slice(i, j < 0 ? d3d.length : j);
   };
-  for (const fn of ['static int s3d_upload_region(', 'static int s3d_upload_region_half(']) {
+  // The 8-bit path moved into s3d_upload_region_bpp when the stride became a parameter
+  // (stage 479); the wrapper only forwards, so the invariant belongs to the real body.
+  for (const fn of ['static int s3d_upload_region_bpp(', 'static int s3d_upload_region_half(']) {
     const body = upBody(fn);
     const ib = body.indexOf('s3d_batch_end(c, 1)');
     const ir = body.indexOf('c->upAlloc->Reset()');
@@ -1362,8 +1373,8 @@ function checkStage3dD3dGlue(): string[] {
   // the previous region); and an undeclared register is REFUSED (an unwritten cbuffer
   // reads zeros, which looks exactly like a shader bug).
   check('explicit blocks get their own root CBVs at b8..b15, appended after the four existing parameters',
-    /D3D12_ROOT_PARAMETER p\[4 \+ 2 \* S3D_MAX_BLOCKS\] = \{\};/.test(d3d)
-    && /d\.NumParameters = 4 \+ 2 \* S3D_MAX_BLOCKS;/.test(d3d)
+    /D3D12_ROOT_PARAMETER p\[4 \+ 2 \* S3D_MAX_BLOCKS \+ 2\] = \{\};/.test(d3d)
+    && /d\.NumParameters = 4 \+ 2 \* S3D_MAX_BLOCKS \+ 2;/.test(d3d)
     && /pv->Descriptor\.ShaderRegister = S3D_BLOCK_REG_BASE \+ i;/.test(d3d)
     && /pf->ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;/.test(d3d));
   check('a block upload is versioned per draw and covers the REFLECTED extent, not just the payload',
@@ -2075,9 +2086,49 @@ function checkStage3dVertexTexture(): string[] {
   check('Metal binds the vertex texture and sampler stages as well',
     /setVertexTexture:c->textures\[S3D_STAGE_VS\]\[i\] atIndex:i/.test(metal)
     && /setVertexSamplerState:smpV? atIndex:i/.test(metal));
-  check('D3D12 shows the SRV and sampler tables to both stages',
-    /p\[2\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;/.test(d3d)
-    && /p\[3\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;/.test(d3d));
+  // 阶段四百七十八：ALL 表没有了。D3D12 拒绝 VERTEX-only 的 register 范围与
+  // ALL-visible 的在同一 register 上重叠，所以 SRV 表按阶段拆成 p[2]/p[3]，AGAL 臂
+  // 对两张绑同一个块（= Stage3D 的共享索引空间）；AGAL4 的顶点 tld 读的是
+  // VERTEX-visible 的那张，仍然读得到。
+  check('D3D12 splits the SRV table per stage and has no ALL table',
+    !/p\[2\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;/.test(d3d)
+    && !/p\[3\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;/.test(d3d)
+    && /p\[2\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;/.test(d3d)
+    && /p\[3\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;/.test(d3d));
+  check('D3D12 binds the same block to both stages on the AGAL arm',
+    /SetGraphicsRootDescriptorTable\(S3D_ROOT_SRV_VS, c->lastSrvTable\);/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SRV_FS, c->lastSrvTable\);/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SMP_VS, c->lastSmpTable\);/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SMP_FS, c->lastSmpTable\);/.test(d3d));
+  check('D3D12 gives the native channel its own per-stage texture and sampler blocks',
+    /S3DTexture\* nativeTex\[2\]\[S3D_MAX_TEX\];/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SRV_VS, c->lastNativeSrv\[0\]\);/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SRV_FS, c->lastNativeSrv\[1\]\);/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SMP_VS, c->lastNativeSmp\[0\]\);/.test(d3d)
+    && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SMP_FS, c->lastNativeSmp\[1\]\);/.test(d3d));
+  // 阶段四百七十九：非 BGRA8 的 mip 链。读回与上传的 stride 按 bpp 参数化（此前两处都
+  // 硬编码 4 字节/像素，半浮点会按一半步长读写），filter 走浮点；BGRA8 的整数路径原样
+  // 保留，因为现有示例量的就是它的截断舍入。
+  check('D3D12 mip generation covers the non-BGRA8 formats in float',
+    /static int s3d_mip_format\(DXGI_FORMAT f, int\* bpp, int\* kind, int\* comps\)/.test(d3d)
+    && /case DXGI_FORMAT_R16G16B16A16_FLOAT:\r?\n\s*\*bpp = 8; \*kind = S3D_MIP_F16; \*comps = 4; return 1;/.test(d3d)
+    && /static void s3d_generate_mips_generic\(S3DContext\* c, S3DTexture\* t, int bpp, int kind,/.test(d3d)
+    && /acc\[ch\] \*= 0\.25f;/.test(d3d));
+  check('D3D12 parameterises the readback and upload stride by bytes per pixel',
+    /static int s3d_readback_into_bpp\(S3DContext\* c, S3DTexture\* src, uint8_t\* out, int bpp\)/.test(d3d)
+    && /static int s3d_upload_region_bpp\(S3DContext\* c, S3DTexture\* t, int subres,/.test(d3d)
+    && /const UINT rowPitch = s3d_align256\(\(UINT\)w \* \(UINT\)bpp\);/.test(d3d));
+  // 8 位链不能被浮点改写：把 acc 换成 float 会移动它的舍入，现有示例量的就是那个舍入。
+  check('D3D12 keeps the 8-bit BGRA8 mip path on its original integer accumulate',
+    /uint32_t acc\[4\] = \{0, 0, 0, 0\};/.test(d3d)
+    && /q\[0\] = \(uint8_t\)\(acc\[0\] \/ 4\);/.test(d3d));
+  // 阶段四百七十九顺带修的根因：原生通道的 mipfilter 只比较 "nearest"/"linear"，而
+  // Context3DMipFilter 的值是 "mipnone"/"mipnearest"/"miplinear" —— 任何 mip 过滤都被
+  // 静默降级成 MIPNONE，D3D12 把它表达为 MaxLOD = 0，显式 textureLod 被 clamp 到 level 0。
+  check('the native channel parses the Context3DMipFilter spellings',
+    /strcmp\(mip, "mipnearest"\) == 0 \|\| strcmp\(mip, "nearest"\) == 0/.test(emitted)
+    && /strcmp\(mip, "miplinear"\) == 0 \|\| strcmp\(mip, "linear"\) == 0/.test(emitted));
+
   check('D3D12 keeps the two per-stage cbuffers stage-specific',
     /p\[0\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;/.test(d3d)
     && /p\[1\]\.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;/.test(d3d));
@@ -2354,10 +2405,10 @@ registerGroup('stage3d/mrt-attachments', () => {
   // 三后端：程序输出数反推 + AIR 的静默丢弃规则 + 能力声明。
   ck('d3d: ncolor parsed from SV_Target, skip rule after clear',
     d3d.includes('static int s3d_fs_ncolor(const char* src)')
-    && d3d.includes('if (c->rtCount > pr->ncolor) return 0;'));
+    && d3d.includes('if (!c->nativeMode && c->rtCount > pr->ncolor) return 0;'));
   ck('d3d: PSO bakes attachment count + per-slot formats',
-    d3d.includes('int nrt = c->rtCount > 0 ? c->rtCount : 1;')
-    && d3d.includes('pd.RTVFormats[i] = (st != NULL) ? (DXGI_FORMAT)st->format : DXGI_FORMAT_UNKNOWN;')
+    d3d.includes('int nrt = c->nativeMode ? (c->nativeNColor > 0 ? c->nativeNColor : 1)')
+    && d3d.includes('pd.RTVFormats[i] = (rtfFmts[i] != 0) ? (DXGI_FORMAT)rtfFmts[i] : DXGI_FORMAT_UNKNOWN;')
     && d3d.includes('c->list->OMSetRenderTargets(wn, rtvs, FALSE, NULL);'));
   ck('d3d: claims both capabilities',
     d3d.includes('int s3d_supports_mrt(void) { return 1; }')
@@ -2376,5 +2427,33 @@ registerGroup('stage3d/mrt-attachments', () => {
   ck('webgl: MRT core, half-RT gated on the extension actually enabled',
     web.includes('int s3d_supports_mrt(void) { return 1; }')
     && web.includes('int s3d_supports_half_rt(void) { return g_webgl_half_rt; }'));
+  // 原生通道的 MRT：D3D12 不再拒绝多输出程序，且绑定整组附件。
+  ck('d3d: native target set binds every attachment, upload accepts ncolor>1',
+    d3d.includes('S3DTexture* nativeColors[8];')
+    && d3d.includes('c->nativeColors[i] = (i < n) ? (S3DTexture*)colors[i] : NULL;')
+    && d3d.includes('if (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL) {')
+    && !d3d.includes('this backend binds one colour attachment'));
+  // 程序输出数与目标数是两个量：三后端都各写各的，draw 门按原生通道的方向判。
+  ck('metal/webgl/d3d: program output count is its own field',
+    mtl.includes('int nativeProgNColor;') && mtl.includes('c->nativeProgNColor = ncolor;')
+    && web.includes('int nativeProgNColor;') && web.includes('c->nativeProgNColor = ncolor;')
+    && d3d.includes('int nativeProgNColor;') && d3d.includes('c->nativeProgNColor = ncolor;'));
+  ck('metal/webgl/d3d: an output with no attachment drops the draw and says so',
+    mtl.includes('if (c->nativeMode && c->nativeProgNColor > c->nativeNColor) {')
+    && web.includes('if (c->nativeMode && c->nativeProgNColor > c->nativeNColor) {')
+    && d3d.includes('if (c->nativeMode && c->nativeProgNColor > c->nativeNColor) {'));
+  // Metal 的变体键必须带附件 1..7 的格式：PSO 烘的是全部附件，只带附件 0 会命中
+  // 旧管线并被 Metal 拒掉整笔 draw。
+  ck('metal: native variant key carries attachments 1..7',
+    mtl.includes('unsigned int fmtRest[7];')
+    && mtl.includes('for (int k = 1; k < 8; k++) fmtRest[k - 1] = (unsigned int)c->nativeColorFmt[k];')
+    && mtl.includes('if (c->bvars[i].fmtRest[k] != fmtRest[k]) { sameRest = 0; break; }'));
+  // 原生通道上限 8；AGAL 臂的 [0..3] 是 adl 51.4.1 实测的 AIR 语义，不得跟着抬。
+  ck('emit: native setRenderTargets takes 8, AGAL keeps AIR range [0..3]',
+    emit.includes('Context3DNative.setRenderTargets: at most 8 colour attachments')
+    && emit.includes('Error #3770: ColorOutputIndex must be in the range [0..3].')
+    && mtl.includes('id<MTLTexture> rtSlots[4];')
+    && d3d.includes('S3DTexture* rtSlots[4];')
+    && web.includes('GLuint rtSlots[4];'));
   return out;
 });

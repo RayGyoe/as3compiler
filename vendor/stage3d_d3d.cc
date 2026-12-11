@@ -85,7 +85,7 @@ extern "C" {
 // reuses the previous block, so this only bounds texture-SWITCHING draws (a
 // Starling painter issues far fewer than this).
 #define S3D_DRAWS_PER_FRAME 512
-#define S3D_DESCS_PER_FRAME (S3D_DRAWS_PER_FRAME * S3D_MAX_TEX)
+#define S3D_DESCS_PER_FRAME (S3D_DRAWS_PER_FRAME * S3D_MAX_TEX * 2)
 // nyc-m36 measured 35 programs live in one frame (31 native materials + the AGAL
 // programs the same frame still uses). With the old cap of 16 the LRU evicted the
 // whole set every frame: s3d_compile then re-ran DXC and s3d_select_pso rebuilt the
@@ -97,11 +97,23 @@ extern "C" {
 #define S3D_MAX_PSOVAR 16
 #define S3D_MAX_RTV 64
 #define S3D_MAX_DSV 16
-// Sampler descriptor blocks: ONE immutable 8-descriptor block per distinct
-// (samplerStateSet, filter, wrap, mip) vector. 256 x 8 = 2048 is exactly
+// Sampler descriptor blocks: ONE immutable 16-descriptor block per distinct state
+// vector -- descriptors 0..7 are the AGAL arm's shared table (and the native
+// vertex stage), 8..15 are the native fragment stage. 128 x 16 = 2048 is exactly
 // D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, the hard ceiling a D3D12 sampler
-// heap may not exceed (a 12288-descriptor heap is E_INVALIDARG, not a warning).
-#define S3D_MAX_SMPLCFG 256
+// heap may not exceed (a 12288-descriptor heap is E_INVALIDARG, not a warning),
+// which is why the distinct-state cache halves rather than the block doubling.
+#define S3D_MAX_SMPLCFG 128
+// Root parameters of the native channel's per-stage tables, appended after the
+// four the AGAL/loose-uniform path uses and the 2xS3D_MAX_BLOCKS block CBVs.
+// Root parameters 2/3 are the SRV tables, one per stage; the sampler tables follow
+// the block CBVs. A VERTEX-only range may not overlap an ALL-visible one on the same
+// register (D3D12 rejects the signature), so there is no ALL table: the AGAL arm
+// binds the SAME block to both stages, which is Stage3D's shared index space.
+#define S3D_ROOT_SRV_VS 2
+#define S3D_ROOT_SRV_FS 3
+#define S3D_ROOT_SMP_VS (4 + 2 * S3D_MAX_BLOCKS + 0)
+#define S3D_ROOT_SMP_FS (4 + 2 * S3D_MAX_BLOCKS + 1)
 #define S3D_RELEASE_QUEUE 4096
 // Constant registers are versioned PER DRAW. The generated C re-uploads the whole
 // register file immediately before every drawTriangles (Context3D_submit), but a
@@ -384,7 +396,10 @@ typedef struct S3DContext {
   // free -- where each NAMED uniform sits inside the implicit `$Globals` cbuffer,
   // plus the staged copy of that block per stage.
   int nativeMode;
-  int nativeNColor;
+  int nativeNColor;                 // colour attachments the live native target set has bound
+  int nativeProgNColor;             // colour attachments the live native program writes
+  S3DTexture* nativeColors[8];      // the bound set; [0] is what s3d_set_render_target also gets
+  S3DTexture* nativeDepth;          // the caller's depth attachment, NULL = private D24S8 / none
   S3DNativeVar nvar[S3D_MAX_NVAR];    // slots the shim declared for this program
   int nnvar;
   S3DNativeRVar nrv[2][S3D_MAX_NRV];  // D3DReflect's view of each stage's `$Globals`
@@ -407,7 +422,7 @@ typedef struct S3DContext {
   S3DProg keyless;
   unsigned long progstamp;
   S3DTexture* boundRT;             // render target currently bound on the list
-  S3DTexture* boundRTs[4];         // MRT：本 batch 绑定的全部 color attachment
+  S3DTexture* boundRTs[8];         // MRT：本 batch 绑定的全部 color attachment
   int boundN;
   int boundDs;                     // whether a DSV is bound with it
 
@@ -427,6 +442,13 @@ typedef struct S3DContext {
   UINT cbOffV, cbOffF;             // region of the CURRENT draw inside vcBuf/fcBuf
   UINT cbCurV, cbCurF;             // bump cursor into vcBuf/fcBuf (per batch)
   S3DTexture* textures[S3D_MAX_TEX];
+  // Native channel: one texture + sampler state PER STAGE. The shared table above
+  // is Stage3D's texture-unit model and stays for the AGAL arm.
+  S3DTexture* nativeTex[2][S3D_MAX_TEX];
+  int nativeSmpFilter[2][S3D_MAX_TEX];
+  int nativeSmpWrap[2][S3D_MAX_TEX];
+  int nativeSmpMip[2][S3D_MAX_TEX];
+  int nativeSmpSet[2][S3D_MAX_TEX];
 
   float clearR, clearG, clearB, clearA;
   float clearDepthValue;
@@ -456,6 +478,9 @@ typedef struct S3DContext {
   unsigned long long lastDescKey;
   D3D12_GPU_DESCRIPTOR_HANDLE lastSrvTable;
   D3D12_GPU_DESCRIPTOR_HANDLE lastSmpTable;
+  unsigned long long lastNativeDescKey;
+  D3D12_GPU_DESCRIPTOR_HANDLE lastNativeSrv[2];
+  D3D12_GPU_DESCRIPTOR_HANDLE lastNativeSmp[2];
 
   ID3D12Resource* rbBuf;           // readback staging (grown on demand)
   UINT rbBytes, rbRowPitch;
@@ -724,7 +749,7 @@ static int s3d_make_heaps(S3DContext* c) {
   HRESULT hr = c->device->CreateDescriptorHeap(&h, __uuidof(ID3D12DescriptorHeap), (void**)&c->srvHeap);
   if (FAILED(hr)) return s3d_init_fail("CreateDescriptorHeap(CBV_SRV_UAV)", hr);
   h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-  h.NumDescriptors = S3D_MAX_SMPLCFG * S3D_MAX_TEX;
+  h.NumDescriptors = S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX;
   hr = c->device->CreateDescriptorHeap(&h, __uuidof(ID3D12DescriptorHeap), (void**)&c->smpHeap);
   if (FAILED(hr)) return s3d_init_fail("CreateDescriptorHeap(SAMPLER)", hr);
   h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -778,7 +803,7 @@ static int s3d_make_root_sig(S3DContext* c) {
   ranges[1].RegisterSpace = 0;
   ranges[1].OffsetInDescriptorsFromTableStart = 0;
 
-  D3D12_ROOT_PARAMETER p[4 + 2 * S3D_MAX_BLOCKS] = {};
+  D3D12_ROOT_PARAMETER p[4 + 2 * S3D_MAX_BLOCKS + 2] = {};
   // The translator emits `cbuffer VCBuf : register(b0)` in the vertex stage and
   // `cbuffer FCBuf : register(b0)` in the fragment stage: the SAME register b0 on
   // both, which D3D12 accepts only because the two parameters declare disjoint
@@ -794,18 +819,18 @@ static int s3d_make_root_sig(S3DContext* c) {
   p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   p[2].DescriptorTable.NumDescriptorRanges = 1;
   p[2].DescriptorTable.pDescriptorRanges = &ranges[0];
-  // SRV and sampler tables must be visible to BOTH stages: AGAL4's vertex
-  // texture fetch ('tld' in a vertex program) samples register(tN)/sN from the
-  // vertex shader, and a PIXEL-only table makes that read undefined (the table
-  // is bound but the VS cannot see it, so tld returns garbage/zero). The
-  // translator emits one cbuffer per stage on b0 and keeps those two VISIBILITY-
-  // specific (p[0]/p[1]); textures and samplers use one index space for both
-  // stages, exactly like Stage3D's shared texture units.
-  p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  // One SRV table per stage. AGAL4's vertex texture fetch ('tld') samples
+  // register(tN) from the vertex shader, so the vertex table has to be
+  // VERTEX-visible; a VERTEX-only range may not overlap an ALL-visible one on the
+  // same register, so there is no ALL table. The AGAL arm binds the same block to
+  // both stages, which is Stage3D's shared index space, while the native channel
+  // binds two different blocks -- a vertex t0 and a fragment t0 are different
+  // textures there (Context3DNative.setSamplerStateAtStage).
+  p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
   p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   p[3].DescriptorTable.NumDescriptorRanges = 1;
-  p[3].DescriptorTable.pDescriptorRanges = &ranges[1];
-  p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  p[3].DescriptorTable.pDescriptorRanges = &ranges[0];
+  p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
   // Explicit uniform blocks: one root CBV per register per stage, appended AFTER the
   // four parameters the AGAL/native loose-uniform path uses so their indices (0..3)
@@ -825,8 +850,25 @@ static int s3d_make_root_sig(S3DContext* c) {
     pf->ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
   }
 
+  // Sampler tables, one per stage, appended after the block CBVs so the four
+  // parameters the AGAL/loose-uniform path uses and the block registers never move.
+  D3D12_DESCRIPTOR_RANGE sranges[2] = {};
+  for (int k = 0; k < 2; k++) {
+    sranges[k].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    sranges[k].NumDescriptors = S3D_MAX_TEX;
+    sranges[k].BaseShaderRegister = 0;
+    sranges[k].RegisterSpace = 0;
+    sranges[k].OffsetInDescriptorsFromTableStart = 0;
+    D3D12_ROOT_PARAMETER* pn = &p[S3D_ROOT_SMP_VS + k];
+    pn->ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    pn->DescriptorTable.NumDescriptorRanges = 1;
+    pn->DescriptorTable.pDescriptorRanges = &sranges[k];
+    pn->ShaderVisibility = (k == 0) ? D3D12_SHADER_VISIBILITY_VERTEX
+                                    : D3D12_SHADER_VISIBILITY_PIXEL;
+  }
+
   D3D12_ROOT_SIGNATURE_DESC d = {};
-  d.NumParameters = 4 + 2 * S3D_MAX_BLOCKS;
+  d.NumParameters = 4 + 2 * S3D_MAX_BLOCKS + 2;
   d.pParameters = p;
   d.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
@@ -994,11 +1036,22 @@ static void s3d_free_texture(S3DContext* c, S3DTexture* t) {
 // which is exactly DXGI_FORMAT_B8G8R8A8_UNORM's layout, so an upload is a row copy
 // with only the pitch changing (D3D12 requires a 256-byte aligned row pitch).
 // `srcW` is the source row stride in PIXELS (>= w).
+static int s3d_upload_region_bpp(S3DContext* c, S3DTexture* t, int subres,
+                                 int w, int h, const void* src, int srcW, int bpp);
+
 static int s3d_upload_region(S3DContext* c, S3DTexture* t, int subres,
                              int w, int h, const uint32_t* src, int srcW) {
-  if (t == NULL || src == NULL || w <= 0 || h <= 0 || srcW < w) return 0;
+  return s3d_upload_region_bpp(c, t, subres, w, h, src, srcW, 4);
+}
+
+// The stride is a parameter because the 8-bit callers are not the only ones: a mip
+// chain for a half-float target copies 8 bytes per pixel. The wrapper above keeps
+// upload_texture / upload_level / cube faces on the 4-byte shape they always had.
+static int s3d_upload_region_bpp(S3DContext* c, S3DTexture* t, int subres,
+                                 int w, int h, const void* src, int srcW, int bpp) {
+  if (t == NULL || src == NULL || w <= 0 || h <= 0 || srcW < w || bpp <= 0) return 0;
   if (!s3d_revive_texture(c, t)) return 0;
-  const UINT rowPitch = s3d_align256((UINT)w * 4u);
+  const UINT rowPitch = s3d_align256((UINT)w * (UINT)bpp);
   const UINT bytes = rowPitch * (UINT)h;
 
   D3D12_HEAP_PROPERTIES hp = {};
@@ -1021,8 +1074,8 @@ static int s3d_upload_region(S3DContext* c, S3DTexture* t, int subres,
   if (FAILED(up->Map(0, &rr, &map)) || map == NULL) { up->Release(); return 0; }
   for (int j = 0; j < h; j++) {
     memcpy((uint8_t*)map + (size_t)j * rowPitch,
-           (const uint8_t*)src + (size_t)j * (size_t)srcW * 4u,
-           (size_t)w * 4u);
+           (const uint8_t*)src + (size_t)j * (size_t)srcW * (size_t)bpp,
+           (size_t)w * (size_t)bpp);
   }
   up->Unmap(0, NULL);
 
@@ -1210,7 +1263,7 @@ static int s3d_fs_ncolor(const char* src) {
   int n = 1;
   if (src == NULL) return n;
   for (const char* p = src; (p = strstr(p, "SV_Target")) != NULL; p += 9) {
-    if (p[9] >= '0' && p[9] <= '3') { int k = p[9] - '0' + 1; if (k > n) n = k; }
+    if (p[9] >= '0' && p[9] <= '7') { int k = p[9] - '0' + 1; if (k > n) n = k; }
   }
   return n;
 }
@@ -1269,18 +1322,25 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
   // MRT（阶段四百五十四）：附件数与逐 slot 格式都烘进 PSO。程序输出数超过
   // 绑定数时 PSO 仍须声明够（多余输出丢弃）；绑定数超过输出数时 draw 被丢
   // （AIR 实测，见 s3d_draw）。
-  int nrt = c->rtCount > 0 ? c->rtCount : 1;
+  int nrt = c->nativeMode ? (c->nativeNColor > 0 ? c->nativeNColor : 1)
+                          : (c->rtCount > 0 ? c->rtCount : 1);
   if (pr != NULL && pr->ncolor > nrt) nrt = pr->ncolor;
-  const int rtfFmt1 = (c->rtCount > 1 && c->rtSlots[1] != NULL) ? (int)c->rtSlots[1]->format : 0;
-  const int rtfFmt2 = (c->rtCount > 2 && c->rtSlots[2] != NULL) ? (int)c->rtSlots[2]->format : 0;
-  const int rtfFmt3 = (c->rtCount > 3 && c->rtSlots[3] != NULL) ? (int)c->rtSlots[3]->format : 0;
+  int rtfFmts[8];
+  for (int i = 0; i < 8; i++) {
+    const S3DTexture* st = c->nativeMode ? ((i < c->nativeNColor) ? c->nativeColors[i] : NULL)
+                                         : ((i < c->rtCount) ? c->rtSlots[i] : NULL);
+    rtfFmts[i] = (st != NULL) ? (int)st->format : 0;
+  }
   // The depth attachment's format is baked into the PSO too (DSVFormat). The
   // back buffer's depth is D24_UNORM_S8_UINT, but createDepthTexture can make a
   // D32_FLOAT / D16_UNORM attachment for an offscreen pass; a hardcoded D24 here
   // mismatches that view and D3D12 removes the device (INVALID_CALL). Mirror the
   // depth selection the draw itself uses (s3d_encode_draw: rtDepth when an RT is
   // bound, else the back buffer depth).
-  const S3DTexture* dsTex = dsNeeded ? (c->renderOverride != NULL ? c->rtDepth : c->depth) : NULL;
+  const S3DTexture* dsTex = dsNeeded
+      ? ((c->nativeMode && c->nativeDepth != NULL) ? c->nativeDepth
+         : (c->renderOverride != NULL ? c->rtDepth : c->depth))
+      : NULL;
   const int dsvFmt = (dsTex != NULL) ? (int)dsTex->format : (int)DXGI_FORMAT_D24_UNORM_S8_UINT;
 
   char sk[S3D_KEY_CAP];
@@ -1308,8 +1368,10 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
            dsvFmt);
   // MRT 扩展键：nrt + 逐 slot 格式 + 程序输出数（接在主键后，旧键前缀不变）。
   {
-    char mk[96];
-    snprintf(mk, sizeof mk, "|mrt%d|%d|%d|%d|%d", nrt, rtfFmt1, rtfFmt2, rtfFmt3, pr ? pr->ncolor : 1);
+    char mk[192];
+    snprintf(mk, sizeof mk, "|mrt%d|%d|%d|%d|%d|%d|%d|%d|%d", nrt,
+             rtfFmts[1], rtfFmts[2], rtfFmts[3], rtfFmts[4], rtfFmts[5], rtfFmts[6], rtfFmts[7],
+             pr ? pr->ncolor : 1);
     size_t l = strlen(sk);
     if (l + strlen(mk) < sizeof sk) strcpy(sk + l, mk);
   }
@@ -1432,8 +1494,7 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
   pd.NumRenderTargets = (UINT)nrt;
   pd.RTVFormats[0] = (rtfFmt != 0) ? (DXGI_FORMAT)rtfFmt : DXGI_FORMAT_B8G8R8A8_UNORM;
   for (int i = 1; i < nrt && i < 8; i++) {
-    S3DTexture* st = (i < c->rtCount) ? c->rtSlots[i] : NULL;
-    pd.RTVFormats[i] = (st != NULL) ? (DXGI_FORMAT)st->format : DXGI_FORMAT_UNKNOWN;
+    pd.RTVFormats[i] = (rtfFmts[i] != 0) ? (DXGI_FORMAT)rtfFmts[i] : DXGI_FORMAT_UNKNOWN;
   }
   pd.DSVFormat = dsNeeded ? (DXGI_FORMAT)dsvFmt : DXGI_FORMAT_UNKNOWN;
   pd.SampleDesc.Count = 1;
@@ -1495,8 +1556,10 @@ static void s3d_bind_target(S3DContext* c, S3DTexture* t, int dsNeeded) {
   if (t == NULL) return;
   // MRT：期望绑定集 = rtSlots[0..rtCount-1]；backbuffer 时单目标。
   // slot0 缺失而高 slot 活跃是未定标边界：降级为 backbuffer 单目标（不静默画错）。
-  S3DTexture* want[4]; int wn = 0;
-  if (c->rtCount > 0 && c->rtSlots[0] != NULL) {
+  S3DTexture* want[8]; int wn = 0;
+  if (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL) {
+    for (int i = 0; i < c->nativeNColor; i++) want[wn++] = c->nativeColors[i];
+  } else if (c->rtCount > 0 && c->rtSlots[0] != NULL) {
     for (int i = 0; i < c->rtCount; i++) want[wn++] = c->rtSlots[i];
   } else {
     want[wn++] = t;
@@ -1536,8 +1599,9 @@ static void s3d_bind_target(S3DContext* c, S3DTexture* t, int dsNeeded) {
     c->boundDs = -1;
   }
   if (c->boundDs != dsNeeded) {
-    S3DTexture* ds = dsNeeded ? (c->renderOverride != NULL ? c->rtDepth : c->depth) : NULL;
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4];
+    S3DTexture* ds = dsNeeded ? ((c->nativeMode && c->nativeDepth != NULL) ? c->nativeDepth
+                                : (c->renderOverride != NULL ? c->rtDepth : c->depth)) : NULL;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[8];
     for (int i = 0; i < wn; i++) rtvs[i] = s3d_rtv_cpu(c, want[i]->rtvSlot);
     if (ds != NULL && ds->dsvSlot >= 0) {
       D3D12_CPU_DESCRIPTOR_HANDLE dsv = s3d_dsv_cpu(c, ds->dsvSlot);
@@ -2536,13 +2600,7 @@ static void s3d_write_srv(S3DContext* c, UINT index, S3DTexture* t) {
   }
   c->device->CreateShaderResourceView(t->res, &sd, h);
 }
-static void s3d_write_sampler(S3DContext* c, UINT index, int unit) {
-  int filter = 0, wrap = 0, mip = 0;
-  if (c->samplerStateSet[unit]) {
-    filter = c->samplerFilter[unit];
-    wrap = c->samplerWrap[unit];
-    mip = c->samplerMip[unit];
-  }
+static void s3d_write_sampler_state(S3DContext* c, UINT index, int filter, int wrap, int mip) {
   D3D12_CPU_DESCRIPTOR_HANDLE h = c->smpHeap->GetCPUDescriptorHandleForHeapStart();
   h.ptr += (SIZE_T)index * c->smpInc;
   D3D12_SAMPLER_DESC sd = {};
@@ -2571,10 +2629,31 @@ static void s3d_write_sampler(S3DContext* c, UINT index, int unit) {
   c->device->CreateSampler(&sd, h);
 }
 
-// Allocate the next 8-SRV / 8-sampler descriptor block of the current frame slot.
-static UINT s3d_srv_block(S3DContext* c) {
+// One sampler descriptor for the shared table (AGAL arm, and the native vertex
+// stage); the fragment stage reads its own per-stage state.
+static void s3d_write_sampler(S3DContext* c, UINT index, int unit) {
+  int filter = 0, wrap = 0, mip = 0;
+  if (c->samplerStateSet[unit]) {
+    filter = c->samplerFilter[unit];
+    wrap = c->samplerWrap[unit];
+    mip = c->samplerMip[unit];
+  }
+  s3d_write_sampler_state(c, index, filter, wrap, mip);
+}
+static void s3d_write_sampler_stage(S3DContext* c, UINT index, int stage, int unit) {
+  int filter = 0, wrap = 0, mip = 0;
+  if (c->nativeSmpSet[stage][unit]) {
+    filter = c->nativeSmpFilter[stage][unit];
+    wrap = c->nativeSmpWrap[stage][unit];
+    mip = c->nativeSmpMip[stage][unit];
+  }
+  s3d_write_sampler_state(c, index, filter, wrap, mip);
+}
+
+// Allocate the next SRV / sampler descriptor block of the current frame slot.
+static UINT s3d_srv_block_n(S3DContext* c, UINT n) {
   UINT base = c->srvCursor;
-  if (base + S3D_MAX_TEX > c->srvSlotBase + S3D_DESCS_PER_FRAME) {
+  if (base + n > c->srvSlotBase + S3D_DESCS_PER_FRAME) {
     static int warned = 0;
     if (!warned && s3d_env("ASC_S3D_DUMP")) {
       warned = 1;
@@ -2584,9 +2663,10 @@ static UINT s3d_srv_block(S3DContext* c) {
     }
     base = c->srvSlotBase;
   }
-  c->srvCursor = base + S3D_MAX_TEX;
+  c->srvCursor = base + n;
   return base;
 }
+static UINT s3d_srv_block(S3DContext* c) { return s3d_srv_block_n(c, S3D_MAX_TEX); }
 static UINT s3d_smp_block(S3DContext* c, unsigned long long key) {
   for (int i = 0; i < c->smpCfgN; i++) if (c->smpCfgKey[i] == key) return c->smpCfgBase[i];
   if (c->smpCfgN >= S3D_MAX_SMPLCFG) {
@@ -2603,8 +2683,17 @@ static UINT s3d_smp_block(S3DContext* c, unsigned long long key) {
     }
     return c->smpCfgBase[0];
   }
-  const UINT base = (UINT)c->smpCfgN * S3D_MAX_TEX;
-  for (int i = 0; i < S3D_MAX_TEX; i++) s3d_write_sampler(c, base + (UINT)i, i);
+  const UINT base = (UINT)c->smpCfgN * 2 * S3D_MAX_TEX;
+  for (int i = 0; i < S3D_MAX_TEX; i++) {
+    if (c->nativeMode) {
+      // Both halves carry the channel's own per-stage state: the AGAL arm's shared
+      // vector says nothing about what a native program bound.
+      s3d_write_sampler_stage(c, base + (UINT)i, 0, i);
+      s3d_write_sampler_stage(c, base + (UINT)(S3D_MAX_TEX + i), 1, i);
+    } else {
+      s3d_write_sampler(c, base + (UINT)i, i);
+    }
+  }
   c->smpCfgKey[c->smpCfgN] = key;
   c->smpCfgBase[c->smpCfgN] = base;
   c->smpCfgN++;
@@ -2682,16 +2771,30 @@ int s3d_draw(void* ctx, int numTriangles) {
     c->list->ClearRenderTargetView(s3d_rtv_cpu(c, t->rtvSlot), cc, 0, NULL);
     // MRT：clear 作用于全部活跃附件（adl 实测：双 slot clear 蓝后单 oc draw
     // 被丢，rt1 保留蓝）。
-    for (int i = 1; i < c->rtCount; i++)
-      if (c->rtSlots[i] != NULL && c->rtSlots[i]->rtvSlot >= 0)
-        c->list->ClearRenderTargetView(s3d_rtv_cpu(c, c->rtSlots[i]->rtvSlot), cc, 0, NULL);
+    if (!c->nativeMode) {
+      for (int i = 1; i < c->rtCount; i++)
+        if (c->rtSlots[i] != NULL && c->rtSlots[i]->rtvSlot >= 0)
+          c->list->ClearRenderTargetView(s3d_rtv_cpu(c, c->rtSlots[i]->rtvSlot), cc, 0, NULL);
+    }
     c->clearColor = 0;
   }
   // AIR 实测（temp/mrtprobe/air）：活跃 slot 数超过程序输出数 ⇒ 整笔 draw 静默
   // 丢弃（clear 已生效）。放在 clear 消费之后，保证目标留下 clear 色。
-  if (c->rtCount > pr->ncolor) return 0;
+  if (!c->nativeMode && c->rtCount > pr->ncolor) return 0;
+  // Native channel, opposite direction (same reasoning as stage3d_glue.mm): an output
+  // the target set has no attachment for cannot be written, so name the mismatch
+  // instead of letting the draw vanish. Binding more targets than the program writes
+  // stays legal -- each native attachment keeps its own contents.
+  if (c->nativeMode && c->nativeProgNColor > c->nativeNColor) {
+    fprintf(stderr, "stage3d_d3d: native program writes %d colour attachments but the "
+                    "target set binds %d; the draw is dropped\n",
+            c->nativeProgNColor, c->nativeNColor);
+    fflush(stderr);
+    return 0;
+  }
   if (dsNeeded && (c->clearDepth || c->clearStencil)) {
-    S3DTexture* ds = (c->renderOverride != NULL) ? c->rtDepth : c->depth;
+    S3DTexture* ds = (c->nativeMode && c->nativeDepth != NULL) ? c->nativeDepth
+                    : ((c->renderOverride != NULL) ? c->rtDepth : c->depth);
     if (ds != NULL && ds->dsvSlot >= 0) {
       UINT fl = 0;
       if (c->clearDepth) fl |= D3D12_CLEAR_FLAG_DEPTH;
@@ -2782,35 +2885,85 @@ int s3d_draw(void* ctx, int numTriangles) {
   // `smpKey` is the sampler half of the same state, and keys the immutable sampler
   // blocks (see smpCfgKey); it must NOT include textures, which change per draw and
   // would fill that 256-entry cache.
-  unsigned long long dk = 1469598103934665603ULL;
-  unsigned long long smpKey = 1469598103934665603ULL;
-  for (int i = 0; i < S3D_MAX_TEX; i++) {
-    dk ^= (unsigned long long)(uintptr_t)c->textures[i];
-    dk *= 1099511628211ULL;
-    const unsigned long long st = (unsigned long long)(c->samplerStateSet[i]
-                                   ? (c->samplerFilter[i] * 9 + c->samplerWrap[i] * 3 + c->samplerMip[i] + 1)
-                                   : 0);
-    dk ^= st;
-    dk *= 1099511628211ULL;
-    smpKey ^= st;
-    smpKey *= 1099511628211ULL;
-  }
-  if (c->lastSrvTable.ptr == 0 || dk != c->lastDescKey) {
-    const UINT srvBase = s3d_srv_block(c);
-    const UINT smpBase = s3d_smp_block(c, smpKey);
-    for (int i = 0; i < S3D_MAX_TEX; i++) s3d_write_srv(c, srvBase + (UINT)i, c->textures[i]);
-    D3D12_GPU_DESCRIPTOR_HANDLE st = c->srvHeap->GetGPUDescriptorHandleForHeapStart();
-    st.ptr += (SIZE_T)srvBase * c->srvInc;
-    D3D12_GPU_DESCRIPTOR_HANDLE pt = c->smpHeap->GetGPUDescriptorHandleForHeapStart();
-    pt.ptr += (SIZE_T)smpBase * c->smpInc;
-    c->lastSrvTable = st;
-    c->lastSmpTable = pt;
-    c->lastDescKey = dk;
-  }
   ID3D12DescriptorHeap* heaps[2] = { c->srvHeap, c->smpHeap };
   c->list->SetDescriptorHeaps(2, heaps);
-  c->list->SetGraphicsRootDescriptorTable(2, c->lastSrvTable);
-  c->list->SetGraphicsRootDescriptorTable(3, c->lastSmpTable);
+  if (c->nativeMode) {
+    // Native channel: one SRV and one sampler table PER STAGE (see s3d_make_root_sig).
+    // A vertex t0 and a fragment t0 are different textures here, which the shared
+    // index space below cannot express. The sampler key is salted so a native state
+    // vector can never hit a cache entry the AGAL arm wrote.
+    unsigned long long nk = 1469598103934665603ULL;
+    unsigned long long nsm = 1469598103934665603ULL ^ 0x4E4154495645ULL;
+    for (int st2 = 0; st2 < 2; st2++) {
+      for (int i = 0; i < S3D_MAX_TEX; i++) {
+        nk ^= (unsigned long long)(uintptr_t)c->nativeTex[st2][i];
+        nk *= 1099511628211ULL;
+        const unsigned long long s = (unsigned long long)(c->nativeSmpSet[st2][i]
+            ? (c->nativeSmpFilter[st2][i] * 9 + c->nativeSmpWrap[st2][i] * 3
+               + c->nativeSmpMip[st2][i] + 1)
+            : 0);
+        nk ^= s;
+        nk *= 1099511628211ULL;
+        nsm ^= s;
+        nsm *= 1099511628211ULL;
+      }
+    }
+    if (c->lastNativeSrv[0].ptr == 0 || nk != c->lastNativeDescKey) {
+      const UINT srvBase = s3d_srv_block_n(c, 2 * S3D_MAX_TEX);
+      const UINT smpBase = s3d_smp_block(c, nsm);
+      for (int st2 = 0; st2 < 2; st2++) {
+        for (int i = 0; i < S3D_MAX_TEX; i++) {
+          s3d_write_srv(c, srvBase + (UINT)(st2 * S3D_MAX_TEX + i), c->nativeTex[st2][i]);
+        }
+      }
+      D3D12_GPU_DESCRIPTOR_HANDLE s0 = c->srvHeap->GetGPUDescriptorHandleForHeapStart();
+      s0.ptr += (SIZE_T)srvBase * c->srvInc;
+      D3D12_GPU_DESCRIPTOR_HANDLE p0 = c->smpHeap->GetGPUDescriptorHandleForHeapStart();
+      p0.ptr += (SIZE_T)smpBase * c->smpInc;
+      c->lastNativeSrv[0] = s0;
+      c->lastNativeSrv[1] = s0;
+      c->lastNativeSrv[1].ptr += (SIZE_T)S3D_MAX_TEX * c->srvInc;
+      c->lastNativeSmp[0] = p0;
+      c->lastNativeSmp[1] = p0;
+      c->lastNativeSmp[1].ptr += (SIZE_T)S3D_MAX_TEX * c->smpInc;
+      c->lastNativeDescKey = nk;
+    }
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SRV_VS, c->lastNativeSrv[0]);
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SRV_FS, c->lastNativeSrv[1]);
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SMP_VS, c->lastNativeSmp[0]);
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SMP_FS, c->lastNativeSmp[1]);
+  } else {
+    unsigned long long dk = 1469598103934665603ULL;
+    unsigned long long smpKey = 1469598103934665603ULL;
+    for (int i = 0; i < S3D_MAX_TEX; i++) {
+      dk ^= (unsigned long long)(uintptr_t)c->textures[i];
+      dk *= 1099511628211ULL;
+      const unsigned long long st = (unsigned long long)(c->samplerStateSet[i]
+                                     ? (c->samplerFilter[i] * 9 + c->samplerWrap[i] * 3 + c->samplerMip[i] + 1)
+                                     : 0);
+      dk ^= st;
+      dk *= 1099511628211ULL;
+      smpKey ^= st;
+      smpKey *= 1099511628211ULL;
+    }
+    if (c->lastSrvTable.ptr == 0 || dk != c->lastDescKey) {
+      const UINT srvBase = s3d_srv_block(c);
+      const UINT smpBase = s3d_smp_block(c, smpKey);
+      for (int i = 0; i < S3D_MAX_TEX; i++) s3d_write_srv(c, srvBase + (UINT)i, c->textures[i]);
+      D3D12_GPU_DESCRIPTOR_HANDLE st = c->srvHeap->GetGPUDescriptorHandleForHeapStart();
+      st.ptr += (SIZE_T)srvBase * c->srvInc;
+      D3D12_GPU_DESCRIPTOR_HANDLE pt = c->smpHeap->GetGPUDescriptorHandleForHeapStart();
+      pt.ptr += (SIZE_T)smpBase * c->smpInc;
+      c->lastSrvTable = st;
+      c->lastSmpTable = pt;
+      c->lastDescKey = dk;
+    }
+    // Same block to both stages: that IS Stage3D's shared index space.
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SRV_VS, c->lastSrvTable);
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SRV_FS, c->lastSrvTable);
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SMP_VS, c->lastSmpTable);
+    c->list->SetGraphicsRootDescriptorTable(S3D_ROOT_SMP_FS, c->lastSmpTable);
+  }
 
   // Constant buffers: the HLSL declares register(b0) in BOTH stages, so the two
   // root parameters carry the vertex and fragment register files respectively.
@@ -2904,6 +3057,7 @@ void s3d_flush_all_async(void) {
 // Defined with the render-target section further down the file, and needed here first.
 void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil);
 int s3d_bind_texture(void* ctx, int unit, void* tex, int hasChain);
+static int s3d_readback_into_bpp(S3DContext* c, S3DTexture* src, uint8_t* out, int bpp);
 static int s3d_readback_into(S3DContext* c, S3DTexture* src, uint8_t* out);
 
 static void s3d_native_reflect_stage(S3DContext* c, ID3DBlob* blob, int stage) {
@@ -3043,13 +3197,15 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor,
                    char* err, int errcap) {
   if (ctx == NULL || vs == NULL || fs == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
-  if (ncolor > 1) {
-    const char* msg = "this backend binds one colour attachment; the program declares more";
-    if (err && errcap > 0) snprintf(err, errcap, "stage3d_d3d: %s", msg);
-    fprintf(stderr, "stage3d_d3d: native program: %s\n", msg);
+  if (ncolor > 8) {
+    // Refused, not clamped: see stage3d_glue.mm for the same rule.
+    const char* msg = "a native program may declare at most 8 colour attachments";
+    if (err && errcap > 0) snprintf(err, errcap, "stage3d_d3d: %s (got %d)", msg, ncolor);
+    fprintf(stderr, "stage3d_d3d: native program: %s (got %d)\n", msg, ncolor);
     fflush(stderr);
     return 0;
   }
+  if (ncolor < 1) ncolor = 1;
   // Program identity for the compile cache is the translated vertex text the caller
   // owns (GC never moves it and one NativeProgram3D has exactly one), exactly as on
   // Metal. s3d_compile clears nativeMode, so it is set afterwards: a half-configured
@@ -3061,7 +3217,7 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor,
     return 0;
   }
   c->nativeMode = 1;
-  c->nativeNColor = (ncolor < 1) ? 1 : ncolor;
+  c->nativeProgNColor = ncolor;
   S3DProg* pr = s3d_live_prog(c);
   if (pr != NULL) {
     s3d_native_reflect_stage(c, pr->vs, 0);
@@ -3359,37 +3515,71 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
 
 void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {
   if (ctx == NULL || tex == NULL) return;
-  // D3D12's descriptor table is ONE index space visible to both stages (see
-  // s3d_make_root_sig), so a tN a vertex shader reads and the same tN a fragment
-  // shader reads are the same descriptor. `stage` is therefore only the compiler's.
-  (void)stage;
-  s3d_bind_texture(ctx, slot, tex, ((S3DTexture*)tex)->hasChain);
+  S3DContext* c = (S3DContext*)ctx;
+  if (stage < 0 || stage > 1 || slot < 0 || slot >= S3D_MAX_TEX) {
+    fprintf(stderr, "stage3d_d3d: native texture stage %d slot %d is outside this seam's "
+                    "range (stage 0..1, slot 0..%d); not bound\n", stage, slot, S3D_MAX_TEX - 1);
+    fflush(stderr);
+    return;
+  }
+  c->nativeTex[stage][slot] = (S3DTexture*)tex;
 }
 
 void s3d_native_set_sampler_state(void* ctx, int stage, int unit, int filter, int wrap, int mip) {
-  (void)stage;
-  s3d_set_sampler_state_i(ctx, unit, filter, wrap, mip);
+  if (ctx == NULL) return;
+  S3DContext* c = (S3DContext*)ctx;
+  if (stage < 0 || stage > 1 || unit < 0 || unit >= S3D_MAX_TEX) {
+    fprintf(stderr, "stage3d_d3d: native sampler stage %d unit %d is outside this seam's "
+                    "range (stage 0..1, unit 0..%d); not applied\n", stage, unit, S3D_MAX_TEX - 1);
+    fflush(stderr);
+    return;
+  }
+  c->nativeSmpFilter[stage][unit] = filter;
+  c->nativeSmpWrap[stage][unit] = wrap;
+  c->nativeSmpMip[stage][unit] = mip;
+  c->nativeSmpSet[stage][unit] = 1;
 }
 
 void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
   if (ctx == NULL) return;
+  S3DContext* c = (S3DContext*)ctx;
+  // The caller's depth texture is bound AS ITSELF when it carries a DSV view. A pass
+  // that only asks for depth without handing one in still gets the private D24S8 the
+  // AGAL RTT path builds -- that shape is AIR's and stays.
+  S3DTexture* dtex = (depth != NULL) ? (S3DTexture*)depth : NULL;
+  if (dtex != NULL && dtex->dsvSlot < 0) {
+    fprintf(stderr, "stage3d_d3d: the native pass's depth texture has no DSV view; "
+                    "depth is off\n");
+    fflush(stderr);
+    dtex = NULL;
+  }
+  if (dtex != NULL && colors != NULL && ncolors > 0 && colors[0] != NULL) {
+    const S3DTexture* c0 = (const S3DTexture*)colors[0];
+    if (dtex->width != c0->width || dtex->height != c0->height) {
+      fprintf(stderr, "stage3d_d3d: the native pass's depth texture is %dx%d but the colour "
+                      "attachment is %dx%d; depth is off\n",
+              dtex->width, dtex->height, c0->width, c0->height);
+      fflush(stderr);
+      dtex = NULL;
+    }
+  }
+  c->nativeDepth = dtex;
   if (colors == NULL || ncolors <= 0) {
+    for (int i = 0; i < 8; i++) c->nativeColors[i] = NULL;
+    c->nativeNColor = 1;
     s3d_set_render_target(ctx, NULL, 0);   // back to the back buffer
     return;
   }
-  if (ncolors > 1) {
-    static int warned = 0;
-    if (!warned) {
-      warned = 1;
-      fprintf(stderr, "stage3d_d3d: native pass binds %d colour attachments; this backend "
-                      "binds one (the rest are ignored)\n", ncolors);
-      fflush(stderr);
-    }
+  int n = ncolors;
+  if (n > 8) {
+    fprintf(stderr, "stage3d_d3d: native pass binds %d colour attachments; at most 8 "
+                    "are supported (the rest are not bound)\n", ncolors);
+    fflush(stderr);
+    n = 8;
   }
-  // The caller's depth TEXTURE is not bound as such: s3d_set_render_target creates a
-  // private D24S8 of the target's size, which is what the AGAL RTT path renders
-  // against. Only its PRESENCE matters here (a pass that asked for depth gets it).
-  s3d_set_render_target(ctx, colors[0], depth != NULL);
+  for (int i = 0; i < 8; i++) c->nativeColors[i] = (i < n) ? (S3DTexture*)colors[i] : NULL;
+  c->nativeNColor = n;
+  s3d_set_render_target(ctx, colors[0], (dtex == NULL && depth != NULL) ? 1 : 0);
 }
 
 // ---- native textures -------------------------------------------------------
@@ -3425,6 +3615,163 @@ static DXGI_FORMAT s3d_dxgi_from_fmt_id(int id) {
 // half-filled, since a mip-sampling draw would then read uninitialised levels (the
 // AIR-faithful behaviour for a chain-less texture is to drop the draw entirely --
 // see the gate in s3d_draw -- so "some levels exist" is the worst of both worlds).
+// ---- generateMipmaps for formats other than 8-bit BGRA8 ----
+//
+// A mip chain is a box filter, so each level is the mean of a 2x2 block of the level
+// above. The sample is read into float regardless of the storage format: averaging a
+// half-float chain in 8 bits would band an HDR ramp long before the bloom saw it.
+
+enum { S3D_MIP_U8 = 0, S3D_MIP_F16 = 1, S3D_MIP_F32 = 2 };
+
+static float s3d_half_to_float(uint16_t h) {
+  const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+  const uint32_t exp = (uint32_t)(h >> 10) & 0x1Fu;
+  const uint32_t man = (uint32_t)(h & 0x3FFu);
+  uint32_t bits;
+  if (exp == 0) {
+    if (man == 0) {
+      bits = sign;                                       // +-0
+    } else {
+      // Subnormal: the value is man * 2^-24, so shift the leading 1 up to bit 10 and
+      // drop the exponent by one per shift.
+      uint32_t m = man;
+      int shift = 0;
+      while ((m & 0x400u) == 0) { m <<= 1; shift++; }
+      m &= 0x3FFu;
+      bits = sign | ((uint32_t)(127 - 14 - shift) << 23) | (m << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (man << 13);             // inf / nan
+  } else {
+    bits = sign | ((exp + 127u - 15u) << 23) | (man << 13);
+  }
+  float f;
+  memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+static uint16_t s3d_float_to_half(float f) {
+  uint32_t x;
+  memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const uint32_t fexp = (x >> 23) & 0xFFu;
+  const uint32_t man = x & 0x7FFFFFu;
+  if (fexp == 0xFFu) return (uint16_t)(sign | 0x7C00u | (man ? 0x200u : 0u));  // inf / nan
+  const int32_t exp = (int32_t)fexp - 127 + 15;
+  if (exp >= 31) return (uint16_t)(sign | 0x7C00u);      // overflow -> inf
+  if (exp <= 0) {
+    if (exp < -10) return (uint16_t)sign;                // underflow -> 0
+    const uint32_t m = man | 0x800000u;                  // restore the implicit 1
+    const int shift = 14 - exp;
+    uint32_t h = m >> shift;
+    if ((m >> (shift - 1)) & 1u) h++;                    // round to nearest
+    return (uint16_t)(sign | h);
+  }
+  // A carry out of the mantissa here lands in the exponent, which is the correct
+  // rounding (the largest finite mantissa + 1 is the next binade, not a wrapped one).
+  uint32_t h = ((uint32_t)exp << 10) | (man >> 13);
+  if ((man >> 12) & 1u) h++;
+  return (uint16_t)(sign | h);
+}
+
+// Bytes per pixel, how a sample decodes, and how many channels it carries. Returns 0 for
+// a format this backend cannot chain, so the caller reports rather than guesses.
+static int s3d_mip_format(DXGI_FORMAT f, int* bpp, int* kind, int* comps) {
+  switch (f) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+      *bpp = 4; *kind = S3D_MIP_U8; *comps = 4; return 1;
+    case DXGI_FORMAT_R8_UNORM:
+      *bpp = 1; *kind = S3D_MIP_U8; *comps = 1; return 1;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      *bpp = 8; *kind = S3D_MIP_F16; *comps = 4; return 1;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+      *bpp = 16; *kind = S3D_MIP_F32; *comps = 4; return 1;
+    case DXGI_FORMAT_R32_FLOAT:
+      *bpp = 4; *kind = S3D_MIP_F32; *comps = 1; return 1;
+    default:
+      return 0;
+  }
+}
+
+static void s3d_mip_load(const uint8_t* p, int kind, int comps, float* out) {
+  if (kind == S3D_MIP_U8) {
+    for (int i = 0; i < comps; i++) out[i] = (float)p[i] * (1.0f / 255.0f);
+  } else if (kind == S3D_MIP_F16) {
+    uint16_t h[4];
+    memcpy(h, p, (size_t)comps * sizeof(uint16_t));
+    for (int i = 0; i < comps; i++) out[i] = s3d_half_to_float(h[i]);
+  } else {
+    float v[4];
+    memcpy(v, p, (size_t)comps * sizeof(float));
+    for (int i = 0; i < comps; i++) out[i] = v[i];
+  }
+  for (int i = comps; i < 4; i++) out[i] = 0.0f;
+}
+
+static void s3d_mip_store(uint8_t* q, int kind, int comps, const float* v) {
+  if (kind == S3D_MIP_U8) {
+    for (int i = 0; i < comps; i++) {
+      float f = v[i] * 255.0f + 0.5f;
+      if (!(f > 0.0f)) f = 0.0f;                         // also catches NaN
+      if (f > 255.0f) f = 255.0f;
+      q[i] = (uint8_t)f;
+    }
+  } else if (kind == S3D_MIP_F16) {
+    uint16_t h[4];
+    for (int i = 0; i < comps; i++) h[i] = s3d_float_to_half(v[i]);
+    memcpy(q, h, (size_t)comps * sizeof(uint16_t));
+  } else {
+    float f[4];
+    for (int i = 0; i < comps; i++) f[i] = v[i];
+    memcpy(q, f, (size_t)comps * sizeof(float));
+  }
+}
+
+static void s3d_generate_mips_generic(S3DContext* c, S3DTexture* t, int bpp, int kind,
+                                      int comps) {
+  const UINT pitch = s3d_align256((UINT)t->width * (UINT)bpp);
+  uint8_t* src = (uint8_t*)malloc((size_t)pitch * (size_t)t->height);
+  if (src == NULL) return;
+  if (!s3d_readback_into_bpp(c, t, src, bpp)) { free(src); return; }
+  int pw = t->width, ph = t->height;
+  UINT spitch = pitch;
+  for (int lv = 1; lv < t->mips; lv++) {
+    const int nw = pw > 1 ? pw / 2 : 1;
+    const int nh = ph > 1 ? ph / 2 : 1;
+    uint8_t* dst = (uint8_t*)malloc((size_t)nw * (size_t)nh * (size_t)bpp);
+    if (dst == NULL) break;
+    for (int y = 0; y < nh; y++) {
+      const int y0 = (ph > 1) ? y * 2 : 0;
+      const int y1 = (ph > 1) ? (y0 + 1 < ph ? y0 + 1 : y0) : y0;
+      for (int x = 0; x < nw; x++) {
+        const int x0 = (pw > 1) ? x * 2 : 0;
+        const int x1 = (pw > 1) ? (x0 + 1 < pw ? x0 + 1 : x0) : x0;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int xs[2] = {x0, x1};
+        const int ys[2] = {y0, y1};
+        for (int k = 0; k < 4; k++) {
+          float v[4];
+          const int px = xs[k & 1], py = ys[k >> 1];
+          s3d_mip_load(src + (size_t)py * spitch + (size_t)px * (size_t)bpp, kind, comps, v);
+          for (int ch = 0; ch < comps; ch++) acc[ch] += v[ch];
+        }
+        for (int ch = 0; ch < comps; ch++) acc[ch] *= 0.25f;
+        s3d_mip_store(dst + ((size_t)y * (size_t)nw + (size_t)x) * (size_t)bpp, kind, comps,
+                      acc);
+      }
+    }
+
+    s3d_upload_region_bpp(c, t, lv, nw, nh, dst, nw, bpp);
+    free(src);
+    src = dst;
+    spitch = (UINT)nw * (UINT)bpp;
+    pw = nw;
+    ph = nh;
+  }
+  free(src);
+}
+
 void s3d_generate_mips(void* ctx, void* tex) {
   if (ctx == NULL || tex == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
@@ -3432,14 +3779,15 @@ void s3d_generate_mips(void* ctx, void* tex) {
   if (t->mips <= 1) return;
   if (!s3d_revive_texture(c, t)) return;
   if (t->format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-    static int warned = 0;
-    if (!warned) {
-      warned = 1;
+    int bpp = 0, kind = 0, comps = 0;
+    if (!s3d_mip_format(t->format, &bpp, &kind, &comps)) {
       fprintf(stderr, "stage3d_d3d: generateMipmaps: format %d is not generated on this "
-                      "backend (only 8-bit BGRA8 is); the levels above 0 stay uninitialised\n",
+                      "backend; the levels above 0 stay uninitialised\n",
               (int)t->format);
       fflush(stderr);
+      return;
     }
+    s3d_generate_mips_generic(c, t, bpp, kind, comps);
     return;
   }
   const UINT pitch = s3d_align256((UINT)t->width * 4u);
@@ -3535,10 +3883,10 @@ void* s3d_create_texture_fmt(void* ctx, int width, int height, int fmtId,
 
 // Copy one texture into a READBACK-heap buffer and memcpy the rows out. Returns 1
 // on success.
-static int s3d_readback_into(S3DContext* c, S3DTexture* src, uint8_t* out) {
-  if (src == NULL || out == NULL) return 0;
+static int s3d_readback_into_bpp(S3DContext* c, S3DTexture* src, uint8_t* out, int bpp) {
+  if (src == NULL || out == NULL || bpp <= 0) return 0;
   s3d_batch_end(c, 1);
-  const UINT rowPitch = s3d_align256((UINT)src->width * 4u);
+  const UINT rowPitch = s3d_align256((UINT)src->width * (UINT)bpp);
   const UINT bytes = rowPitch * (UINT)src->height;
   if (c->rbBuf == NULL || c->rbBytes < bytes) {
     if (c->rbBuf) { c->rbBuf->Release(); c->rbBuf = NULL; }
@@ -3603,13 +3951,17 @@ static int s3d_readback_into(S3DContext* c, S3DTexture* src, uint8_t* out) {
   D3D12_RANGE rr = { 0, (SIZE_T)bytes };
   if (FAILED(c->rbBuf->Map(0, &rr, &map)) || map == NULL) return 0;
   for (int y = 0; y < src->height; y++) {
-    memcpy(out + (size_t)y * (size_t)src->width * 4u,
+    memcpy(out + (size_t)y * (size_t)src->width * (size_t)bpp,
            (const uint8_t*)map + (size_t)y * rowPitch,
-           (size_t)src->width * 4u);
+           (size_t)src->width * (size_t)bpp);
   }
   D3D12_RANGE wr = { 0, 0 };
   c->rbBuf->Unmap(0, &wr);
   return 1;
+}
+
+static int s3d_readback_into(S3DContext* c, S3DTexture* src, uint8_t* out) {
+  return s3d_readback_into_bpp(c, src, out, 4);
 }
 
 // Read back the back-buffer target (drawToBitmapData reads the frame target, not

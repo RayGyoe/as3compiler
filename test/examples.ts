@@ -403,6 +403,10 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // s3d-mrt.as（MRT，v0.4.454）钉 setRenderToTexture 第 5 参的多附件路由与错误门；
   // 像素断言只钉 D3D12（Metal/WebGL 已实现但未实机定标，示例内报明跳过）。
   's3d-mrt.as': ['--manifest', join(dir, 's3d-mrt.build.json')],
+  // s3d-native-mrt.as 钉原生通道（Context3DNative.setRenderTargets）的多附件绑定、
+  // 8 附件上限、以及「程序写得比绑得多 ⇒ 丢 draw」这条与 AGAL 臂方向相反的规则；
+  // 它要真实 GPU 后端与 shader 库，所以 manifest 是 s3d-mrt + shader_compiler 的合并。
+  's3d-native-mrt.as': ['--features', 'native-shader', '--manifest', join(dir, 's3d-native-mrt.build.json')],
   // oom-cxx.as needs a C++ allocation to refuse, i.e. the Skia glue -- the only
   // place C++ enters the link -- so it takes the same manifest shape as bakecrisp.
   'oom-cxx.as': ['--manifest', join(dir, 'oom-cxx.build.json')],
@@ -623,6 +627,7 @@ const EXAMPLE_REQUIRES: Record<string, string> = {
   // THIS host). A fresh clone has no such directory, so the unit skips loudly with
   // the command that creates it rather than failing at the linker.
   'native-shader-probe.as': join(dir, '..', 'vendor', 'shader', 'lib'),
+  's3d-native-mrt.as': join(dir, '..', 'vendor', 'shader', 'lib'),
   // The FFmpeg archives are VENDORED per platform (vendor/ffmpeg/lib/<key>) and only
   // exist where someone ran the provisioning script; the manifest's link-paths would
   // otherwise fail at the linker instead of saying why.

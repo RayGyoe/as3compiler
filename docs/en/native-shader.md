@@ -674,6 +674,48 @@ manifest pinned `../vendor/shader/lib/macos-arm64` and needed a separate zlib on
 
 ---
 
+### 6.15 Native-channel multiple render targets (stage 477, v0.4.459)
+
+**Surface**: `Context3DNative.setRenderTargets` now takes up to 8 colour attachments (was 4). The AGAL arm (`Context3D.setRenderToTexture`'s 5th parameter) **keeps AIR's `[0..3]` and `#3770`** -- that range is measured against adl 51.4.1, so widening it would rewrite an AIR-defined behaviour; the native channel has no AIR counterpart, so 8 there is an enhancement.
+
+**D3D12**: `s3d_native_use` used to refuse `ncolor > 1` outright and `s3d_native_set_targets` bound only `colors[0]`, so a native MRT pass could not run on Windows at all. The backend now owns an attachment table (`nativeColors[8]`) and the PSO's `RTVFormats`, the binding and the clear all read it.
+
+**Metal**: fixes a silently dropped draw -- the blend-variant key carried only attachment 0's format while `s3d_make_pso` bakes every attachment's, so two target sets differing only above attachment 0 shared one pipeline and Metal refused the pass. The key now carries attachments 1..7 in explicit slots rather than a hash: a collision here is a silently wrong pipeline, not a cache miss.
+
+**All three backends**: `nativeNColor` was written by both the program's output count and the bound target count, the later writer winning (under the ordinary `setRenderTargets` -> `useProgram` -> `draw` order, the program count won). It is now split into `nativeProgNColor` and `nativeNColor`. The native draw gate runs opposite to the AGAL one: binding more targets than the program writes is legal (each attachment loads and stores on its own, so an unwritten slot keeps its contents), while an output with no attachment behind it is reported and drops the draw.
+
+**Measured**: `examples/s3d-native-mrt.as` (D3D12) -- attachment 0 red, attachment 1 green (half-float, proving the PSO bakes `RTVFormats` per attachment), 9 attachments -> `#2004`, 8 accepted, a 2-output program on 1 target drops the draw, a third bound target keeps its contents. **The same change on Metal and WebGL2 is not measured on this host** (Windows).
+
+**Build constraint**: the native channel plus Skia collide on `windows-x64` (Skia ships `spirv_cross.lib`, which duplicates the shader archives' `spirv-cross-*.lib`); `windows-x86` does not, so the probe uses `architecture: "32"`.
+
+**Not done this round** (the rest of the same priority list): D3D12 per-stage sampler slots (both stages still share one 8-entry index space), binding the caller's depth texture for real (still a boolean, private D24S8), `generateMipmaps` for formats other than BGRA8, per-slot blend/writeMask on the AGAL arm, and turning the silent clamps into reported errors.
+
+### 6.16 Caller depth textures, per-stage sampler slots, clamps and the channel reset (stage 478, v0.4.460)
+
+**Caller depth texture**. `s3d_native_set_targets` used to pass the depth argument to `s3d_set_render_target` as a boolean, which builds a private D24S8; the pointer itself was never stored or bound, so a native pass that wanted a real depth attachment (sampled afterwards, or one whose format the PSO's `DSVFormat` has to match) got an unrelated private buffer. The depth texture is now bound as itself (`nativeDepth`), and a missing DSV view or a size that disagrees with the colour attachment is reported and turns depth off. A pass that only asks for depth without handing one in still gets the private D24S8: that shape is the AGAL RTT path's and is AIR-defined.
+
+**Per-stage sampler slots**. The D3D12 native channel shared one 8-entry index space with the AGAL arm (root parameters 2/3, `ShaderVisibility ALL`) and `s3d_native_bind_texture` discarded the stage, so a vertex `t0` and a fragment `t0` were the same texture. Giving each stage its own table hit a hard constraint: **a VERTEX-only register range may not overlap an ALL-visible one**, and D3D12 rejects the signature outright. There is therefore no ALL table any more: root parameters 2/3 are the VS and FS SRV tables, and the two sampler tables follow the block CBVs; the AGAL arm binds the SAME block to both, which is Stage3D's shared index space, and AGAL4's vertex `tld` still reads a table it can see (it is VERTEX-visible now, not PIXEL-only). The sampler heap is the other constraint: `256 x 8 = 2048` is exactly `D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE`, so a 16-entry block (VS 8 + FS 8) halves the distinct-state cache to 128.
+
+**Clamps now report**. `ncolor > 8` and WebGL2's out-of-range slots were silently truncated; a program declaring more than 8 colour attachments is now refused rather than truncated, and a target set above 8 says which attachments it dropped. `Context3DNative.setRenderTargets` already throws `#2004` on the AS3 side, so these two are the backend's defence against a C caller bypassing it.
+
+**Channel reset**. Metal and WebGL2 had no way to clear `nativeMode`: after one native pass, switching to an AGAL program left it set, so the AGAL draw took the native branch of every read point. Both set `nativeMode` BEFORE calling `s3d_compile` (the seeded pipeline built inside reads it), so D3D12's unconditional clear at the top of `s3d_compile` cannot be copied; a one-shot `compilingNative` flag tells the two apart.
+
+**WebGL2 `glDrawBuffers`**. The native target set is cached by identity and its draw buffers were set once at creation, while the AGAL combined FBO re-states them on every bind; reusing that FBO after another pass changed them wrote the wrong attachments. They are now re-stated on every bind.
+
+**Measured** (`examples/s3d-native-mrt.as`, D3D12): a new fifth case -- vertex-stage `uTexV` bound to red, fragment-stage `uTexF` bound to green, read back as yellow `0xFFFF00` (under a shared index space the two would collide on one slot and the result would be pure red or pure green). **Metal and WebGL2 are not measured on this host.**
+
+**Not done**: per-slot blend/writeMask on the AGAL arm -- AIR's `setBlendFactors` applies to every attachment, so `IndependentBlendEnable = FALSE` is correct alignment rather than a defect; it is the native channel that needs per-attachment blending (`native-shader.md` 6.5 b), and that needs a new AS3 API. The other item is D3D12 `generateMipmaps` for formats other than BGRA8 (only 8-bit BGRA8 is generated today; other formats report that the levels above 0 stay uninitialised).
+
+### 6.17 Non-BGRA8 mip chains, and the native channel's silent mipfilter downgrade (stage 479, v0.4.461)
+
+**Mip chains**. `s3d_generate_mips` only recognised 8-bit BGRA8 and reported every other format as "levels above 0 stay uninitialised". Two things blocked it, not one: `s3d_readback_into` and `s3d_upload_region` hardcode 4 bytes per pixel in both the row pitch and the memcpy (their D3D footprints already use `t->format`, so only the stride was wrong, and a half-float level would be read and written at half its real stride); and the box filter accumulates `uint32_t`, which cannot hold a half. Both functions are now parameterised by bpp with the 8-bit callers on a wrapper, and the filter goes through `s3d_mip_format` into a float load/store. **The BGRA8 integer path is left exactly as it was** -- existing examples measure against its truncating divide, and a float round-trip would move that rounding.
+
+**A root cause found on the way**. The probe's first read of level 6 came back pure green 1.0 instead of 0.5, while the CPU side printed exactly 0.5. That pointed at the sampler: `s3d_write_sampler_state` expresses MIPNONE as `MaxLOD = 0` (the AIR semantic, and what keeps a chain-less texture from being sampled out of its unwritten levels), so `SampleLevel(tex, uv, 6.0)` was clamped to level 0. Turning mip filtering on explicitly in the probe still gave 1.0 -- because `Context3DNative.setSamplerStateAtStage` compares only `"nearest"` / `"linear"` (the `Context3DTextureFilter` spellings) while `Context3DMipFilter`'s values are `"mipnone"` / `"mipnearest"` / `"miplinear"`: **every mip filter was silently downgraded to MIPNONE, with no diagnostic**. The AGAL arm parses `mipnearest`/`miplinear` correctly in all three backends; only the native channel was wrong. Both spellings are accepted now.
+
+**Measured** (`examples/s3d-native-mrt.as`, D3D12): a new sixth case -- a half-float 64x64 target whose level 0 is green on top and black below; after `generateMipmaps`, an explicit `textureLod(uTex, vUV, 6.0)` reads back 0.5 green (red and blue are 0, which rules out "the whole chain was written as a constant"). The diagnostic prints were removed.
+
+**Not done**: `s3d_readback` (`drawToBitmapData`) still reads back at 4 bytes per pixel, so reading the pixels of a half-float render target is still wrong -- a separate gap; this stage only guarantees the mip chain.
+
 ## 7. AS side (asaot3d) work list
 
 The AS side is the engine: wire the compiler's pipe into a three.js-style author API. This section first

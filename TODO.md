@@ -25254,3 +25254,60 @@ D3D12。
 实测样例；b8..b15 之外的寄存器一律拒绝（shim 目前只会产生 b8 起）；`stage3d/d3d-glue` 组仍有 1 条**既有红**
 （「all four Stage3D composite paths draw with kSrc」断言 `vendor/skia_glue.cc` 里有 2 处 `kSrc`、实际 1 处，
 该文件 `git status` 为空、最近由并发的 Lottie 提交改动），与本阶段无关。
+### 阶段四百七十七：原生通道多渲染目标（Mac/Win/WebGL2 对齐，v0.4.458 → v0.4.459）✅ 已完成
+
+**为什么**：Mac/Win 能力审计里「原生 MRT」是 D3D12 最大的单点缺口 —— Windows 上 `s3d_native_use` 对 `ncolor > 1` 直接拒绝，`s3d_native_set_targets` 只绑 `colors[0]`。HDR 后处理链与 G-buffer 都建立在多附件上，所以它排在 per-stage 采样槽与 caller 深度纹理之前。
+
+**做了什么**：
+
+① **上限 4 → 8，但只在原生通道**。`Context3DNative.setRenderTargets` 是增强路径（AIR 无对应物），上限抬到 8；AGAL 臂的 `Context3D.setRenderToTexture` 第 5 参**保持 AIR 的 `[0..3]` 与 `#3770`**（adl 51.4.1 实测），三后端的 AGAL 槽表（`rtSlots[4]`）跟着不动。
+
+② **D3D12 原生 MRT 打通**。新增 `nativeColors[8]`，`s3d_bind_target` 的 want 集合、PSO 的 `nrt`/`RTVFormats`、clear 的附件扫掠都按当前通道选表；`s3d_native_use` 不再拒绝多输出程序。
+
+③ **Metal 变体键缺陷**。`fmtKey` 只含附件 0 的格式，而 `s3d_make_pso` 烘全部附件 —— 只在上层附件不同的两个目标集会共用一条管线并被 Metal 拒掉整笔 draw。改为 `fmtRest[7]` 显式逐槽比较（不用哈希：这里的冲突是静默错管线，不是缓存未命中）。
+
+④ **`nativeNColor` 双语义拆分**。它此前被「程序输出数」（`s3d_native_use`）与「已绑目标数」（`s3d_native_set_targets`）两个写点共用，而所有读点都按附件数用；典型顺序下程序数覆盖目标数，于是「程序写 2 个、绑 4 个」只绑 2 个附件（两个静默不写），反向则绑到 nil 纹理被后端拒。三后端统一拆成 `nativeProgNColor` / `nativeNColor`，并加原生通道的 draw 门：**绑得比程序写得多合法**（各附件自己 load/store），**程序写得比绑得多报明并丢 draw**。
+
+⑤ **单元钉子**：`stage3d/mrt-attachments` 两条旧钉随文本更新（钉子移到新形态而不是删掉 —— 不再匹配任何东西的钉子会永远通过），新增 4 条钉原生 MRT 的结构不变量，其中一条专门钉「原生 8 / AGAL 保持 AIR 的 `[0..3]`」防回退。
+
+**实测**：`examples/s3d-native-mrt.as`（新增，32 位）D3D12 全过 —— 附件 0 红、附件 1 绿（半浮点，证 PSO 按各自格式烘 `RTVFormats`）、9 附件报 `#2004`、8 附件接受、2 输出绑 1 目标丢 draw、绑 3 目标时第三个保持内容。`s3d-mrt.as`（AGAL 臂）与 `native-shader-probe.as` 回归通过。
+
+**未实测**：Metal 与 WebGL2 的同一改动只做了源级钉子，本机（Windows）无法实机验证，不写「已通过」。
+
+**环境约束**：原生通道 + Skia 在 `windows-x64` 下符号冲突（Skia 自带 `spirv_cross.lib` 与 shader 库的 `spirv-cross-*.lib` 重复），`windows-x86` 不冲突 —— 探针的 manifest 因此是 `architecture: "32"`，并**不再手动列 shader 源与库**（`applyFeatureDeps` 按 `--features native-shader` 注入，手动列会与之重复）。
+
+**本轮未做**（同一优先级下的剩余项，按序）：D3D12 per-stage 采样槽（两阶段仍共享 8 个索引空间，root sig 用 `ShaderVisibility ALL`）、caller 深度纹理真实绑定（仍当布尔、自建 D24S8）、非 BGRA8 的 `generateMipmaps`、AGAL 臂逐 slot blend/writeMask（`IndependentBlendEnable = FALSE`）、静默钳制改报错（`ncolor > 8`、slot 越界、未知格式 id）。
+### 阶段四百七十八：caller 深度纹理、per-stage 采样槽、钳制报明与通道复位（v0.4.459 → v0.4.460）✅ 已完成
+
+**为什么**：阶段四百七十七把原生 MRT 打通之后，同一条链上剩下的三处会直接挡住 HDR 后处理与 G-buffer：原生通道拿不到 caller 的深度纹理、顶点与片元共用一张纹理表、以及几个静默钳制会把「少画了附件」伪装成正常画面。
+
+**做了什么**：
+
+① **caller 深度纹理真实绑定**。`s3d_native_set_targets` 不再把 depth 当布尔；`nativeDepth` 保存纹理并作为 DSV 绑定，PSO 的 `DSVFormat` 与 clear 都跟着它走。没有 DSV 视图、或尺寸与颜色附件不符时报明并关深度；只声明要深度而没给纹理的 pass 仍走私有 D24S8（AGAL RTT 路径的形状，AIR 语义不动）。
+
+② **per-stage 采样槽**。D3D12 原生通道此前与 AGAL 臂共用 8 项索引空间（`ShaderVisibility ALL`），`s3d_native_bind_texture` 丢弃 stage。直接加 per-stage 表会被 D3D12 拒签 —— **VERTEX-only 的 register 范围不能与 ALL-visible 的重叠**。于是**取消 ALL 表**：root parameter 2/3 分别是 VS/FS 的 SRV 表，两张采样器表接在 block CBV 之后；AGAL 臂对两张绑同一个块（= Stage3D 的共享索引空间，AGAL4 的顶点 `tld` 仍读得到）。采样器堆 `256 x 8 = 2048` 正是 `D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE`，每块变 16 项后状态缓存折半到 128。
+
+③ **钳制改报明**：三后端 `ncolor > 8` 由截断改为拒绝，WebGL2 slot 越界由静默 `continue` 改为报明。
+
+④ **Metal/WebGL2 的 `nativeMode` 复位**：两者的 `s3d_native_use` 都在 `s3d_compile` **之前**设标志（函数内建的种子管线要读它），不能照搬 D3D12 在 `s3d_compile` 开头无条件清零，改用一次性 `compilingNative` 标志。
+
+⑤ **WebGL2 `glDrawBuffers` 每次绑定重申**（此前原生 FBO 只在创建时设一次）。
+
+**实测**：`examples/s3d-native-mrt.as` 新增第 5 项 —— 顶点 `uTexV` 绑红、片元 `uTexF` 绑绿，读回黄 `0xFFFF00`（共享索引空间下两者撞同一槽位，结果会是纯红或纯绿）。`s3d-mrt.as`（AGAL 臂）与 `native-shader-probe.as` 回归通过。
+
+**没做**：AGAL 臂逐 slot blend/writeMask —— AIR 的 `setBlendFactors` 作用于全部附件，`IndependentBlendEnable = FALSE` 是正确对齐而非缺陷；需要逐附件混合的是原生通道（`native-shader.md` §6.5 b），那要新增 AS3 API。另一项是 D3D12 非 BGRA8 的 `generateMipmaps`。
+### 阶段四百七十九：非 BGRA8 的 mip 链 + 原生通道 mipfilter 的静默降级（v0.4.460 → v0.4.461）✅ 已完成
+
+**为什么**：阶段四百七十八把原生通道的 per-stage 采样槽打通之后，HDR 链上最后一处硬缺口是 mip —— `s3d_generate_mips` 只认 8 位 BGRA8，其余格式一律报明「未生成」，而 HDR 后处理（bloom 的多级降采样）恰恰跑在半浮点上。
+
+**做了什么**：
+
+① **读回/上传按 bpp 参数化**。`s3d_readback_into` 与 `s3d_upload_region` 的 row pitch 和 memcpy 都硬编码 4 字节/像素（D3D footprint 本来就用 `t->format`，错的只有 stride），半浮点会按一半步长读写。两个函数改成 `_bpp` 版本，8 位的 5 个调用点走包装保持原样。
+
+② **浮点 box filter**。`s3d_mip_format` 按 DXGI 格式给出 bpp / 解码方式 / 通道数，`s3d_mip_load`/`s3d_mip_store` 在 float 上求平均（含半浮点双向转换）。**BGRA8 的整数路径原样保留** —— 现有示例量的就是它的截断舍入，换浮点会移动那个舍入。
+
+③ **顺带修的根因**（本来不在计划内，是探针读回 1.0 而 CPU 侧打印 0.5 才暴露的）：`Context3DNative.setSamplerStateAtStage` 的 emit 侧只比较 `"nearest"` / `"linear"`（`Context3DTextureFilter` 的拼写），而 `Context3DMipFilter` 的值是 `"mipnone"` / `"mipnearest"` / `"miplinear"` —— **任何 mip 过滤都被静默降级成 MIPNONE，无诊断**。D3D12 把 MIPNONE 表达为 `MaxLOD = 0`，于是显式 `textureLod(tex, uv, 6.0)` 被 clamp 到 level 0。AGAL 臂三后端都正确，只有原生通道写错。两种拼写现在都接受。
+
+**实测**：`examples/s3d-native-mrt.as` 新增第 6 项 —— 半浮点 64x64 目标，level 0 上半绿下半黑，`generateMipmaps` 后显式 `textureLod(uTex, vUV, 6.0)` 读回 0.5 的绿（红蓝为 0，顺带排掉「整条链被写成常量」）。诊断打印已删。`s3d-mrt.as`、`native-shader-probe.as` 回归通过。
+
+**没做**：`s3d_readback`（`drawToBitmapData`）仍按 4 字节/像素读回，读半浮点渲染目标的像素仍然是错的 —— 独立缺口，本次只保证 mip 链。
