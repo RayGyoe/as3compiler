@@ -334,3 +334,48 @@ export function checkNativeShaderUniformBlocks(): string[] {
 }
 
 registerGroup('native-shader/uniform-blocks', checkNativeShaderUniformBlocks);
+
+// Stage 477 split the two colour counts apart (nativeProgNColor / nativeNColor) and
+// added a draw gate that drops a draw whose program writes more attachments than the
+// target set binds. Two properties follow from that gate, and neither is visible in a
+// screenshot until it is wrong:
+//   * the back buffer IS one attachment, so a program that never calls
+//     setRenderTargets/setBackBuffer must still start from nativeNColor == 1. A
+//     zero-initialised field made the gate drop EVERY draw of a 1-output program --
+//     a black frame with no other symptom (measured in apps/shader-m30 on Metal and
+//     WebGL2, and in neither of them on D3D12, whose back-buffer branch sets 1);
+//   * "binding more targets than the program writes keeps their contents" has to mean
+//     the same thing on every backend, which needs a new texture to start from a
+//     defined value: Metal leaves it UNDEFINED while D3D12 zero-initialises a
+//     committed resource (measured 0xff00ff against 0x000000, examples/s3d-native-mrt.as #4).
+export function checkNativeShaderTargetInit(): string[] {
+  const bad: string[] = [];
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+
+  for (const [name, src] of [['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl]] as const) {
+    const create = src.slice(src.indexOf('void* s3d_create('));
+    const createBody = create.slice(0, create.indexOf('\n}\n'));
+    if (!/c->nativeNColor = 1;/.test(createBody)) {
+      bad.push(`${name}: s3d_create must start nativeNColor at 1 (the back buffer is one attachment)`);
+    }
+    // The gate itself must stay: without it an output with no attachment behind it is
+    // dropped by the driver without a word.
+    if (!/c->nativeMode && c->nativeProgNColor > c->nativeNColor/.test(src)) {
+      bad.push(`${name}: the native draw gate must still refuse a program that writes more attachments than are bound`);
+    }
+  }
+
+  // Metal only: a renderable colour texture starts from a defined value, and a mip
+  // chain must not leave its upper levels unwritten.
+  const createTex = metal.slice(metal.indexOf('void* s3d_create_texture_fmt('));
+  const createTexBody = createTex.slice(0, createTex.indexOf('\n}\n'));
+  if (!/if \(renderable && !isDepth\)/.test(createTexBody)
+      || !/MTLLoadActionClear/.test(createTexBody)
+      || !/generateMipmapsForTexture:t/.test(createTexBody)) {
+    bad.push('stage3d_glue.mm: a new renderable colour texture must be cleared (and its mip chain propagated) so an unwritten attachment reads the same as on D3D12');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/target-init', checkNativeShaderTargetInit);

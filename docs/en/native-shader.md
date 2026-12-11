@@ -542,7 +542,7 @@ language — translating it to MSL and then running it in a browser is a trip ar
 | Linked tool libs | links `vendor/glslang`, `vendor/SPIRV-Cross` (host archives) | **not linked** (`shader_compiler.cc` is not built; there is no SPIRV-Cross in wasm) |
 | Reflection source | SPIRV-Cross's `spvc_*` resource list | **the driver**: `glGetActiveUniform` / `glGetActiveAttrib` on the linked program |
 | Slot semantics | `spvc_compiler_msl_get_automatic_resource_binding`: `[[buffer(N)]]` / `[[texture(N)]]` | the same semantics: **numbered from 0 per (kind, stage)** (see below) |
-| Limits | 31 buffers / 31 textures (per stage) | 16 texture units (both stages **share** one global unit namespace) |
+| Limits | the host's own staging table: **32 loose-uniform slots x 256 bytes per stage**, 8 blocks per stage, 16 samplers on Metal. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity -- see the zh 6.14 | 16 texture units (both stages **share** one global unit namespace) |
 
 `test/unit/native-shader.ts` pins this contract in four assertions: wasm accepts the feature, wasm does not
 build `shader_compiler.cc`, wasm does not link `glslang`/`SPIRV-Cross`, and native still builds the shim when
@@ -684,7 +684,7 @@ manifest pinned `../vendor/shader/lib/macos-arm64` and needed a separate zlib on
 
 **All three backends**: `nativeNColor` was written by both the program's output count and the bound target count, the later writer winning (under the ordinary `setRenderTargets` -> `useProgram` -> `draw` order, the program count won). It is now split into `nativeProgNColor` and `nativeNColor`. The native draw gate runs opposite to the AGAL one: binding more targets than the program writes is legal (each attachment loads and stores on its own, so an unwritten slot keeps its contents), while an output with no attachment behind it is reported and drops the draw.
 
-**Measured**: `examples/s3d-native-mrt.as` (D3D12) -- attachment 0 red, attachment 1 green (half-float, proving the PSO bakes `RTVFormats` per attachment), 9 attachments -> `#2004`, 8 accepted, a 2-output program on 1 target drops the draw, a third bound target keeps its contents. **The same change on Metal and WebGL2 is not measured on this host** (Windows).
+**Measured**: `examples/s3d-native-mrt.as` (D3D12) -- attachment 0 red, attachment 1 green (half-float, proving the PSO bakes `RTVFormats` per attachment), 9 attachments -> `#2004`, 8 accepted, a 2-output program on 1 target drops the draw, a third bound target keeps its contents. Measuring the Metal and WebGL2 arms afterwards surfaced one defect each (both fixed); see 6.18.
 
 **Build constraint**: the native channel plus Skia collide on `windows-x64` (Skia ships `spirv_cross.lib`, which duplicates the shader archives' `spirv-cross-*.lib`); `windows-x86` does not, so the probe uses `architecture: "32"`.
 
@@ -702,7 +702,7 @@ manifest pinned `../vendor/shader/lib/macos-arm64` and needed a separate zlib on
 
 **WebGL2 `glDrawBuffers`**. The native target set is cached by identity and its draw buffers were set once at creation, while the AGAL combined FBO re-states them on every bind; reusing that FBO after another pass changed them wrote the wrong attachments. They are now re-stated on every bind.
 
-**Measured** (`examples/s3d-native-mrt.as`, D3D12): a new fifth case -- vertex-stage `uTexV` bound to red, fragment-stage `uTexF` bound to green, read back as yellow `0xFFFF00` (under a shared index space the two would collide on one slot and the result would be pure red or pure green). **Metal and WebGL2 are not measured on this host.**
+**Measured** (`examples/s3d-native-mrt.as`, D3D12): a new fifth case -- vertex-stage `uTexV` bound to red, fragment-stage `uTexF` bound to green, read back as yellow `0xFFFF00` (under a shared index space the two would collide on one slot and the result would be pure red or pure green). The Metal arm passes the same case (6.18).
 
 **Not done**: per-slot blend/writeMask on the AGAL arm -- AIR's `setBlendFactors` applies to every attachment, so `IndependentBlendEnable = FALSE` is correct alignment rather than a defect; it is the native channel that needs per-attachment blending (`native-shader.md` 6.5 b), and that needs a new AS3 API. The other item is D3D12 `generateMipmaps` for formats other than BGRA8 (only 8-bit BGRA8 is generated today; other formats report that the levels above 0 stay uninitialised).
 
@@ -712,9 +712,21 @@ manifest pinned `../vendor/shader/lib/macos-arm64` and needed a separate zlib on
 
 **A root cause found on the way**. The probe's first read of level 6 came back pure green 1.0 instead of 0.5, while the CPU side printed exactly 0.5. That pointed at the sampler: `s3d_write_sampler_state` expresses MIPNONE as `MaxLOD = 0` (the AIR semantic, and what keeps a chain-less texture from being sampled out of its unwritten levels), so `SampleLevel(tex, uv, 6.0)` was clamped to level 0. Turning mip filtering on explicitly in the probe still gave 1.0 -- because `Context3DNative.setSamplerStateAtStage` compares only `"nearest"` / `"linear"` (the `Context3DTextureFilter` spellings) while `Context3DMipFilter`'s values are `"mipnone"` / `"mipnearest"` / `"miplinear"`: **every mip filter was silently downgraded to MIPNONE, with no diagnostic**. The AGAL arm parses `mipnearest`/`miplinear` correctly in all three backends; only the native channel was wrong. Both spellings are accepted now.
 
-**Measured** (`examples/s3d-native-mrt.as`, D3D12): a new sixth case -- a half-float 64x64 target whose level 0 is green on top and black below; after `generateMipmaps`, an explicit `textureLod(uTex, vUV, 6.0)` reads back 0.5 green (red and blue are 0, which rules out "the whole chain was written as a constant"). The diagnostic prints were removed.
+**Measured** (`examples/s3d-native-mrt.as`, D3D12): a new sixth case -- a half-float 64x64 target whose level 0 is green on top and black below; after `generateMipmaps`, an explicit `textureLod(uTex, vUV, 6.0)` reads back 0.5 green (red and blue are 0, which rules out "the whole chain was written as a constant"). The diagnostic prints were removed. The Metal arm passes the same case (6.18).
 
 **Not done**: `s3d_readback` (`drawToBitmapData`) still reads back at 4 bytes per pixel, so reading the pixels of a half-float render target is still wrong -- a separate gap; this stage only guarantees the mip chain.
+
+### 6.18 Measuring the Metal / WebGL2 arms: two silent defects (stage 480, v0.4.462)
+
+Stages 477-479 were done on Windows, so both arms were left at "source level plus pins". Measuring them on macOS (Metal) and in a real browser (WebGL2) surfaced one defect each. Both are **silent** -- a wrong picture with no error -- and neither appears on D3D12.
+
+**1. `nativeNColor` starts at 0, so a native program drawing straight to the back buffer drops every draw.** Stage 477 split the program's output count from the bound target count (`nativeProgNColor` / `nativeNColor`) and added a draw gate, but only `s3d_native_set_targets` writes `nativeNColor` (`n > 0 ? n : 1`). A program that never calls `setRenderTargets`/`setBackBuffer` draws to the back buffer, leaves the field at 0, and the gate's `1 > 0` drops **every draw**. `apps/shader-m30` printed `native program writes 1 colour attachments but the target set binds 0` on every frame on Metal and read back `#0`; the same demo's web build was a black page while every compile/reflection self-check passed. D3D12 never showed it because its back-buffer branch writes `nativeNColor = 1` explicitly. Fix: both arms' `s3d_create` starts the field at 1 -- the back buffer IS one colour attachment of the native channel. Regression: `shader-m30` reads back `#804020` / `#31190c` on Metal (bit-identical to D3D12) and the WebGL2 page passes again.
+
+**2. A new Metal texture's contents are undefined, so "an unwritten attachment keeps its contents" does not mean the same thing on every backend.** Case 4 of the example (3 targets bound, 2 written) read back `0xff00ff` on Metal and `0x000000` on D3D12: a D3D12 committed resource is zero-initialised, while Metal's `newTextureWithDescriptor:` leaves the contents **undefined**, so "keeps its contents" really meant "keeps whatever the driver left there". The clear semantics already agree on both (the native channel clears attachment 0 only, which D3D states with `if (!c->nativeMode)`), so the whole difference is the initial value. Fix: `s3d_create_texture_fmt` clears level 0 of a **renderable, non-depth** texture with an empty render pass and propagates it down a mip chain with `generateMipmapsForTexture:`. Depth textures are skipped (the depth clear establishes them) and so are textures that are only ever sampled (the app uploads those). **`-fillTexture:range:value:` is not implemented by the AGX driver** (`unrecognized selector sent to AGXG14XFamilyBlitContext`, a hard NSInvalidArgumentException), so blit-filling is not an option.
+
+**Measured**: `examples/s3d-native-mrt.as` passes all 6 cases on Metal (case 4 failed before the fix; 5 and 6 already passed); `apps/shader-m30` is restored on Metal and WebGL2; the full regression is 773 tests / 771 passing, the remaining 2 being pre-existing reds (`platform/WindowSystemLimitsAndGestures`, `stage3d/d3d-glue`). Pinned by `native-shader/target-init` in `test/unit/native-shader.ts`.
+
+**Still open**: the two remaining WebGL2 failures are outside this round -- `ocean-m34`'s first-frame `memory access out of bounds` (predates stage 477) and `nyc-m36`'s asset `ioError` (`tools/build-web.cjs`'s static pruning misses a file).
 
 ## 7. AS side (asaot3d) work list
 

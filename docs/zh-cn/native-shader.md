@@ -717,7 +717,7 @@ Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23
 
 **三后端共性**：`nativeNColor` 此前被「程序输出数」与「已绑目标数」两个写点共用，后写者覆盖前者（典型顺序 `setRenderTargets` → `useProgram` → `draw` 下程序数赢）。现在拆成 `nativeProgNColor` 与 `nativeNColor`。原生通道的 draw 门与 AGAL 臂方向相反：绑得比程序写得多合法（各附件自己 load/store，多出的保持原内容），程序写得比绑得多必须报明并丢 draw。
 
-**实测**：`examples/s3d-native-mrt.as`（D3D12）—— 附件 0 红、附件 1 绿（半浮点，证 PSO 按各自格式烘 `RTVFormats`）、9 附件报 `#2004`、8 附件接受、2 输出绑 1 目标丢 draw、绑 3 目标时第三个保持内容。**Metal 与 WebGL2 的同一改动未在本机实测**（本机是 Windows）。
+**实测**：`examples/s3d-native-mrt.as`（D3D12）—— 附件 0 红、附件 1 绿（半浮点，证 PSO 按各自格式烘 `RTVFormats`）、9 附件报 `#2004`、8 附件接受、2 输出绑 1 目标丢 draw、绑 3 目标时第三个保持内容。Metal 与 WebGL2 两臂补测时各暴露一个缺陷（已修），见 §6.18。
 
 **构建约束**：原生通道 + Skia 在 `windows-x64` 下符号冲突（Skia 自带 `spirv_cross.lib`，与 shader 库的 `spirv-cross-*.lib` 重复）；`windows-x86` 不冲突，探针因此用 `architecture: "32"`。
 
@@ -735,7 +735,7 @@ Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23
 
 **WebGL2 `glDrawBuffers`**。原生目标集按身份缓存，其 draw buffers 只在创建时设一次，而 AGAL 的组合 FBO 每次绑定都重申；别的 pass 改过之后复用这个 FBO 会写错附件，现在每次绑定重申。
 
-**实测**（`examples/s3d-native-mrt.as`，D3D12）：新增第 5 项 —— 顶点阶段 `uTexV` 绑红、片元阶段 `uTexF` 绑绿，读回为黄 `0xFFFF00`（共享索引空间下两者会撞同一槽位，结果是纯红或纯绿）。**Metal 与 WebGL2 未在本机实测**。
+**实测**（`examples/s3d-native-mrt.as`，D3D12）：新增第 5 项 —— 顶点阶段 `uTexV` 绑红、片元阶段 `uTexF` 绑绿，读回为黄 `0xFFFF00`（共享索引空间下两者会撞同一槽位，结果是纯红或纯绿）。Metal 臂补测同项 PASS（§6.18）。
 
 **没做**：AGAL 臂的逐 slot blend/writeMask —— AIR 的 `setBlendFactors` 作用于全部附件，`IndependentBlendEnable = FALSE` 是正确对齐而不是缺陷；需要逐附件混合的是原生通道（`native-shader.md` §6.5 b），而那要新增 AS3 API。另一项是 D3D12 非 BGRA8 的 `generateMipmaps`（当前只生成 8 位 BGRA8，其余格式报明 levels above 0 未初始化）。
 
@@ -745,9 +745,21 @@ Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23
 
 **顺带修的根因**。探针第一次读回 level 6 得到的是纯绿 1.0 而不是 0.5，而 CPU 侧打印出来的 level 6 正是 0.5。定位到 sampler：`s3d_write_sampler_state` 把 MIPNONE 表达为 `MaxLOD = 0`（这是 AIR 语义，也是 chain-less 纹理不会被采到未写级别的原因），于是 `SampleLevel(tex, uv, 6.0)` 被 clamp 到 level 0。探针显式开 mip 过滤后仍是 1.0 —— 因为 `Context3DNative.setSamplerStateAtStage` 的 emit 侧只比较 `"nearest"` / `"linear"`（那是 `Context3DTextureFilter` 的拼写），而 `Context3DMipFilter` 的值是 `"mipnone"` / `"mipnearest"` / `"miplinear"`：**任何 mip 过滤都被静默降级成 MIPNONE，无诊断**。AGAL 臂三后端都正确比较 `mipnearest`/`miplinear`，只有原生通道写错。两种拼写现在都接受。
 
-**实测**（`examples/s3d-native-mrt.as`，D3D12）：新增第 6 项 —— 半浮点 64x64 目标，level 0 上半绿下半黑，`generateMipmaps` 后显式 `textureLod(uTex, vUV, 6.0)` 读回 0.5 的绿（红蓝为 0，顺带排掉「整条链被写成常量」这种错法）。诊断打印已删除。
+**实测**（`examples/s3d-native-mrt.as`，D3D12）：新增第 6 项 —— 半浮点 64x64 目标，level 0 上半绿下半黑，`generateMipmaps` 后显式 `textureLod(uTex, vUV, 6.0)` 读回 0.5 的绿（红蓝为 0，顺带排掉「整条链被写成常量」这种错法）。诊断打印已删除。Metal 臂补测同项 PASS（§6.18）。
 
 **没做**：`s3d_readback`（`drawToBitmapData`）仍然按 4 字节/像素读回，所以读一张半浮点渲染目标的像素仍然是错的 —— 那是另一处独立缺口，本次只保证 mip 链。
+
+### 6.18 Metal / WebGL2 两臂的补测：两个静默缺陷（阶段四百八十，v0.4.462）
+
+阶段四百七十七~四百七十九 是在 Windows 上做的，两臂的改动只到「源码级 + pin」。在 macOS（Metal）与真浏览器（WebGL2）上补测时各暴露一个缺陷，两个都是**静默**的——画面不对而没有任何报错，且都不在 D3D12 上出现。
+
+**一、`nativeNColor` 初值为 0 ⇒ 直接画后台缓冲的原生程序整帧丢 draw。** 477 把「程序输出数 / 绑定目标数」拆成 `nativeProgNColor` / `nativeNColor` 并加了 draw 门，但只有 `s3d_native_set_targets` 会写 `nativeNColor`（`n > 0 ? n : 1`）。一个从不调 `setRenderTargets`/`setBackBuffer` 的程序直接画后台缓冲，字段停在 0，draw 门 `1 > 0` 成立 ⇒ **每帧丢 draw**。`apps/shader-m30` 在 Metal 上每帧打印 `native program writes 1 colour attachments but the target set binds 0`，读回全 `#0`；WebGL2 同一 demo 整页全黑而编译/反射各条自检全 PASS。D3D12 没暴露是因为它的 back-buffer 分支显式写了 `nativeNColor = 1`。修法：两臂 `s3d_create` 都把初值设为 1（后台缓冲就是原生通道的一个颜色附件）。回归：`shader-m30` 在 Metal 读回 `#804020` / `#31190c`（与 D3D12 逐位同色），WebGL2 页面转 PASS。
+
+**二、Metal 新建纹理的初始内容未定义 ⇒ 「未写的附件保持内容」跨后端不同义。** 示例第 4 项（绑 3 个目标、程序只写 2 个）在 Metal 上读回 `0xff00ff`，在 D3D12 上是 `0x000000`——D3D12 的 committed resource 默认零初始化，而 Metal 的 `newTextureWithDescriptor:` 明确**内容未定义**，于是「保持自己的内容」实际是「保持驱动恰好留在那里的东西」。native 通道的 clear 语义两边一致（只清附件 0，D3D 明确 `if (!c->nativeMode)`），差异全在初始值上。修法：`s3d_create_texture_fmt` 对 **renderable 且非 depth** 的纹理用一个空 render pass 清 level 0，mip 链再 `generateMipmapsForTexture:` 传播下去。深度纹理跳过（内容由 depth clear 决定），只采样不渲染的纹理也跳过（那是应用自己 upload 的事）。**注意 `-fillTexture:range:value:` 在 AGX 驱动上不存在**（`unrecognized selector sent to AGXG14XFamilyBlitContext`，直接 NSInvalidArgumentException 崩溃），所以不能用 blit 填零。
+
+**实测**：`examples/s3d-native-mrt.as` 在 Metal 上 6 项全过（修复前第 4 项 FAIL，第 5/6 项本来就 PASS）；`apps/shader-m30` 在 Metal 与 WebGL2 均恢复；全量回归 773 项 / 771 通过，剩余 2 项为既有红（`platform/WindowSystemLimitsAndGestures`、`stage3d/d3d-glue`）。钉子在 `test/unit/native-shader.ts` 的 `native-shader/target-init`。
+
+**仍待**：WebGL2 臂的其余两项既有失败不在本次范围 —— `ocean-m34` 首帧 `memory access out of bounds`（早于 477），以及 `nyc-m36` 的资产 `ioError`（`tools/build-web.cjs` 的静态裁剪漏文件）。
 
 ## 7. AS 侧（asaot3d）要动的清单
 

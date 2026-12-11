@@ -1157,6 +1157,12 @@ void* s3d_create(int width, int height) {
   S3DContext* c = new S3DContext();
   c->device = device;
   c->agalNColor = 1;   // 无程序时单输出（MRT skip 规则的默认）
+  // The back buffer IS one colour attachment of the native channel. s3d_native_set_targets
+  // writes this field, but a program that never calls setRenderTargets/setBackBuffer draws
+  // straight to the back buffer and would leave it 0 -- and the native draw gate
+  // (nativeProgNColor > nativeNColor) would then drop every draw of a 1-output program,
+  // which is a black frame with no other symptom (measured: apps/shader-m30 after stage 477).
+  c->nativeNColor = 1;
   // Share Skia's queue when it exists (see the weak declaration above); fall back
   // to a private one only in a build with no Ganesh to race with. Either way the
   // context holds a +1 that s3d_destroy releases.
@@ -2950,12 +2956,37 @@ void* s3d_create_texture_fmt(void* ctx, int width, int height, int fmtId, int re
   } else {
     d.usage = MTLTextureUsageShaderRead;
   }
-  // Depth formats are never sampled as colour; `renderable` already selected the RT
-  // usage above, so nothing extra is needed here -- the branch documents that the
-  // same id space covers both and keeps the intent readable.
-  (void)isDepth;
   id<MTLTexture> t = [c->device newTextureWithDescriptor:d];
   if (t == nil) return NULL;
+  // Metal leaves a new texture's contents UNDEFINED; D3D12 zero-initialises a committed
+  // resource. The difference is invisible until a pass binds MORE targets than its
+  // program writes (native MRT, stage 477): the unwritten attachment "keeps its
+  // contents", which on Metal meant whatever the driver happened to leave there --
+  // measured 0xff00ff against D3D12's 0x000000, which is what examples/s3d-native-mrt.as
+  // #4 pins. Clear level 0 through a real render pass, then propagate it down a mip
+  // chain so a mip-filtered sampler cannot read an unwritten level either.
+  // Only renderable colour textures are settled: a depth texture's contents come from
+  // the depth clear, and a texture that is only ever sampled is the app's to upload
+  // (Metal cannot blit-fill one -- `-fillTexture:range:value:` is not implemented by
+  // the AGX driver and throws NSInvalidArgumentException).
+  if (renderable && !isDepth) {
+    id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+    if (cb != nil) {
+      MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+      rp.colorAttachments[0].texture = t;
+      rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+      rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+      rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+      id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+      [enc endEncoding];
+      if (t.mipmapLevelCount > 1) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit generateMipmapsForTexture:t];
+        [blit endEncoding];
+      }
+      [cb commit];   // same queue as every later pass, so ordering alone is enough
+    }
+  }
   return (void*)t;
 }
 

@@ -25311,3 +25311,19 @@ D3D12。
 **实测**：`examples/s3d-native-mrt.as` 新增第 6 项 —— 半浮点 64x64 目标，level 0 上半绿下半黑，`generateMipmaps` 后显式 `textureLod(uTex, vUV, 6.0)` 读回 0.5 的绿（红蓝为 0，顺带排掉「整条链被写成常量」）。诊断打印已删。`s3d-mrt.as`、`native-shader-probe.as` 回归通过。
 
 **没做**：`s3d_readback`（`drawToBitmapData`）仍按 4 字节/像素读回，读半浮点渲染目标的像素仍然是错的 —— 独立缺口，本次只保证 mip 链。
+
+### 阶段四百八十：Metal / WebGL2 两臂补测挖出的两个静默缺陷（v0.4.461 → v0.4.462）✅ 已完成
+
+**为什么**：阶段四百七十七~四百七十九 是在 Windows 上落地的，两臂（Metal / WebGL2）的改动自述「只到源码级 + pin，本机无运行时验证」。在 macOS（Metal）与真浏览器（WebGL2）上补测时各暴露一个**静默**缺陷 —— 画面不对而没有任何报错，且都不在 D3D12 上出现。
+
+**做了什么**：
+
+① **`nativeNColor` 初值为 0 ⇒ 直接画后台缓冲的原生程序整帧丢 draw**。477 把「程序输出数 / 绑定目标数」拆成 `nativeProgNColor` / `nativeNColor` 并加了 draw 门，但只有 `s3d_native_set_targets` 会写后者（`n > 0 ? n : 1`）。一个从不调 `setRenderTargets`/`setBackBuffer` 的程序直接画后台缓冲，字段停在 0，draw 门 `1 > 0` 成立 ⇒ **每帧丢 draw**。`apps/shader-m30` 在 Metal 上每帧打印 `native program writes 1 colour attachments but the target set binds 0`、读回全 `#0`；WebGL2 同一 demo 整页全黑而编译/反射各条自检全 PASS。D3D12 没暴露是因为它的 back-buffer 分支显式写了 `nativeNColor = 1`。修法：两臂 `s3d_create` 都把初值设为 1（后台缓冲就是原生通道的一个颜色附件）。
+
+② **Metal 新建纹理的初始内容未定义 ⇒ 「未写的附件保持内容」跨后端不同义**。示例第 4 项（绑 3 个目标、程序只写 2 个）在 Metal 读回 `0xff00ff`，在 D3D12 读回 `0x000000` —— D3D12 的 committed resource 默认零初始化，而 Metal 的 `newTextureWithDescriptor:` 明确**内容未定义**，于是「保持自己的内容」实际是「保持驱动恰好留在那里的东西」。native 通道的 clear 语义两边一致（只清附件 0，D3D 用 `if (!c->nativeMode)` 写明），差异全在初始值上。修法：`s3d_create_texture_fmt` 对 **renderable 且非 depth** 的纹理用一个空 render pass 清 level 0，mip 链再 `generateMipmapsForTexture:` 传播下去。深度纹理跳过（内容由 depth clear 决定），只采样不渲染的纹理也跳过（那是应用自己 upload 的事）。**`-fillTexture:range:value:` 在 AGX 驱动上不存在**（`unrecognized selector sent to AGXG14XFamilyBlitContext`，直接 NSInvalidArgumentException 崩溃），所以不能用 blit 填零。
+
+**实测**：`examples/s3d-native-mrt.as` 在 Metal 上 6 项全过（修复前第 4 项 FAIL，第 5/6 项本就 PASS）；`apps/shader-m30` 在 Metal 读回 `#804020` / `#31190c`（与 D3D12 逐位同色）、WebGL2 页面由 FAIL 转 PASS；WebGL2 七个 shader demo 由 4/7 升到 5/7 PASS。全量 `node test.ts` 773 项 / 771 通过，剩余 2 项为既有红（`platform/WindowSystemLimitsAndGestures`、`stage3d/d3d-glue`）。钉在 `test/unit/native-shader.ts` 的 `native-shader/target-init`。
+
+**没做**（既有问题，不在本阶段范围）：WebGL2 的 `ocean-m34` 首帧 `memory access out of bounds`（早于 477）与 `nyc-m36` 的资产 `ioError`（`tools/build-web.cjs` 的静态裁剪漏文件）；`s3d_readback` 半浮点读回仍按 4 字节/像素。
+
+**文档**：`docs/{zh-cn,en}/native-shader.md` 新增 §6.18，§6.15/§6.16/§6.17 的「Metal 与 WebGL2 未在本机实测」改为已补测。

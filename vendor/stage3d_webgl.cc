@@ -581,6 +581,12 @@ void* s3d_create(int width, int height) {
   S3DContext* c = new S3DContext();
   memset(c, 0, sizeof(S3DContext));
   c->agalNColor = 1;
+  // The back buffer IS one colour attachment of the native channel (same rule and same
+  // reason as stage3d_glue.mm): only s3d_native_set_targets writes this field, so a
+  // program that draws straight to the back buffer would leave it 0 and the native draw
+  // gate would drop every draw of a 1-output program (a black frame, measured in
+  // apps/shader-m30's web build after stage 477).
+  c->nativeNColor = 1;
   c->clearA = 1.0f;
   c->clearPending = 1;  // the first draw must clear the fresh target
   c->clearColorBit = c->clearDepthBit = c->clearStencilBit = 1;
