@@ -2673,6 +2673,7 @@ export function webCompileStepsEnv(): Record<string, string> | undefined {
 // Emscripten link flags:
 //   -s ALLOW_MEMORY_GROWTH=1  — Skia raster needs more than the default 16 MB;
 //   -s USE_ZLIB=1             — RUNTIME_PREAMBLE uses <zlib.h> (ByteArray);
+//   -s STACK_SIZE=1048576     — see the comment at the push below (default 64 KB overflows);
 //   (SUPPORT_LONGJMP is left at its default: Emscripten 3.x emulates
 //   setjmp/longjmp for AS3 throw/try/catch without extra flags.)
 export function buildWebCompileSteps(cfg: BuildConfig, cPath: string, base: string): string[][] {
@@ -2725,6 +2726,16 @@ export function buildWebCompileSteps(cfg: BuildConfig, cPath: string, base: stri
   for (const l of uniqueLinkLibs(cfg.linkLibs)) linkArgs.push('-l', l);
   linkArgs.push('-s', 'ALLOW_MEMORY_GROWTH=1');
   linkArgs.push('-s', 'USE_ZLIB=1');
+  // Emscripten's default wasm stack is 64 KB, and a real demo overruns it. Measured on
+  // apps/ocean-m34: 86 passes per frame plus the UI layout recursion (`UiApp.measurePass`
+  // walks the panel tree) needs somewhere between 64 KB and 128 KB, and the overrun is a
+  // bare `RuntimeError: memory access out of bounds` with no mention of the stack —
+  // `apps/ocean-m34` died on its first frame while every other demo was fine, and the
+  // same build at 128 KB or above runs. The margin matters because the usage sits that
+  // close to the edge: the crash reproduced only on the plain -O2 link and vanished under
+  // `-g`, `-s ASSERTIONS=2`, `-s SAFE_HEAP=1` and `--profiling-funcs`, so it is a stack
+  // overrun that depends on frame layout, not a heap bug. 1 MB is ~8x the measured need.
+  linkArgs.push('-s', 'STACK_SIZE=1048576');
   // MAX_WEBGL_VERSION=2 enables WebGL2 support in Emscripten's generated JS glue.
   // The Ganesh GPU backend (GrGLInterfaces::MakeWebGL) links against the WebGL2
   // function pointers Emscripten exposes under <GLES3/gl32.h>; without this flag

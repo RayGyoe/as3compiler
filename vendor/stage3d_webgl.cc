@@ -344,6 +344,11 @@ struct S3DContext {
   int nativeBase[2][S3D_MAX_NATIVE_UNIFORM];  // ASC_SHADER_BASE_* of that uniform
   int nativeComps[2][S3D_MAX_NATIVE_UNIFORM]; // scalars per element (1..4, 4/9/16 for mats)
   int nativeSize[2][S3D_MAX_NATIVE_UNIFORM];  // array element count (1 for a plain uniform)
+  // How many BYTES were actually staged at that (stage, slot). The reflected size above
+  // is the uniform's CAPACITY, which can exceed what one slot can carry (a `mat4[8]` is
+  // 512 bytes against a 256-byte slot), and apply must read what was written -- not what
+  // could have been written -- or it walks off the end of the slot into the next one.
+  int nativeUniformLen[2][S3D_MAX_NATIVE_UNIFORM];
   int nativeUnit[2][S3D_MAX_NATIVE_TEX];  // sampler (stage, slot) -> GL texture unit
   GLuint nativeTex[2][S3D_MAX_NATIVE_TEX];   // texture bound at that sampler
   int nativeSampler[2][S3D_MAX_NATIVE_TEX][3];  // filter, wrap, mip per (stage, slot)
@@ -1749,6 +1754,7 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   if (ncolor < 1) ncolor = 1;
   // The staged uniforms belong to the program that was current, not to this one.
   memset(c->nativeUniformSet, 0, sizeof c->nativeUniformSet);
+  memset(c->nativeUniformLen, 0, sizeof c->nativeUniformLen);
   // Blocks too: a stale buffer left on binding point N would be read by a DIFFERENT
   // program whose block N is something else entirely.
   for (int s = 0; s < 2; s++) {
@@ -1803,6 +1809,7 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
   }
   memcpy(c->nativeUniform[stage][slot], f, (size_t)n);
   c->nativeUniformSet[stage][slot] = 1;
+  c->nativeUniformLen[stage][slot] = n;
   return 1;
 }
 
@@ -1996,9 +2003,10 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds, co
 }
 
 // Apply the staged uniforms of the live native program. GL has no notion of "a buffer
-// per uniform slot", so each entry is a glUniform* call whose width/array length comes
-// from the reflection: matrices by components 4/9/16, vectors by 1..4, integer
-// uniforms through the *iv entry points (the payload carries int bits, not floats).
+// per uniform slot", so each entry is a glUniform* call whose WIDTH comes from the
+// reflection (matrices by components 4/9/16, vectors by 1..4, integer uniforms through
+// the *iv entry points -- the payload carries int bits, not floats) and whose ELEMENT
+// COUNT comes from the staged length.
 static void s3d_apply_native_uniforms(S3DContext* c) {
   for (int stage = 0; stage < 2; stage++) {
     for (int slot = 0; slot < S3D_MAX_NATIVE_UNIFORM; slot++) {
@@ -2007,17 +2015,24 @@ static void s3d_apply_native_uniforms(S3DContext* c) {
       if (loc < 0) continue;   // optimized out by the driver: same as Metal's unused buffer
       const float* f = (const float*)c->nativeUniform[stage][slot];
       int comps = c->nativeComps[stage][slot];
-      int size = c->nativeSize[stage][slot];
-      if (size < 1) size = 1;
       int base = c->nativeBase[stage][slot];
-      if (comps == 16) { glUniformMatrix4fv(loc, size, GL_FALSE, f); continue; }
-      if (comps == 9) { glUniformMatrix3fv(loc, size, GL_FALSE, f); continue; }
+      // The element count comes from what was STAGED, not from the reflected capacity.
+      // WHY: the capacity can exceed one slot -- a `mat4[8]` is 512 bytes against a
+      // 256-byte slot, and setUniformFloats is allowed to upload a prefix of such an
+      // array -- and reading `nativeSize` elements there walks past the slot into the
+      // next one. A scalar/vec3 is routinely uploaded as 4 words (the padding Metal
+      // wants), so the integer division simply drops that padding.
+      int staged = c->nativeUniformLen[stage][slot] / 4;
+      if (comps == 16 || comps == 9) {
+        int nm = staged / comps;
+        if (nm < 1) nm = 1;
+        if (comps == 16) glUniformMatrix4fv(loc, nm, GL_FALSE, f);
+        else glUniformMatrix3fv(loc, nm, GL_FALSE, f);
+        continue;
+      }
       if (comps < 1 || comps > 4) comps = 4;
-      int n = size;
-      // The 64-byte payload ceiling caps what one call can carry; a longer array was
-      // already truncated at the AS3 boundary (setUniformFloats rejects > 16).
-      int maxn = 16 / comps;
-      if (n > maxn) n = maxn;
+      int n = staged / comps;
+      if (n < 1) n = 1;
       if (base == ASC_SHADER_BASE_INT || base == ASC_SHADER_BASE_BOOL) {
         const GLint* v = (const GLint*)f;
         switch (comps) {
