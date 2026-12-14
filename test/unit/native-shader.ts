@@ -379,3 +379,131 @@ export function checkNativeShaderTargetInit(): string[] {
 }
 
 registerGroup('native-shader/target-init', checkNativeShaderTargetInit);
+
+// ---- the WebGL2 TU must not use a gated function outside its gate ----
+//
+// 阶段四百八十一: vendor/stage3d_webgl.cc keeps the whole s3d_native_* seam inside
+// `#ifdef ASC_USE_NATIVE_SHADER`, but the two draw-path call sites
+// (s3d_apply_native_uniforms / s3d_bind_native_textures) sat OUTSIDE it. `--air-app`
+// pushes this TU for every web Stage3D program, and a build without
+// `--features native-shader` never defines the macro -- so the DEFAULT web Stage3D
+// build did not compile at all (`use of undeclared identifier`, measured with emcc on
+// examples/shmup-stage3d: 2 errors, exit=1). Nothing caught it: every build that
+// reaches the native arm defines the macro, and no unit compiles this file.
+//
+// The pin is structural rather than a regex pair: it walks the preprocessor stack and
+// asserts that a function DEFINED under a guard is only USED under that same guard, so
+// a third site added the same way is caught too. Only this TU is read -- the Metal arm
+// carries no such guard at all (there is no ASC_USE_NATIVE_SHADER in
+// vendor/stage3d_glue.mm), so there is nothing there to be inconsistent with.
+interface GateUse { line: number; name: string; used: string[]; defined: string[] }
+
+function scanGateUses(src: string): {
+  defs: Map<string, string[]>;
+  violations: GateUse[];
+  nativeModeSet: { line: number; guards: string[] }[];
+} {
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
+  const stack: { names: string[]; on: boolean }[] = [];
+  const active = (): string[] => stack.filter((e) => e.on).flatMap((e) => e.names);
+  const defs = new Map<string, string[]>();
+  const uses: { line: number; name: string; used: string[] }[] = [];
+  const nativeModeSet: { line: number; guards: string[] }[] = [];
+  const DEF = /^(?:static\s+)?(?:inline\s+)?[A-Za-z_][\w:<>*&\s]*?\b(s3d_\w+)\s*\(/;
+  const CALL = /\b(s3d_\w+)\s*\(/g;
+  // A guard counts as POSITIVE only when every term must hold (a single `defined(X)` or
+  // `&&`). `!defined(X)` and `||` are left out on purpose: this pin asks "is this
+  // function compiled only when X is defined", and neither form says that.
+  const cond = (text: string): { names: string[]; on: boolean } => {
+    const names = [...text.matchAll(/defined\s*\(\s*(\w+)\s*\)/g)].map((m) => m[1]);
+    return { names, on: names.length > 0 && !/\|\||!\s*defined/.test(text) };
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const t = raw.trim();
+    let m: RegExpExecArray | null;
+    if ((m = /^#ifdef\s+(\w+)/.exec(t)) !== null) { stack.push({ names: [m[1]], on: true }); continue; }
+    if ((m = /^#ifndef\s+(\w+)/.exec(t)) !== null) { stack.push({ names: [m[1]], on: false }); continue; }
+    if (/^#if\b/.test(t)) { stack.push(cond(t)); continue; }
+    if (/^#elif\b/.test(t)) { stack.pop(); stack.push(cond(t)); continue; }
+    if (/^#else\b/.test(t)) {
+      if (stack.length > 0) stack[stack.length - 1].on = !stack[stack.length - 1].on;
+      continue;
+    }
+    if (/^#endif\b/.test(t)) { stack.pop(); continue; }
+    const d = DEF.exec(raw);
+    if (d !== null) defs.set(d[1], active());
+    CALL.lastIndex = 0;
+    let c: RegExpExecArray | null;
+    while ((c = CALL.exec(raw)) !== null) {
+      // The definition itself is not a use.
+      if (d !== null && c[1] === d[1] && c.index === raw.indexOf(d[1])) continue;
+      uses.push({ line: i + 1, name: c[1], used: active() });
+    }
+    if (/c->nativeMode\s*=\s*1\s*;/.test(raw)) nativeModeSet.push({ line: i + 1, guards: active() });
+  }
+  const violations: GateUse[] = [];
+  for (const u of uses) {
+    const defined = defs.get(u.name);
+    if (defined === undefined || defined.length === 0) continue;
+    if (!defined.every((g) => u.used.includes(g))) violations.push({ ...u, defined });
+  }
+  return { defs, violations, nativeModeSet };
+}
+
+export function checkNativeShaderWebglGate(): string[] {
+  const bad: string[] = [];
+  const src = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const { defs, violations, nativeModeSet } = scanGateUses(src);
+
+  for (const v of violations) {
+    bad.push(`stage3d_webgl.cc:${v.line}: ${v.name}() is defined under [${v.defined.join(', ')}] but used under [${v.used.join(', ')}] -- a build that does not define the guard will not compile`);
+  }
+
+  // The two sites this stage fixed must be visible to the scanner at all, or the pin
+  // above is vacuous for the exact case it exists for.
+  for (const name of ['s3d_apply_native_uniforms', 's3d_bind_native_textures']) {
+    const g = defs.get(name);
+    if (g === undefined) bad.push(`stage3d_webgl.cc: the scanner must see a definition of ${name}() (the pin would be vacuous otherwise)`);
+    else if (!g.includes('ASC_USE_NATIVE_SHADER')) bad.push(`stage3d_webgl.cc: ${name}() must stay inside #ifdef ASC_USE_NATIVE_SHADER`);
+  }
+
+  // Gating the call sites is only behaviour-preserving because nativeMode cannot be 1
+  // without the macro. If that ever stops being true the gate silently changes what a
+  // default build draws, so the premise is pinned too.
+  if (nativeModeSet.length === 0) bad.push('stage3d_webgl.cc: expected at least one `c->nativeMode = 1;` (the premise of the gate)');
+  for (const s of nativeModeSet) {
+    if (!s.guards.includes('ASC_USE_NATIVE_SHADER')) {
+      bad.push(`stage3d_webgl.cc:${s.line}: nativeMode is set to 1 outside #ifdef ASC_USE_NATIVE_SHADER, so gating the draw-path call sites would change what a default build draws`);
+    }
+  }
+
+  // Self-test: a pin that cannot fail is not a pin.
+  const badSrc = scanGateUses([
+    '#ifdef ASC_USE_NATIVE_SHADER',
+    'static void s3d_gated_helper(void) {',
+    '}',
+    '#endif',
+    'void s3d_draw(void) {',
+    '  s3d_gated_helper();',
+    '}',
+  ].join('\n'));
+  if (badSrc.violations.length !== 1 || badSrc.violations[0].name !== 's3d_gated_helper') {
+    bad.push('webgl-gate self-test: an ungated use of a gated function must be reported exactly once');
+  }
+  const goodSrc = scanGateUses([
+    '#ifdef ASC_USE_NATIVE_SHADER',
+    'static void s3d_gated_helper(void) {',
+    '}',
+    'void s3d_draw(void) {',
+    '  s3d_gated_helper();',
+    '}',
+    '#endif',
+  ].join('\n'));
+  if (goodSrc.violations.length !== 0) {
+    bad.push('webgl-gate self-test: a use inside the same guard must not be reported');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/webgl-gate', checkNativeShaderWebglGate);

@@ -2524,8 +2524,18 @@ int s3d_draw(void* ctx, int numTriangles) {
   // Two uniform models share this draw. AGAL stages its constants in vc/fc and they are
   // flushed here; a native program gets one uniform at a time through setUniform* into
   // nativeUniform, which is uploaded with the width the reflection reported.
+  //
+  // The native arm is gated because the whole s3d_native_* seam -- s3d_apply_native_uniforms
+  // included -- lives inside `#ifdef ASC_USE_NATIVE_SHADER`, while this draw path is
+  // compiled unconditionally: a web Stage3D build without `--features native-shader` does
+  // not define the macro and still has to compile. The gate changes no behaviour --
+  // nativeMode is only ever set by s3d_native_use, which is inside that same guard, so
+  // without the define it is always 0 and the AGAL arm is what would have run anyway.
+#ifdef ASC_USE_NATIVE_SHADER
   if (c->nativeMode) s3d_apply_native_uniforms(c);
-  else s3d_flush_constants(c);
+  else
+#endif
+  s3d_flush_constants(c);
 
   // Depth/stencil are only *used* by passes that need them, mirroring the Metal
   // glue: an always-attached D24S8 costs a per-draw load/store of the whole
@@ -2651,11 +2661,14 @@ int s3d_draw(void* ctx, int numTriangles) {
       glDisableVertexAttribArray(i);
     }
   }
+#ifdef ASC_USE_NATIVE_SHADER
   if (c->nativeMode) {
     // Native samplers: named ones, at their own units (fragment 0..7 / vertex 8..15),
     // with the state setSamplerStateAtStage recorded for that (stage, slot).
     s3d_bind_native_textures(c);
-  } else {
+  } else
+#endif
+  {   // AGAL samplers -- see the gate note at s3d_apply_native_uniforms above.
     // Fragment samplers fs0..fs7 -> texture units 0..7 (wired at link time), with
     // each unit's recorded sampler state applied to its texture object. The bind
     // target must match what the texture was created as (a cube map on

@@ -25324,6 +25324,23 @@ D3D12。
 
 **实测**：`examples/s3d-native-mrt.as` 在 Metal 上 6 项全过（修复前第 4 项 FAIL，第 5/6 项本就 PASS）；`apps/shader-m30` 在 Metal 读回 `#804020` / `#31190c`（与 D3D12 逐位同色）、WebGL2 页面由 FAIL 转 PASS；WebGL2 七个 shader demo 由 4/7 升到 5/7 PASS。全量 `node test.ts` 773 项 / 771 通过，剩余 2 项为既有红（`platform/WindowSystemLimitsAndGestures`、`stage3d/d3d-glue`）。钉在 `test/unit/native-shader.ts` 的 `native-shader/target-init`。
 
-**没做**（既有问题，不在本阶段范围）：WebGL2 的 `ocean-m34` 首帧 `memory access out of bounds`（早于 477）与 `nyc-m36` 的资产 `ioError`（`tools/build-web.cjs` 的静态裁剪漏文件）；`s3d_readback` 半浮点读回仍按 4 字节/像素。
+**没做**（既有问题，不在本阶段范围）：WebGL2 的 `ocean-m34` 首帧 `memory access out of bounds`（早于 477，**已在阶段四百八十一销账**）与 `nyc-m36` 的资产 `ioError`（`tools/build-web.cjs` 的静态裁剪漏文件）；`s3d_readback` 半浮点读回仍按 4 字节/像素。
 
 **文档**：`docs/{zh-cn,en}/native-shader.md` 新增 §6.18，§6.15/§6.16/§6.17 的「Metal 与 WebGL2 未在本机实测」改为已补测。
+
+### 阶段四百八十一：默认 web Stage3D 构建编译失败（WebGL2 原生臂的调用点在闸门外，v0.4.462 → v0.4.463）✅ 已完成
+
+**为什么**：`vendor/stage3d_webgl.cc` 把整条 `s3d_native_*` 接缝放在 `#ifdef ASC_USE_NATIVE_SHADER` 内（1305–2267），而 draw 路径是**无条件**编译的。`--air-app` 对任何用到 Stage3D 的 web 程序都会推这个 TU（`src/air-app.ts:586`），而**不开** `--features native-shader` 的构建从不定义该宏 ⇒ **默认 web Stage3D 构建根本编不过**：`use of undeclared identifier 's3d_apply_native_uniforms'` / `'s3d_bind_native_textures'`，2 errors、exit=1。没被发现的原因：凡是走得到原生臂的构建都定义了这个宏，而单元组里没有任何一条会编译这个文件。
+
+**做了什么**：把两处调用点收进 `#ifdef ASC_USE_NATIVE_SHADER`（`else` 保持 AGAL 路径不变）：`s3d_apply_native_uniforms`（uniform 上传）与 `s3d_bind_native_textures`（采样器绑定）。**语义不变**：`nativeMode` 只由闸门内的 `s3d_native_use`（`:1767`）置 1，不开开关时恒 0，被闸掉的分支本来就不会走。
+
+**实测**（emcc 3.1.44，真实构建命令；`examples/shmup-stage3d` 拷到 `temp/webverify/` 后走 `--air-app … --main-class Main --target wasm --package web`）：
+
+- 修复前默认构建 `exit=1`、2 errors；修复后 `exit=0`、0 error，产出 `.html` / `.js` / `.wasm`（7.9 MB）/ `.data`。
+- `--features native-shader` 构建同样 `exit=0`；两条臂的编译行确有差别（`-D ASC_USE_NATIVE_SHADER=1` 6 处 vs 0 处）。
+
+**钉子**：`test/unit/native-shader.ts` 新增 `native-shader/webgl-gate`。**结构化而非正则对**：走预处理栈，断言「定义在某个闸门下的函数只在同一闸门下被使用」，第三处同类调用点也会被抓到；另钉 `nativeMode = 1` 必须落在闸门内（闸门不改变行为的**前提**），并带自测（钉子必须能红）。对修复前的文件实跑，钉子恰好报出 `2527` / `2657` 两处。
+
+**没做**：浏览器实跑；Metal 臂不设此闸门（`vendor/stage3d_glue.mm` 里没有 `ASC_USE_NATIVE_SHADER`），故钉子只读 WebGL2 这一个 TU。
+
+**另**：阶段四百八十记为「没做」的 WebGL2 `ocean-m34` 首帧 `memory access out of bounds`，已由 `180f07b`（`-s STACK_SIZE=1048576`）修复，此处一并销账。
