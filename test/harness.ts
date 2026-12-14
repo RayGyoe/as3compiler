@@ -43,6 +43,69 @@ export function readNorm(path: string): string {
   return readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
 }
 
+// Remove C/C++ comments from a source string, keeping the line structure.
+//
+// The obvious two-liner -- `/\/\*[\s\S]*?\*\//g` and then a line-comment pass -- is
+// wrong in BOTH directions, and both wrongnesses were live in this repo:
+//
+//   * a `/*` that lives INSIDE a `//` comment opens a block comment that swallows every
+//     line up to the next `*/`. vendor/skia_glue.cc carries three such openers
+//     (`*width/*height` at :1631 and :1662, `*out/*outLen` at :1898); the moment Lottie
+//     added `const char* /*json*/` at :2039 they turned 409 lines of real code into
+//     "comment" and `unit: stage3d/d3d-glue` went red on a count that was still 2 in
+//     the file. src/runtime.ts has the same hazard (:12214 and :14676, hole to :17894).
+//   * a `//` inside a string literal (`"http://"`) reads as a comment to a regex and
+//     cuts the rest of the line, which is what the old platform.ts variant did.
+//
+// So this walks the text: strings and char literals are copied through, line and block
+// comments are dropped. Newlines inside a dropped comment are kept, so a `\n`-anchored
+// regex and a line number still mean the same thing after stripping.
+//
+// TypeScript sources need their own treatment -- a regex literal may contain a quote,
+// which derails the quote tracking here (measured on src/runtime.ts: ~185 KB of comments
+// survive). See `stripTsComments` in unit/stage3d.ts for the variant used there.
+export function stripComments(src: string): string {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      while (i < n && src[i] !== '\n') i++;   // the newline itself is kept by the loop
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        if (src[i] === '\\') {
+          out += src[i] + (i + 1 < n ? src[i + 1] : '');
+          i += 2;
+          continue;
+        }
+        out += src[i];
+        if (src[i] === quote) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 // Flags every unit probe needs when it hands GENERATED C to `cc`.
 //
 // The generated translation unit includes <zlib.h> on every non-wasm target, and a

@@ -14,7 +14,7 @@ import type { BuildConfig, Target, Manifest } from '../../src/build.ts';
 import { airManifest, parseAirApp, prepareAirApp } from '../../src/air-app.ts';
 import { parse } from '../../src/parser.ts';
 import { generateC } from '../../src/codegen.ts';
-import { registerGroup, root, dir, EXAMPLE_TIMEOUT_MS, readNorm, PROBE_SYSTEM_LINK_FLAGS } from '../harness.ts';
+import { registerGroup, root, dir, EXAMPLE_TIMEOUT_MS, readNorm, stripComments, PROBE_SYSTEM_LINK_FLAGS } from '../harness.ts';
 
 // ---- flash.display.Screen (阶段八十九·七十一) ----
 // Screen's contract is not "return some display info" — it is a set of measured
@@ -744,8 +744,6 @@ function checkWindowFrame(): string[] {
 
   // 本仓库的 .cc 是 CRLF 检出，正则里只要跨行就必须先归一化换行。
   const glue = readFileSync(join(root, 'vendor', 'window_glue.cc'), 'utf8').replace(/\r\n/g, '\n');
-  const stripComments = (s: string): string =>
-    s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
   const code = stripComments(glue);
   // 取 name 的**定义体**（跳过同名声明/调用）：找 name( 后配平参数表，紧跟 `{` 的才是定义。
   const bodyOf = (name: string): string => {
@@ -3327,9 +3325,16 @@ function checkNativeWindowSystemLimitsAndGestures(): string[] {
     // the two ATOMIC rectangles (bounds= and resizeToScreen) and the four state/limit
     // writes that move the frame as a side effect
     && /double nw = value->x, nh = value->y;[\s\S]{0,600}?w->prog_writes\+\+;\n  as_window_set_limits\(id/.test(c)
-    && /else as_window_restore\(\(\(NativeWindow\*\)_this\)->_win\);/.test(c)
-    // displayState is counted BEFORE the branch, so all three targets are covered
-    && /w->prog_writes\+\+;\n  if \(strcmp\(value, "minimized"\) == 0\) as_window_minimize/.test(c));
+    // resizeToScreen counts too (its own lookup, AFTER the write -- safe because the only
+    // observer, ASC_win_poll, runs once per frame, never from as_window_set_bounds).
+    && /as_window_set_bounds\(id, ux, uy, uw, uh\);\n  \{ ASCWin\* rw = ASC_w\(id\); if \(rw != NULL\) rw->prog_writes\+\+; \}/.test(c)
+    // displayState: ONE count, immediately before the FIRST branch, and every target that
+    // branch can reach is still dispatched. The 2026-11-26 fullScreen refactor moved the
+    // whole dispatch into ASC_apply_display_state and put the fullScreen arm first, which
+    // is why the old shape (count, then minimized) stopped matching -- the invariant is
+    // intact and now covers five targets instead of three.
+    && /w->prog_writes\+\+;\n  if \(strcmp\(value, "fullScreen"\) == 0 \|\| strcmp\(value, "fullScreenInteractive"\) == 0\) \{/.test(c)
+    && /if \(strcmp\(value, "minimized"\) == 0\) as_window_minimize\(id\);\n    else if \(strcmp\(value, "maximized"\) == 0\) as_window_maximize\(id\);\n    else as_window_restore\(id\);/.test(c));
   check('a change with no count left is the user\'s, and only the button keeps it pending',
     /else gesture \|= \(sg == 1\) \? 1 : 2;\n  \} else if \(w->prog_writes > 0\) \{/.test(c)
     && /if \(gesture == 0 \|\| !bdown\) \{\n    ASC_win_settle\(/.test(c));

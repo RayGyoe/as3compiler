@@ -13,7 +13,7 @@
 // stage background (Basic_SkyBox rendered pure white for exactly this reason).
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { registerGroup, root, readNorm } from '../harness.ts';
+import { registerGroup, root, readNorm, stripComments } from '../harness.ts';
 
 // The emitter builds the generated C from `this.line('...')` string literals.
 // Assert on the emitted statements, not on the raw source: comments in emit.ts
@@ -40,6 +40,18 @@ function stripNativeGate(s: string): string {
     else if (/^#\s*endif/.test(line)) depth--;
   }
   return out.join('\n');
+}
+
+// src/runtime.ts is TypeScript, not C++, so the harness' C scanner cannot be used on it:
+// a regex literal may contain a quote, which derails that scanner's quote tracking
+// (measured: ~185 KB of comments survive it). What matters here is the ORDER -- line
+// comments first, then block comments -- because the hazard is a `/*` inside a `//`
+// comment, and this file has two live openers (:12214 `*outx/*outy`, :14676
+// `"accept: text/*"`). The old block-first order was silently dropping :12214..:17894
+// from the `referenced` set below, so a new s3d_* call landing in that span would never
+// have been checked against the glue.
+function stripTsComments(s: string): string {
+  return s.replace(/^[ \t]*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
 function emittedLines(): string {
@@ -748,9 +760,7 @@ function checkStage3dWebglAbiCoverage(): string[] {
   // s3d_upload_cube_texture / s3d_set_sampler_state_i" — the emitted C called
   // them, the Metal glue defined them, the WebGL glue simply never did, and a
   // stale-artifact page then reported it as "stuck at the loading screen".
-  const stripComments = (s: string): string =>
-    s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
-  const referenced = new Set([...stripNativeGate(stripComments(runtime)).matchAll(/\b(s3d_\w+)\s*\(/g)].map((m) => m[1]));
+  const referenced = new Set([...stripNativeGate(stripTsComments(runtime)).matchAll(/\b(s3d_\w+)\s*\(/g)].map((m) => m[1]));
   const definedWeb = new Set([...webgl.matchAll(/^[A-Za-z_][\w \t\*]*\b(s3d_\w+)\s*\(/gm)].map((m) => m[1]));
   const missing = [...referenced].filter((n) => !definedWeb.has(n)).sort();
   check(`every s3d_* symbol the runtime calls is defined in the WebGL glue (missing: ${missing.join(', ') || 'none'})`,
@@ -1070,10 +1080,7 @@ function checkStage3dD3dGlue(): string[] {
   const glue = readFileSync(join(root, 'vendor', 'd3d_glue.cc'), 'utf8');
   const emitSrc = readFileSync(join(root, 'src', 'emit.ts'), 'utf8');
   const airApp = readFileSync(join(root, 'src', 'air-app.ts'), 'utf8');
-  const stripComments = (s: string): string =>
-    s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
-
-  const referenced = new Set([...stripNativeGate(stripComments(runtime)).matchAll(/\b(s3d_\w+)\s*\(/g)].map((m) => m[1]));
+  const referenced = new Set([...stripNativeGate(stripTsComments(runtime)).matchAll(/\b(s3d_\w+)\s*\(/g)].map((m) => m[1]));
   const definedD3d = new Set([...d3d.matchAll(/^[A-Za-z_][\w \t\*]*\b(s3d_\w+)\s*\(/gm)].map((m) => m[1]));
   const missing = [...referenced].filter((n) => !definedD3d.has(n)).sort();
   check(`every s3d_* symbol the runtime calls is defined in the D3D glue (missing: ${missing.join(', ') || 'none'})`,
@@ -2457,3 +2464,49 @@ registerGroup('stage3d/mrt-attachments', () => {
     && web.includes('GLuint rtSlots[4];'));
   return out;
 });
+
+// ---- the comment stripper every "must appear exactly N times" pin reads through ----
+//
+// A stripper that eats code turns those pins into vacuous ones without a word, and it
+// did: a `/*` inside a `//` comment opened a block comment that ran to the next `*/`
+// (409 lines of vendor/skia_glue.cc once Lottie added `const char* /*json*/`), so the
+// kSrc count went red AND the two negative assertions beside it were blind to anything
+// inside the hole. These cases pin the contract the pins depend on.
+export function checkCommentStripper(): string[] {
+  const bad: string[] = [];
+  const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };
+
+  // A `/*` inside a line comment must not open a block comment.
+  const hole = stripComments([
+    '// decode *width/*height receive',
+    'int kept_one;',
+    '/* a real block comment */',
+    'int kept_two;',
+  ].join('\n'));
+  ok(/int kept_one;/.test(hole) && /int kept_two;/.test(hole),
+    'a /* inside a // comment must not swallow the code after it');
+  ok(!/decode/.test(hole), 'the line comment itself must be gone');
+
+  // A `//` inside a string literal is not a comment.
+  const url = stripComments('const char* u = "http://example.com/a"; int kept_three;');
+  ok(/http:\/\/example\.com\/a/.test(url) && /int kept_three;/.test(url),
+    'a // inside a string literal must not cut the line');
+
+  // An escaped quote must not end the string early.
+  const esc = stripComments('const char* s = "a\\"b // not a comment"; int kept_four;');
+  ok(/int kept_four;/.test(esc), 'an escaped quote must not end the string literal');
+
+  // Line structure survives, so `\n`-anchored regexes and line numbers still mean the
+  // same thing after stripping.
+  const before = 'int a;\n/* one\ntwo\nthree */\nint b;';
+  const after = stripComments(before);
+  ok(after.split('\n').length === before.split('\n').length,
+    'stripping must keep the line count (a block comment keeps its newlines)');
+
+  // ...and the TypeScript variant used for src/runtime.ts closes the same hazard.
+  const ts = stripTsComments('// *outx/*outy answer\nint kept_five;');
+  ok(/int kept_five;/.test(ts), 'stripTsComments must strip line comments before block comments');
+  return bad;
+}
+
+registerGroup('stage3d/comment-stripper', checkCommentStripper);
