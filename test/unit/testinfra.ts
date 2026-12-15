@@ -34,8 +34,11 @@ function checkExampleDriverConcurrency(): string[] {
     /concurrency:\s*JOBS/.test(src));
   // The default must stay bounded by the core count — each child is a `cc -O2`
   // link over ~20 MB of static libraries, so unbounded fan-out is a memory bet.
-  check('the default job count is min(availableParallelism(), 8)',
-    /Math\.min\(availableParallelism\(\), 8\)/.test(src));
+  // The cap was 8 until 阶段四百八十二: measured on a 12-core host the 364-example pool
+  // takes 419.7 s at jobs=8 and 263.1 s at jobs=12 (364/364 pass both times). The
+  // invariant this pins is "bounded", not the particular number.
+  check('the default job count is min(availableParallelism(), 12)',
+    /Math\.min\(availableParallelism\(\), 12\)/.test(src));
   // The escape hatch is load-bearing for diagnosis: it is how a red suspected of
   // being concurrency-induced gets re-run against the exact pre-change order.
   check('the job count is overridable via ASC_TEST_JOBS (1 = original serial order)',
@@ -69,14 +72,15 @@ function checkExampleDriverConcurrency(): string[] {
 
 registerGroup('unit: testinfra/ExampleDriver', checkExampleDriverConcurrency);
 
-// The two documented entry points must agree on WHAT they run. `npm run test:unit`
-// globs `test/unit/*.ts`; `node test.ts` — the one AGENTS.md §2.7 calls the
-// mandatory full regression — imports test/unit.ts, an explicit barrel. So a new
-// unit file whose author forgets the barrel runs under the fast command and is
-// silently absent from the full regression, which is the worst possible split:
-// locally green either way, and the safety net has a hole exactly where the newest
-// work is. (Measured: this stage's own unit: doctor/* groups were written, passed
-// under test:unit, and did not run under test.ts at all.)
+// The two documented entry points must agree on WHAT they run. Both now glob
+// `test/unit/*.ts`: `node test.ts` — the one AGENTS.md §2.7 calls the mandatory full
+// regression — runs the directory as its own layer (阶段四百八十二, a separate process so
+// the runner's file-level concurrency applies), so a new unit file can no longer be
+// silently absent from the full regression. The barrel stays as the checked-in list
+// of what the layer contains, and this pin keeps it in sync with the directory: it
+// WAS load-bearing until 阶段四百八十二 — a file missing from it ran under test:unit and
+// never under test.ts (measured with that stage's own unit: doctor/* groups) — and it
+// is still what anything importing `test/unit.ts` gets.
 function checkUnitBarrel(): string[] {
   let ok = 0;
   const bad: string[] = [];
@@ -103,3 +107,29 @@ function checkUnitBarrel(): string[] {
 }
 
 registerGroup('unit: testinfra/UnitBarrel', checkUnitBarrel);
+
+// 阶段四百八十二: the full regression runs the two layers as SEPARATE PROCESSES. The
+// shape IS the speedup — importing both into one process makes node:test run every unit
+// group strictly serially (measured: the unit layer costs 373 s inside `node test.ts`
+// and 68 s as its own `node --test test/unit/*.ts` run, 411/411 pass either way), and
+// nothing about a green run reveals which shape produced it.
+function checkEntryShape(): string[] {
+  let ok = 0;
+  const bad: string[] = [];
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [entry] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [entry] ${label}`); }
+  };
+  const src = readFileSync(join(root, 'test.ts'), 'utf8');
+  check('test.ts runs the layers as child processes, not as imports',
+    !/^import '\.\/test\//m.test(src) && /spawnSync\(process\.execPath, \['--test'/.test(src));
+  check('the unit layer is the test/unit directory, not the barrel',
+    /readdirSync\(join\(root, 'test', 'unit'\)\)/.test(src) && /join\('test', 'unit', f\)/.test(src));
+  check('both layers always run, and the exit code is the AND of the two',
+    /const examplesOk = runLayer/.test(src) && /const unitOk = runLayer/.test(src)
+    && /process\.exit\(examplesOk && unitOk \? 0 : 1\)/.test(src));
+  if (ok > 0) console.log(`[entry] ${ok} entry-shape checks passed`);
+  return bad;
+}
+
+registerGroup('unit: testinfra/EntryShape', checkEntryShape);

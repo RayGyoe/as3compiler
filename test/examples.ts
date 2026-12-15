@@ -698,18 +698,22 @@ const ANE_FIXTURE = 'com.example.probe';
 // the lever is a parent suite, hence the `describe(…, { concurrency })` below.
 // Measured on 24 spread-out examples: 91.8 s at jobs=1 vs 13.6 s at jobs=8.
 //
-// Cap at 8 rather than the core count: each child is a `cc -O2` link over up to
+// Cap at 12 rather than the core count: each child is a `cc -O2` link over up to
 // ~20 MB of static libraries (Skia/SDL2/curl), so unbounded fan-out trades wall
-// time for memory pressure on the linker. `ASC_TEST_JOBS=1` restores the exact
-// original fully serial order (the fallback to reach for if a future red is ever
-// suspected of being concurrency-induced); any other positive integer overrides.
+// time for memory pressure on the linker. The cap was 8 until 阶段四百八十二;
+// measured on a 12-core host the 364-example pool takes 419.7 s at jobs=8 and
+// 263.1 s at jobs=12 (364/364 pass both times), which is why it is 12 now — the
+// memory caveat is why it is still a cap and not `availableParallelism()`.
+// `ASC_TEST_JOBS=1` restores the exact original fully serial order (the fallback
+// to reach for if a future red is ever suspected of being concurrency-induced);
+// any other positive integer overrides.
 const JOBS = (() => {
   const raw = process.env.ASC_TEST_JOBS;
   if (raw) {
     const n = Number(raw);
     if (Number.isInteger(n) && n >= 1) return n;
   }
-  return Math.min(availableParallelism(), 8);
+  return Math.min(availableParallelism(), 12);
 })();
 
 // Run one example unit: compile -> link -> run. node:test turns a non-zero exit

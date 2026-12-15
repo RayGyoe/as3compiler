@@ -25344,3 +25344,21 @@ D3D12。
 **没做**：浏览器实跑；Metal 臂不设此闸门（`vendor/stage3d_glue.mm` 里没有 `ASC_USE_NATIVE_SHADER`），故钉子只读 WebGL2 这一个 TU。
 
 **另**：阶段四百八十记为「没做」的 WebGL2 `ocean-m34` 首帧 `memory access out of bounds`，已由 `180f07b`（`-s STACK_SIZE=1048576`）修复，此处一并销账。
+
+### 阶段四百八十二：全量回归的两层拆成独立进程 + 示例池并发 8 → 12（v0.4.463 → v0.4.464）✅ 已完成
+
+**为什么**：`node test.ts` 把 examples 与 unit 两层 import 进**同一个进程**，node:test 的顶层 test 严格串行 ⇒ unit 层失去文件级并行。实测（775 项 / 868 s）：unit 层在 `node test.ts` 里耗时 **373 s**，而同一批组用 `node --test test/unit/*.ts` 单独跑只要 **68 s**（411/411 通过）。`test.ts` 原注释写的「unit 组是进程内 CPU 工作，JS 单线程，扇出无收益」已不成立——unit 层早已大量 spawn 工具链子进程（`build.ts` 一处就 10 次），而且**进程级**并行对纯 JS 的 codegen 同样有效（`emit.ts` 那 76 s 就是这么消掉的）。
+
+**做了什么**：
+
+① `test.ts` 改为**顺序**拉起两个子进程（`node --test test/examples.ts` 与 `node --test test/unit/*.ts`），不再 import 两层；两层都跑完再汇总退出码（AND），一层红不掩盖另一层的结论。新增 `unit: testinfra/EntryShape` 钉住这个形状（不 import 两层 / unit 层取目录而非 barrel / 两层都跑且退出码取 AND）。
+
+② 示例池默认并发 `min(availableParallelism(), 8)` → `12`；实测 364 个示例的池 419.7 s → 263.1 s（两次都 364/364）。上限保留而非取核数：每个子进程是一次 `cc -O2` 链接（最多 ~20 MB 静态库），无界扇出是拿墙钟换链接器内存。
+
+③ `test/unit/testinfra.ts`：jobs 上限钉子随之改为 12（钉的是「有界」而非具体数字）；`checkUnitBarrel` 的前提注释改写——全量回归现在自己遍历目录，barrel 退为「目录内容的受检清单」，不再承担「漏了就静默缺席」的职责。
+
+**实测**（`node test.ts`，两层顺序）：examples **364/364** 297.6 s（池 256.2 s + host-state 26.0 s）+ unit **412/412** 65.0 s，**exit=0**，合计 **≈362 s**（改前 868 s，**2.4×**）。**测试内容零删减**。
+
+**没做**：两层**并行**跑（可再省约 1 分钟），因为示例池已占满核，而 `cli/*` 组在 CPU 饱和下已知会偶发红；sqlite 四相与 audio 三例的合并（会损失失败定位粒度，且只省 ~9 s / ~4 s 墙钟）；未降低 `-O2`。
+
+**文档**：本节；`test.ts` / `test/examples.ts` / `test/unit/testinfra.ts` 的注释同步。
