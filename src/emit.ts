@@ -3611,6 +3611,7 @@ export class Emitter {
     this.line('static void as_menu_popup_stage(as_array* items, void* menu, void* mouseTarget, void* owner, int win, double sx, double sy, int fromPress);');
     this.cblock(NATIVE_DRAG_HEAD);
     this.line('static void ASC_window_on_mouse(int id, double x, double y, const char* type);');
+    this.line('static void ASC_window_on_touch(int id, int finger, double x, double y, double pressure, int is_primary, int mod, const char* type);');
     this.line('static int as_stage_window_id(Stage* st);');
     this.line('static void as_menu_popup_pump(void);');
     // Class-value dispatch (see emitClassRegistry): the class objects and the
@@ -8055,6 +8056,10 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
     this.indent--;
     this.line('}');
     this.line('o->_win = id;');
+    // A secondary window shares the one process-wide touch callback (it carries the
+    // window id), so registering again here is idempotent and keeps a NativeWindow-only
+    // app covered.
+    this.line('as_touch_set_cb(ASC_window_on_touch);');
     this.line('ASCWin* w = ASC_w(id);');
     // The backend hands out the LOWEST free slot, so this id is very often a
     // RECYCLED one: ASC_window_on_close only cleared `stage`/`window` there, and
@@ -16561,6 +16566,9 @@ this.line('AS_bake_pend_n = 0;');
     this.line('o->touchIntent = touchIntent;');
     this.line('gc_write_barrier((void*)touchIntent);');
     this.line('o->isTouchPointCanceled = isTouchPointCanceled;');
+    // NaN = "no dispatcher set these"; the getters fall back to the measured
+    // user-constructed rule until Stage_dispatchTouch writes a real stage point.
+    this.line('o->_stageX = NAN; o->_stageY = NAN;');
     this.indent--;
     this.line('}');
     this.line('TouchEvent* TouchEvent_new(char* type, bool bubbles, bool cancelable, int touchPointID, bool isPrimaryTouchPoint, double localX, double localY, double sizeX, double sizeY, double pressure, InteractiveObject* relatedObject, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey, double timestamp, char* touchIntent, ByteArray* samples, bool isTouchPointCanceled) {');
@@ -16571,8 +16579,8 @@ this.line('AS_bake_pend_n = 0;');
     this.line('return o;');
     this.indent--;
     this.line('}');
-    this.line('double TouchEvent_get_stageX(void* _this) { double lx = ((TouchEvent*)_this)->localX; return lx != lx ? NAN : 0.0; }');
-    this.line('double TouchEvent_get_stageY(void* _this) { double ly = ((TouchEvent*)_this)->localY; return ly != ly ? NAN : 0.0; }');
+    this.line('double TouchEvent_get_stageX(void* _this) { TouchEvent* o = (TouchEvent*)_this; if (o->_stageX == o->_stageX) return o->_stageX; double lx = o->localX; return lx != lx ? NAN : 0.0; }');
+    this.line('double TouchEvent_get_stageY(void* _this) { TouchEvent* o = (TouchEvent*)_this; if (o->_stageY == o->_stageY) return o->_stageY; double ly = o->localY; return ly != ly ? NAN : 0.0; }');
     this.line('');
     // flash.events event subclasses (stage 59): TimerEvent/ProgressEvent/ErrorEvent/
     // IOErrorEvent/DataEvent. Pure constant classes + a few fields; each reuses
@@ -24490,6 +24498,29 @@ void FileStream_writeObject(void* _this, as_value v) {
     // mouseX/mouseY are the pointer in THIS object's own space, taken from the
     // pointer of the stage the object belongs to (AIR: one pointer per Stage), so an
     // object in an untouched window reports 0 rather than another window's pointer.
+    // Multi-touch dispatch (阶段四百八十三). Mirrors the tail of Stage_dispatchMouse:
+    // hit-test, fall back to the STAGE on a miss (AIR dispatches stage touch events
+    // regardless of whether a native display-list object was hit -- Starling hit-tests
+    // its own Stage3D tree), then convert into the target's local space. The event is
+    // dispatched ONLY in MultitouchInputMode.TOUCH_POINT: AIR's default (gesture)
+    // sends GestureEvent instead and "none" sends nothing, and this backend implements
+    // no gesture recognition, so those two modes must stay silent rather than invent
+    // events. sizeX/sizeY are 0.0 because SDL_TouchFingerEvent carries no contact
+    // area; relatedObject stays NULL until per-finger TOUCH_OVER/OUT tracking lands.
+    // controlKey is left false: AIR's ctrlKey/controlKey split is unmeasured here.
+    this.line('static void ASC_stage_dispatch_touch(void* _this, double x, double y, int touchPointID, bool isPrimary, double pressure, int mod, char* type) {');
+    this.indent++;
+    this.line('if (strcmp(ASC_multitouch_input_mode, "touchPoint") != 0) return;');
+    this.line('void* target = as_pick_hit(_this, x, y);');
+    this.line('if (target == NULL) target = _this;');
+    this.line('DisplayObject* o = (DisplayObject*)target;');
+    this.line('double tlx = x - o->x, tly = y - o->y;');
+    this.line('as_local_point(o, x, y, &tlx, &tly);');
+    this.line('TouchEvent* evt = TouchEvent_new(type, true, false, touchPointID, isPrimary, tlx, tly, 0.0, 0.0, pressure, NULL, (mod & 1) != 0, (mod & 2) != 0, (mod & 4) != 0, (mod & 8) != 0, false, as_now_ms(), (char*)"unknown", NULL, false);');
+    this.line('evt->_stageX = x; evt->_stageY = y;');
+    this.line('EventDispatcher_dispatchEvent(target, (Event*)evt);');
+    this.indent--;
+    this.line('}');
     this.line('double DisplayObject_get_mouseX(void* _this) { Stage* mst = as_mouse_owner_stage((DisplayObject*)_this); if (mst == NULL || !mst->_mouse_has) return 0.0; double lx = 0.0, ly = 0.0; as_local_point((DisplayObject*)_this, mst->_mouse_x, mst->_mouse_y, &lx, &ly); return lx; }');
     this.line('double DisplayObject_get_mouseY(void* _this) { Stage* mst = as_mouse_owner_stage((DisplayObject*)_this); if (mst == NULL || !mst->_mouse_has) return 0.0; double lx = 0.0, ly = 0.0; as_local_point((DisplayObject*)_this, mst->_mouse_x, mst->_mouse_y, &lx, &ly); return ly; }');
     this.line('');
@@ -34556,6 +34587,9 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('}');
     this.line('static ASCWin* ASC_win_claim_main(void) {');
     this.indent++;
+    // One process-wide touch callback: it carries the window id, so every window
+    // shares it. Registering here (and again for a NativeWindow) is idempotent.
+    this.line('as_touch_set_cb(ASC_window_on_touch);');
     this.line('if (ASC_wins[0].stage == NULL && ASC_wins[0].window == NULL) {');
     this.line('  memset(&ASC_wins[0], 0, sizeof(ASCWin));');
     this.line('  ASC_win_seed_main(&ASC_wins[0]);');
@@ -35412,6 +35446,40 @@ void FileStream_writeObject(void* _this, as_value v) {
     // statement is what unit: display/TransformMatrix pins.
     this.line('if (planted) as_frame_guard = 0;');
     this.line('if (strcmp(type, "mouseMove") == 0 || strcmp(type, "mouseDown") == 0) ASC_window_update_cursor(id, sx, sy);');
+    this.indent--;
+    this.line('}');
+    // Multi-touch from the glue (阶段四百八十三). Same frame guard and window->stage
+    // transform as ASC_window_on_mouse: SDL reports window points, so the align offset
+    // and the content scale have to be undone before the stage sees them. The
+    // normalized->window conversion and the primary-finger latch already happened in
+    // the glue, so this only has to map the coordinate space and dispatch.
+    this.line('static void ASC_window_on_touch(int id, int finger, double x, double y, double pressure, int is_primary, int mod, const char* type) {');
+    this.indent++;
+    this.line('int planted = (as_frame_guard == 0);');
+    this.line('if (planted && AS_SETJMP(as_frame_jmp) != 0) { as_frame_guard = 0; as_disp_depth = 0; as_astack_depth = 0; as_nd_mouse_depth = 0; as_nd_mouse_window = -1; return; }');
+    this.line('as_frame_guard = 1;');
+    this.line('ASCWin* w = ASC_w(id);');
+    this.line('if (w == NULL || w->stage == NULL) { if (planted) as_frame_guard = 0; return; }');
+    this.line('double sx = (x - w->ox) / w->cx;');
+    this.line('double sy = (y - w->oy) / w->cy;');
+    this.line('ASC_stage_dispatch_touch((void*)w->stage, sx, sy, finger, is_primary != 0, pressure, mod, (char*)type);');
+    this.line('if (planted) as_frame_guard = 0;');
+    this.indent--;
+    this.line('}');
+    // Stage.dispatchTouch: the AS3 test hook. It deliberately does NOT dispatch
+    // directly -- it pushes a synthetic SDL_TouchFingerEvent into SDL's queue, so the
+    // event still travels the real pump (sk_run_loop -> on_touch -> this callback) and
+    // the glue half (normalized->window conversion, primary latch, routing) is
+    // exercised too. That is what makes touch verifiable on a machine with no touch
+    // hardware. The window is found by matching the stage the hook was called on.
+    this.line('void Stage_dispatchTouch(void* _this, int finger, double x, double y, double pressure, char* type) {');
+    this.indent++;
+    this.line('for (int i = 0; i < ASC_MAX_WINDOWS; i++) {');
+    this.indent++;
+    this.line('ASCWin* w = ASC_w(i);');
+    this.line('if (w != NULL && w->stage == (Stage*)_this) { as_touch_inject(i, finger, x, y, pressure, type); return; }');
+    this.indent--;
+    this.line('}');
     this.indent--;
     this.line('}');
     // Same recovery point as ASC_window_on_mouse (see the comment there).

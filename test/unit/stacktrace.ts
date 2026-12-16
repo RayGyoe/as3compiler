@@ -145,7 +145,7 @@ function checkStackTrace(): string[] {
   const guards = c.split('AS_SETJMP(as_frame_jmp)').length - 1;
   const resets = c.split('as_disp_depth = 0; as_astack_depth = 0;').length - 1;
   check('every frame-boundary guard resets as_astack_depth (' + resets + '/' + guards + ')',
-    guards === 7 && resets === guards);
+    guards === 8 && resets === guards);
 
   if (failed.length !== 0) console.log('     [stacktrace] ' + failed.length + ' check(s) failed');
   return failed;

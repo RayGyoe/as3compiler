@@ -21170,11 +21170,29 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | **（新）`frame-arena-design.md` 未实装** | 设计文档在 `asaotui/frame-arena-design.md`：它记的 `as_disp_key` **曾经每帧分配**，造成 **~39 KB/s 的静默泄漏（≈140 MB/小时）**，无报错无断言 | 需按设计把每帧 key 分配搬进帧 arena；与 `docs/zh-cn/gc.md` 的每帧预算红线同源 | 属**增强**（AIR 无对应物）⇒ 不入两张表；真实施时按阶段占号 |
 | **（新）`asaot.ui.*` 的采纳路径未证** | `--as-class-path` 在 `src/index.ts:86` 标为 **`--air-app` 专用**（`:341` 对非 `--air-app` 直接报错）；普通 `as-aot` / 构建清单下的**多根 `asaot.ui.*` 编译与打包**（含 `-Wl,-dead_strip` 后的符号面）未验证 | 需要一次「库 + 应用」的最小多根构建实证 | 属**编译器可用性**问题 ⇒ 验证通过后按结果入 `遗留待开发` 或关闭 |
 | **Tab 序的 64 个可聚焦对象上限** | 编译器侧 `as_tab_scan`（`src/emit.ts:14536`/`:14562`/`:14565`，**行号已按 2026-12-06 活树校正**）每次按 Tab **从零重扫全树**、硬上限 **64**（越限「Tab 就不再移动」，代码注释自述），且**无分组**（模态内循环无从做起）；`asaotui` 自带 Tab ring / 焦点陷阱，库内自洽、不依赖编译器这条扫描 | **口径未实测**：`adl` 在 >64 个 tabbable 下的行为还没量过 | §1.5 要求先有 `adl` 实测 ⇒ **暂不入表**，实测后按结果入表或关闭 |
-| **窗口后端不转发触摸事件** | `grep FINGER\|TOUCH` 于 `vendor/window_glue.cc` 零命中；`TouchEvent` 类完整（`src/emit.ts:11987`，阶段九十三）但**输入源不存在**，`Multitouch.maxTouchPoints` 恒 `0` | 与 UI 库同一条路（滚动/拖拽到手势），但也影响 AIR 基线本身 | **口径未实测**（AIR 在支持触摸的宿主上会派发 `TouchEvent`）⇒ 暂不入表 |
+| **窗口后端不转发触摸事件**（**2026-12-16 已立项**，见下方立项块） | 活树复核（2026-12-16）：`vendor/window_glue.cc` 事件泵（`:1975 SDL_PollEvent`）只处理 WINDOWEVENT / MOUSE\* / KEY\* / TEXT\* / MOUSEWHEEL，**无 `SDL_FINGER*`**；`vendor/web_glue.cc` **无任何 touch/pointer**；`TouchEvent` 类完整（`src/emit.ts:16539–16575`，阶段九十三，20 参 AIR 形状）但**无派发入口**（无 `as_touch_*`；`src/symbols.ts:5964` 的 `TOUCH_BEGIN` 只是类常量）；`Multitouch` 只有 `inputMode`（默认 `"none"`）与**硬编码 0.0** 的 `maxTouchPoints`，**无 `supportsTouchEvents` / `supportedGestures`**（`src/emit.ts:14207–14212`）；`Capabilities.touchscreenType` 硬编码 `"none"`（`:44825`）；**手势三类零命中**（`GestureEvent` / `TransformGestureEvent` / `PressAndHoldGestureEvent`） | 历史阻塞「无触摸设备」**已解除**：vendored SDL（macos-arm64 + windows-x64 头）有 `SDL_FINGERDOWN/MOTION/UP` + `SDL_TouchFingerEvent` + `SDL_GetNumTouchDevices/GetTouchDevice/GetTouchDeviceType`，且 `SDL_PushEvent` 可**注入合成触摸事件**（SDL2 无 `SDL_SendTouch`，那是 SDL3）⇒ native 端到端可验收；web 侧受管浏览器 CDP `Input.dispatchTouchEvent` 造真 DOM touch ⇒ 可实测。**AIR 基线本机仍无法实测**（macOS 无触摸屏，`adl` 不派发 `TouchEvent`） | **已立项**：范围 native + web 两条臂；手势三类**只补类形状、不派发**；验收口径 = **airsdk.dev 文档 + 既有类形状定标**，阶段里明写「AIR 端到端未实测」；`TODO.md:14742` 记的 G5 冻结（理由「无触摸设备」）**已解除**。入表状态**仍留「口径未实测」**——按 §1.5，欠账要 `adl` 实测，文档定标不足以进 `### 遗留待开发` |
+| **M1 落地记录** | **阶段四百八十三**（v0.4.465）：native 臂已通 —— `sk_touch_cb` + 每窗口主触点闩锁 + 归一化坐标换算 + `inputMode` 闸门 + `Stage.dispatchTouch` 注入缝（`SDL_PushEvent` 走真实事件泵）；`examples/touch/` + `test/unit/touch.ts`（29 条）已入库 | 缺口如右 | **M2（能力面）/ M3（web 臂）/ M4（手势类形状）/ M5（文档+全量+提交）见下方里程碑表**；AIR 端到端仍未实测，故仍不进 `### 遗留待开发` |
+
+> **触摸输入立项（2026-12-16 裁决；M1 已落地 = 阶段四百八十三，M2~M5 待实施）**
+>
+> **里程碑（顺序固定，后一条以前一条为前提；每条各自占阶段号 + 升一个小版本）**
+>
+> | 里程碑 | 内容 | 状态 |
+> |---|---|---|
+> | **M1** | **native 派发**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent`（主触点闩锁、归一化坐标换算、`Multitouch.inputMode` 闸门、`Stage.dispatchTouch` 注入缝走真实事件泵） | ✅ **阶段四百八十三**（v0.4.464 → v0.4.465） |
+> | **M2** | **能力面如实回答**：`Multitouch.maxTouchPoints` / `supportsTouchEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 不再硬编码 `0.0` / `"none"`；native / web / 离屏三态各有明确答案，缺能力**报明**而非假装有 | ⏳ 待实施 |
+> | **M3** | **web 臂**：`vendor/web_glue.cc` 接 DOM touch → **同一**派发入口与同一套字段口径；CDP `Input.dispatchTouchEvent` 造真 DOM touch 实测 | ⏳ 待实施 |
+> | **M4** | **手势三类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndHoldGestureEvent`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别** | ⏳ 待实施 |
+> | **M5** | **收口**：`docs/zh-cn` / `docs/en` 触摸专题 + README 两份、阶段节、版本号、全量 `node test.ts`、本地提交（**推送需另行批准**） | ⏳ 待实施 |
+>
+> - **范围**：① **native**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent` 派发（`touchPointID` / `isPrimaryTouchPoint` / `localX`·`localY` / `stageX`·`stageY` / `sizeX`·`sizeY` / `pressure` / `relatedObject` / 修饰键），复用既有鼠标命中与派发链路（`hitTestPoint` / `as_obj_hit_local`、`ASC_mouse_down`、`as_mouse_owner_stage`、`as_mouse_refresh_target`，`src/emit.ts:24141–24393`）；② **web**：DOM touch → 同一派发入口；③ **能力面**：`Multitouch.maxTouchPoints` / `supportsTouchEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 改为**按平台真实回答**，不再硬编码 `0.0` / `"none"`；④ **手势三类只补类形状**（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。
+> - **不做**：手势识别（维持本节「明确不做」）；不改写任何 AIR 已定义行为；**不给 `--features` 开关**（属欠账候选，不是增强）。
+> - **验收**：native = `SDL_PushEvent` 注入合成 `SDL_TouchFingerEvent` 走真实事件泵 → 断言事件序列与字段；web = CDP `Input.dispatchTouchEvent` → 同一断言；示例 + 钉子按 AGENTS DoD 补齐。**AIR 端到端未实测**，按 airsdk.dev 文档 + 既有类形状定标。
+> - **待实测 / 待审查**：① AIR 在触摸宿主上的确切事件顺序与字段口径（本机不可测）；② `Multitouch.inputMode` 在 `none` / `touchPoint` / `gesture` 三档下与鼠标事件是否同时派发；③ 触摸与既有 hover / rollOver 状态机的交互；④ 多点并发时的命中与 `relatedObject`；⑤ 触摸坐标与 `stage` 缩放 / 旋转的换算；⑥ `asaotui` 侧 `PointerRouter` / `TouchScrollable` 接到真平台输入后的行为（该仓库 G5 仍记「库侧等这一条」，本仓库不改它）。
 
 > **明确不做**（防范围蔓延，全文见文档 §4.3 / §8 / §9）：不新增第三条 GPU 渲染管线（已有 Skia 与 Stage3D
 > 两条）；不换文本引擎（[`docs/zh-cn/rust-text-backend.md`](docs/zh-cn/rust-text-backend.md) §9 已算过账）；
-> 不做热重载 / inspector / profiler；不做手势识别（输入源都没有）；控件层一律放独立命名空间
+> 不做热重载 / inspector / profiler；不做手势识别（触摸立项只补三类手势事件的类形状、不派发、不识别）；控件层一律放独立命名空间
 > （`asaot.ui.*`），**不进 `flash.*`**、不改写任何 AIR 已定义行为。
 > `asaotui` 是**独立 git 仓库**，本仓库不 vendor 其源码；本节只登记口径与实测证据。
 
@@ -25362,3 +25380,28 @@ D3D12。
 **没做**：两层**并行**跑（可再省约 1 分钟），因为示例池已占满核，而 `cli/*` 组在 CPU 饱和下已知会偶发红；sqlite 四相与 audio 三例的合并（会损失失败定位粒度，且只省 ~9 s / ~4 s 墙钟）；未降低 `-O2`。
 
 **文档**：本节；`test.ts` / `test/examples.ts` / `test/unit/testinfra.ts` 的注释同步。
+
+
+### 阶段四百八十三：原生触摸输入派发（触摸立项 M1，v0.4.464 → v0.4.465）✅ 已完成
+
+**为什么**：`TouchEvent` 类自阶段九十三就是完整的 AIR 20 参形状，但**没有任何派发入口**——`vendor/window_glue.cc` 的事件泵只处理 WINDOWEVENT / MOUSE* / KEY* / TEXT* / MOUSEWHEEL，`vendor/web_glue.cc` 没有任何 touch/pointer，`Multitouch.maxTouchPoints` 硬编码 `0.0`。历史阻塞「无触摸设备」已解除：vendored SDL 有 `SDL_FINGERDOWN/MOTION/UP` + `SDL_TouchFingerEvent`，且 `SDL_PushEvent` 可注入**合成**触摸事件（SDL2 没有 `SDL_SendTouch`，那是 SDL3）⇒ native 臂可以在本机端到端验收。
+
+**做了什么**：
+
+① `vendor/window_glue.cc`：新增 `sk_touch_cb`（`win/finger/x/y/pressure/is_primary/mod/type`）与进程级 `g_on_touch` / `sk_touch_set_cb`（与鼠标/键盘回调同构，一个回调带窗口 id，天然支持多窗口）；每窗口一个 `touch_primary` 闩锁——**第一个按下的手指独占 `isPrimaryTouchPoint` 直到它抬起**；事件泵加 `SDL_FINGERDOWN/MOTION/UP` 三相，窗口 id 取 `e.tfinger.windowID`（**不能省**，否则 id 默认 0、副窗口的触摸会落到主窗口），SDL 的**归一化**手指坐标（0..1）乘逻辑窗口尺寸换算成窗口点；新增 `sk_touch_inject` 构造 `SDL_TouchFingerEvent` 走 `SDL_PushEvent`——**注入的是真实 SDL 队列**，不是直派发捷径。
+
+② `src/runtime.ts`：`as_touch_set_cb` / `as_touch_inject` 双臂；无 `ASC_USE_WINDOW` 的构建给 stub，保证离屏目标链接干净（首版漏了 stub，`benchmarks/fib` 的生成 C 直接报 `call to undeclared function`）。
+
+③ `src/symbols.ts` + `src/emit.ts`：`TouchEvent` 加**私有** `_stageX/_stageY`（`stageX`/`stageY` 是只读 getter，派发的事件要带真实舞台点）；`ASC_window_on_touch` → `ASC_stage_dispatch_touch`，与鼠标同一条链路（同一帧守卫、同一 window→stage 换算、`as_pick_hit` 命中、舞台兜底、`as_local_point`、冒泡）；**`Multitouch.inputMode != "touchPoint"` 直接返回**；`Stage.dispatchTouch(finger,x,y,pressure,type)` 测试钩子（走 `as_touch_inject`，因此能验收 glue 半边）；`ASC_win_claim_main` 与 `NativeWindow` 构造各注册一次回调。构造函数把私有槽初始化为 `NaN`，getter 优先取派发值、否则退回既有的实测规则（用户自己 `new TouchEvent()` 的行为不变）。
+
+④ `examples/touch/`（`app.xml` + `src/Main.as` + `README.md`）与 `test/examples.ts` 的 `--air-app` 用例：把描述符与源码拷到 `temp/regress-out/touch-fixture` 再构建，避免 `--air-app` 往源码目录写 `build.json`。
+
+**实测**（macOS arm64，300×200 窗口，`ASC_OBJ_CACHE=0 node src/index.ts --air-app temp/touchprobe/app.xml --main-class Main --target native -o temp/touchprobe/aot`）：7 个事件全部正确——finger 7 的 begin/move/end 恒为 primary；finger 9 按下后接管 primary，finger 11 在 9 按下期间为非 primary；stage 坐标与 `pressure` 在 float32 容差内正确；第 8 个事件在 `inputMode=NONE` 下**未派发**；结尾 `touchprobe: events=7` / `touchprobe: OK`。离屏 sanity：`benchmarks/fib/fib.as` 编译运行 `result=102334155`（证明 stub 修好了）。
+
+**钉子**：`test/unit/touch.ts`（新组 `unit: touch/Dispatch`，30 条）——glue 10 条（回调签名、进程级槽、三相、`tfinger.windowID` 分支、归一化换算、闩锁两半、非主触点、注入走 `SDL_PushEvent`、注入反向归一化）、emitter 9 条（前向声明、`inputMode` 闸门、写私有槽、舞台兜底、钩子走注入缝、NaN 默认、getter 优先、**触摸回调也种帧缓冲**、两处注册）、symbols 2 条、runtime 3 条、生成 C 6 条。
+
+**随之改动的既有钉子**（都是本阶段真实引入的变化，不是为了让红变绿）：① 帧入口的 plant 计数 `7 → 8`（`test/unit/reflect.ts` / `setjmp.ts` / `stacktrace.ts`）——触摸回调与 mouse/wheel/key/frame/resize/close 同级，是第七个可回调进 AS3 的原生入口，**必须**能回卷到帧（否则监听器里抛错会直接退出进程）；② `test/unit/video.ts` 里 `SKIP_DIRS` 的正则由「`video` 必须排在最后」放宽为**成员关系**（`SKIP_DIRS` 末尾新增了 `touch`）——原正则把位置当成了契约，任何排在 `video` 之后的无关新增都会误红。
+
+**没做 / 已知缺口**：`sizeX`/`sizeY` 恒 `0.0`（SDL2 手指事件不带接触面积）；`relatedObject` 恒 `NULL`；`controlKey` 恒 `false`；`touchIntent` 为 `"unknown"`；只派发 `touchBegin`/`touchMove`/`touchEnd`；**默认 gesture 模式不派发**（本后端无手势识别，AIR 在该模式下派发的是 `GestureEvent`，凭空造 `TouchEvent` 属静默错语义）；stage 坐标有约 `1e-6` 的 float32 往返误差；**AIR 端到端未实测**（本机无触摸屏）；**M2 能力面 / M3 web 臂 / M4 手势类形状 / M5 文档+全量+提交未做**；`asaotui` 侧的 G5 未改（那是另一个仓库）。
+
+**文档**：`examples/touch/README.md`（构建运行命令、断言序列、实测输出、全部缺口）；`README.md` / `README-CN.md` 中「`TouchEvent` 同属只由用户代码构造的事件类」的表述已改写为「自本阶段起由原生 SDL 触摸输入在 `TOUCH_POINT` 模式下真实派发」。

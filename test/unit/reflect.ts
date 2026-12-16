@@ -198,11 +198,11 @@ function checkFrameErrorRecovery(): string[] {
   // One plant per ENTRY POINT, and none inside the event machinery: a setjmp in
   // as_dispatchEvent would be per dispatch (defeating the frame's single
   // recovery point) and would unwind out of a listener rather than out of the
-  // frame. So the count is exactly 1 (Stage_dispatchFrame) + 6 (mouse, wheel,
-  // key, frame clock, resize, close -- every callback the native layer can call
-  // back into AS3 through).
+  // frame. So the count is exactly 1 (Stage_dispatchFrame) + 7 (mouse, wheel,
+  // key, frame clock, resize, close, TOUCH -- every callback the native layer
+  // can call back into AS3 through; touch joined them in 阶段四百八十三).
   check('the buffer is planted once per entry point, not per dispatch',
-    c.split('AS_SETJMP(as_frame_jmp)').length - 1 === 7);
+    c.split('AS_SETJMP(as_frame_jmp)').length - 1 === 8);
   check('...and never inside the event-dispatch machinery',
     !/static void as_dispatchEvent[\s\S]{0,4000}AS_SETJMP\(as_frame_jmp\)/.test(c));
 

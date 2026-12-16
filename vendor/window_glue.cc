@@ -433,6 +433,17 @@ typedef void (*sk_wheel_cb)(int win, double x, double y, double delta);
 // Delete key reports keyCode 46 with charCode 127, Cmd reports keyCode 15, ...).
 // `mod` is an SK_MOD_* bitmask; `type` is "keyDown" or "keyUp".
 typedef void (*sk_key_cb)(int win, const char* type, int keyCode, int charCode, int mod);
+// on_touch is the multi-touch transport (阶段四百八十三). SDL reports a finger in
+// NORMALIZED window coordinates (0..1) plus a 0..1 pressure, so the glue converts to
+// window points here and the AS3 side maps window -> stage exactly as on_mouse does.
+// `finger` is SDL's stable SDL_FingerID, which becomes TouchEvent.touchPointID;
+// `is_primary` is latched per window (the first finger down owns it until it lifts).
+// SDL_TouchFingerEvent carries NO contact area, so TouchEvent.sizeX/sizeY stay 0.0
+// -- AIR's value for that field is unmeasured on this machine. `mod` is the same
+// SK_MOD_* bitmask on_key passes. `type` is AIR's event name: "touchBegin" /
+// "touchMove" / "touchEnd".
+typedef void (*sk_touch_cb)(int win, int finger, double x, double y, double pressure,
+                            int is_primary, int mod, const char* type);
 // Composed text input (SDL_TEXTINPUT: the OS's text for the keystroke, already
 // composed for Option/dead keys and non-US layouts). It travels through on_key
 // with the reserved type "textInput" and NO key codes, because a text commit is
@@ -554,6 +565,10 @@ struct WinCtx {
   int close_request;
   int in_watch;
   sk_mouse_cb on_mouse;
+  // The finger that owns isPrimaryTouchPoint on this window (0 = no finger down).
+  // AIR reports exactly one primary touch point; SDL does not say which finger that
+  // is, so the first finger down keeps the role until it lifts.
+  SDL_FingerID touch_primary;
   sk_wheel_cb on_wheel;
   sk_key_cb on_key;
   // Pending composed text from SDL_TEXTINPUT, drained by sk_window_text_take().
@@ -1945,6 +1960,38 @@ static void sk_resync_right_button(SDL_Window *win) {
   SDL_SendMouseButton(win, 0, SDL_RELEASED, SDL_BUTTON_RIGHT);
 }
 
+// ---- multi-touch (阶段四百八十三) ----
+// One process-wide touch callback: it carries the window id, so every window shares
+// it exactly like the mouse/key tables do. NULL until the generated C registers it.
+static sk_touch_cb g_on_touch = NULL;
+
+void sk_touch_set_cb(sk_touch_cb cb) { g_on_touch = cb; }
+
+// Inject a synthetic finger event into SDL's queue. This is the test seam that makes
+// the touch path verifiable on a machine with NO touch hardware: the event still
+// travels SDL_PushEvent -> sk_run_loop -> on_touch, so the pump, the coordinate
+// conversion and the primary-finger latch are all exercised. It is not an AS3 API --
+// the only caller is the generated Stage.dispatchTouch test hook.
+// Returns 0 when the event was queued, -1 for a bad window or an SDL refusal.
+int sk_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) {
+  if (win < 0 || win >= SK_MAX_WINDOWS || !g_wins[win].used || g_wins[win].win == NULL) return -1;
+  SDL_Event e;
+  memset(&e, 0, sizeof(e));
+  if (type != NULL && strcmp(type, "touchBegin") == 0) e.type = SDL_FINGERDOWN;
+  else if (type != NULL && strcmp(type, "touchEnd") == 0) e.type = SDL_FINGERUP;
+  else e.type = SDL_FINGERMOTION;
+  int lw = 0, lh = 0;
+  SDL_GetWindowSize(g_wins[win].win, &lw, &lh);
+  e.tfinger.touchId = (SDL_TouchID)1;   // synthetic device; no real one is needed
+  e.tfinger.fingerId = (SDL_FingerID)finger;
+  e.tfinger.x = (lw > 0) ? (float)(x / (double)lw) : 0.0f;
+  e.tfinger.y = (lh > 0) ? (float)(y / (double)lh) : 0.0f;
+  e.tfinger.pressure = (float)pressure;
+  e.tfinger.windowID = SDL_GetWindowID(g_wins[win].win);
+  e.tfinger.timestamp = SDL_GetTicks();
+  return (SDL_PushEvent(&e) == 1) ? 0 : -1;
+}
+
 static void sk_run_loop(void) {
   // Anything the app installed before the window opened is applied NOW (see
   // sk_pending_menu): NSApp only exists once video is up.
@@ -2001,6 +2048,7 @@ static void sk_run_loop(void) {
           // sk_window_set_text_input_rect() was never called either (measured: temp/
           // imelive, 15 x SDL_TEXTEDITING while the app dispatched none).
           e.type == SDL_TEXTEDITING ? e.edit.windowID :
+          e.type == SDL_FINGERDOWN || e.type == SDL_FINGERMOTION || e.type == SDL_FINGERUP ? e.tfinger.windowID :
           e.type == SDL_KEYDOWN || e.type == SDL_KEYUP ? e.key.windowID : 0);
       if (id < 0) continue;
       WinCtx* c = &g_wins[id];
@@ -2145,6 +2193,28 @@ static void sk_run_loop(void) {
             c->dirty = 1;
           }
           break;
+        case SDL_FINGERDOWN:
+        case SDL_FINGERMOTION:
+        case SDL_FINGERUP: {
+          if (g_on_touch == NULL) break;
+          int lw = 0, lh = 0;
+          SDL_GetWindowSize(c->win, &lw, &lh);
+          SDL_FingerID fid = e.tfinger.fingerId;
+          int primary = 0;
+          if (e.type == SDL_FINGERDOWN) {
+            if (c->touch_primary == 0) { c->touch_primary = fid; primary = 1; }
+          } else {
+            primary = (fid == c->touch_primary) ? 1 : 0;
+            if (e.type == SDL_FINGERUP && primary) c->touch_primary = 0;
+          }
+          const char* tt = (e.type == SDL_FINGERDOWN) ? "touchBegin"
+                          : (e.type == SDL_FINGERUP) ? "touchEnd" : "touchMove";
+          g_on_touch(id, (int)fid, (double)e.tfinger.x * (double)lw,
+                     (double)e.tfinger.y * (double)lh, (double)e.tfinger.pressure,
+                     primary, sk_mod_mask(SDL_GetModState()), tt);
+          c->dirty = 1;
+          break;
+        }
         case SDL_KEYDOWN:
         case SDL_KEYUP:
 #if defined(__APPLE__)

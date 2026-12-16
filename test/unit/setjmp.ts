@@ -101,14 +101,14 @@ function checkSetjmpPair(): string[] {
 
   // ---- the same holds for emitted code ----
   // try/catch is the emitted recovery point, and the frame callbacks
-  // (mouse/wheel/key/frame/resize/close) each plant one.
+  // (mouse/wheel/key/frame/resize/close/touch) each plant one.
   const c = generateC(parse('try { trace(1); } catch (e:Error) { trace(2); }')).c;
   const emitted = callSites(c);
   check('emitted C has no bare setjmp either', !/(^|[^_A-Z])setjmp\(/.test(emitted));
   check('emitted try/catch resumes a buffer the macro saved',
     /int \w+ = AS_SETJMP\(\w+\);/.test(c));
   check('the frame entry points plant through the macro',
-    c.split('AS_SETJMP(as_frame_jmp)').length - 1 === 7);
+    c.split('AS_SETJMP(as_frame_jmp)').length - 1 === 8);
 
   if (failed.length !== 0) console.log('     [setjmp] ' + failed.length + ' check(s) failed');
   return failed;

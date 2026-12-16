@@ -12854,6 +12854,14 @@ extern int sk_window_text_take(int id, char* buf, int cap);
 extern int sk_window_text_edit_take(int id, char* buf, int cap, int* start, int* length);
 // Where the caret is, so the OS puts the IME candidate window next to it.
 extern void sk_window_set_text_input_rect(int id, double x, double y, double w, double h);
+// Multi-touch (阶段四百八十三). The glue converts SDL's normalized finger
+// coordinates to window points and latches the primary finger per window, so the
+// generated C registers ONE process-wide callback that carries the window id.
+// sk_touch_inject is the test seam: it pushes a synthetic SDL_TouchFingerEvent
+// through the real pump, which is what makes the touch path verifiable on a
+// machine with no touch hardware.
+extern void sk_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*));
+extern int sk_touch_inject(int win, int finger, double x, double y, double pressure, const char* type);
 extern int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* title,
                           int fullscreen,
                           void (*on_mouse)(int, double, double, const char*),
@@ -13037,6 +13045,24 @@ static inline double as_window_device_scale(int w, int h, int* pw, int* ph) {
 #endif
 #else
     (void)w; (void)h; if (pw) *pw = w; if (ph) *ph = h; return 1.0;
+#endif
+}
+// Register the multi-touch callback (one per process; it carries the window id) and
+// inject a synthetic finger event for tests. Both are no-ops without the window
+// backend: an offscreen build has no event pump, so nothing can arrive.
+static inline void as_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*)) {
+#ifdef ASC_USE_WINDOW
+    sk_touch_set_cb(cb);
+#else
+    (void)cb;
+#endif
+}
+static inline int as_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) {
+#ifdef ASC_USE_WINDOW
+    return sk_touch_inject(win, finger, x, y, pressure, type);
+#else
+    (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type;
+    return -1;
 #endif
 }
 // The refresh rate in Hz of the display a given window occupies, or 0 when it
@@ -13814,6 +13840,9 @@ static inline int as_display_resize_bounds(int i, int* x, int* y, int* w, int* h
 static inline int as_screen_color_depth(void) { return 32; }
 static inline double as_window_device_scale(int w, int h, int* pw, int* ph) { if (pw) *pw = w; if (ph) *ph = h; (void)w; (void)h; return 1.0; }
 static inline double as_window_display_refresh(int win) { (void)win; return 0.0; }
+// No window backend: no event pump, so no touch can arrive and nothing can be injected.
+static inline void as_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*)) { (void)cb; }
+static inline int as_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) { (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type; return -1; }
 #endif
 
 // ---------- Graphics.beginGradientFill: what the 2-stop linear path cannot draw ----------

@@ -1999,6 +1999,21 @@ export class SymbolTable {
           { name: 'y', type: 'Number', defaultValue: null, isRest: false },
           { name: 'type', type: 'String', defaultValue: null, isRest: false },
         ], owner: 'Stage', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false }],
+        // Native-backend hook for multi-touch (阶段四百八十三). Unlike dispatchMouse
+        // this one does NOT dispatch directly: it pushes a synthetic
+        // SDL_TouchFingerEvent into SDL's queue, so the event still travels the real
+        // pump (sk_run_loop -> on_touch -> Stage) and the glue's coordinate
+        // conversion and primary-finger latch are exercised too. `finger` becomes
+        // touchPointID; `type` is "touchBegin" / "touchMove" / "touchEnd". Not part
+        // of AIR's Stage API -- it exists so a probe can drive touch on a machine
+        // with no touch hardware.
+        ['dispatchTouch', { returnType: { kind: 'void' }, params: [
+          { name: 'finger', type: 'int', defaultValue: null, isRest: false },
+          { name: 'x', type: 'Number', defaultValue: null, isRest: false },
+          { name: 'y', type: 'Number', defaultValue: null, isRest: false },
+          { name: 'pressure', type: 'Number', defaultValue: null, isRest: false },
+          { name: 'type', type: 'String', defaultValue: null, isRest: false },
+        ], owner: 'Stage', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false }],
         // Native-backend hook: feeds a key event through the same path the SDL2
         // event loop uses. `mod` is the ASC_MOD_* bit mask (1=ctrl, 2=alt,
         // 4=shift, 8=cmd), the same one Stage_dispatchKey receives from the glue.
@@ -5935,10 +5950,18 @@ export class SymbolTable {
     // Stage never dispatches TouchEvent), so these objects only ever come from
     // user code -- same standing gap as the native touch backends.
     const tef = (t: CType): FieldInfo => ({ type: t, init: null, visibility: 'public', owner: 'TouchEvent', isStatic: false, isConst: false });
+    // stageX/stageY are read-only getters (AIR rejects a write), so the dispatcher's
+    // stage coordinates cannot live in a public field. These two private slots carry
+    // them: TouchEvent_ctor leaves them NaN and the getters fall back to the measured
+    // user-constructed rule (NaN while localX is NaN, else 0.0), so only an event WE
+    // dispatched reports a real stage point.
+    const tep = (t: CType): FieldInfo => ({ type: t, init: null, visibility: 'private', owner: 'TouchEvent', isStatic: false, isConst: false });
     const tec = (value: string): FieldInfo => ({ type: { kind: 'string' }, init: { kind: 'Str', value }, visibility: 'public', owner: 'TouchEvent', isStatic: true, isConst: true });
     const teNum = (name: string): Param => ({ name, type: 'Number', defaultValue: { kind: 'Num', value: NaN, isInt: false }, isRest: false });
     this.classMap.set('TouchEvent', {
       fields: new Map([
+        ['_stageX', tep({ kind: 'number' })],
+        ['_stageY', tep({ kind: 'number' })],
         ['localX', tef({ kind: 'number' })],
         ['localY', tef({ kind: 'number' })],
         ['sizeX', tef({ kind: 'number' })],

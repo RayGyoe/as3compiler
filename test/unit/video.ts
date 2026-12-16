@@ -181,7 +181,9 @@ function checkVideoSurface(): string[] {
   const suite = readNorm(join(root, 'test', 'examples.ts'));
   check('the video regression is headless and wired to the real manifest',
     suite.includes("'video-headless.as': ['--manifest', join(dir, 'video', 'video.build.json')]") &&
-    /SKIP_DIRS = new Set\(\[[^\]]*'video'\]\)/.test(suite));
+    // Membership, not position: the set gained 'touch' (阶段四百八十三) after 'video',
+    // and pinning 'video' as the LAST element would have made an unrelated addition red.
+    /SKIP_DIRS = new Set\(\[[^\]]*'video'[^\]]*\]\)/.test(suite));
   const headlessDemo = readNorm(join(root, 'examples', 'video-headless.as'));
   check('the headless video example settles its exit code from its own assertions',
     headlessDemo.includes('System.exit(failed.length == 0 ? 0 : 1)') &&

@@ -235,7 +235,7 @@ const SKIP_FILES = new Set(['boot-gui.as', 'entry-ui.as', 'system-exit-status.as
 // manifest nobody exercised had grown a Windows-only D3D backend. It is now
 // compile+link only, with the real manifest, and the assertions are a manual
 // windowed run (source header has the command).
-const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video']);
+const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch']);
 // The shared AS3 library root (阶段二百五十四). air-native used to VENDOR its
 // third-party sources inside its own source root (examples/air-native/src/com,
 // 352 tracked files), which made a library part of one app and forced this file
@@ -960,6 +960,34 @@ test('example: transparent-gpu/ (--air-app: compile+link only)', async (t) => {
     '--target', 'native', '-o', scratchOut('transparent-gpu-app')],
     { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
   console.log('PASS  transparent-gpu (--air-app)');
+});
+
+// Multi-touch dispatch (阶段四百八十三 M1). Compile+link only for the same reason as
+// the two above: the assertions are the DISPATCHED events, which need a real window
+// and a running event pump (the probe injects synthetic SDL_TouchFingerEvents through
+// Stage.dispatchTouch and reads them back in a later frame). The measured sequence and
+// the capture recipe live in examples/touch/README.md.
+test('example: touch/ (--air-app: compile+link only)', async (t) => {
+  const xml = join(dir, 'touch', 'app.xml');
+  const vendorLibs = ['skia', 'sdl2'].map((v) => join(root, 'vendor', v));
+  if (!existsSync(xml) || !vendorLibs.every((p) => existsSync(p))) {
+    console.log('SKIP  touch (--air-app: needs the native Skia/SDL2 vendor libs)');
+    t.skip('needs vendor/skia and vendor/sdl2');
+    return;
+  }
+  // Copied into scratch for the same reason as yuv420-gpu: --air-app REGENERATES
+  // <filename>.build.json beside the descriptor, and this example has no tracked
+  // template to clobber -- but running in place would still drop an untracked
+  // build.json into the source tree on every full-suite run.
+  const fx = join(SCRATCH, 'touch-fixture');
+  rmSync(fx, { recursive: true, force: true });
+  mkdirSync(fx, { recursive: true });
+  cpSync(xml, join(fx, 'app.xml'));
+  cpSync(join(dir, 'touch', 'src'), join(fx, 'src'), { recursive: true });
+  await runAsync('node', ['src/index.ts', '--air-app', join(fx, 'app.xml'), '--main-class', 'Main',
+    '--target', 'native', '-o', scratchOut('touch-app')],
+    { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
+  console.log('PASS  touch (--air-app)');
 });
 
 test('example: native-window.as (windowed: compile+link only)', async (t) => {
