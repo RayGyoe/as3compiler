@@ -58,9 +58,9 @@ touchprobe: events=7 / OK
 - **`controlKey` 恒 `false`**：AIR 的 `ctrlKey`/`controlKey` 之分本机未实测。
 - **AIR 端到端未实测**：macOS 无触摸屏，`adl` 不派发 `TouchEvent`；口径按 airsdk.dev 文档 +
   既有 `TouchEvent` 类形状定标。
-- **web 臂未做**（M3）：`vendor/web_glue.cc` 已定义同一套接缝（否则 web 构建链接不过——M1
-  漏了它，实测 `wasm-ld: undefined symbol: sk_touch_set_cb / sk_touch_inject`），DOM 触摸
-  回调与注入缝的接线留到 M3。
+- **web 臂**（M3 已落地，见下方「web 臂」小节）：`vendor/web_glue.cc` 定义同一套接缝（否则
+  web 构建链接不过——M1 漏了它，实测 `wasm-ld: undefined symbol: sk_touch_set_cb /
+  sk_touch_inject`），DOM 触摸回调与注入缝已在阶段四百八十五接线并实测。
 
 ## 能力面（M2，阶段四百八十四）
 

@@ -21173,7 +21173,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | **窗口后端不转发触摸事件**（**2026-12-16 已立项**，见下方立项块） | 活树复核（2026-12-16）：`vendor/window_glue.cc` 事件泵（`:1975 SDL_PollEvent`）只处理 WINDOWEVENT / MOUSE\* / KEY\* / TEXT\* / MOUSEWHEEL，**无 `SDL_FINGER*`**；`vendor/web_glue.cc` **无任何 touch/pointer**；`TouchEvent` 类完整（`src/emit.ts:16539–16575`，阶段九十三，20 参 AIR 形状）但**无派发入口**（无 `as_touch_*`；`src/symbols.ts:5964` 的 `TOUCH_BEGIN` 只是类常量）；`Multitouch` 只有 `inputMode`（默认 `"none"`）与**硬编码 0.0** 的 `maxTouchPoints`，**无 `supportsTouchEvents` / `supportedGestures`**（`src/emit.ts:14207–14212`）；`Capabilities.touchscreenType` 硬编码 `"none"`（`:44825`）；**手势三类零命中**（`GestureEvent` / `TransformGestureEvent` / `PressAndHoldGestureEvent`） | 历史阻塞「无触摸设备」**已解除**：vendored SDL（macos-arm64 + windows-x64 头）有 `SDL_FINGERDOWN/MOTION/UP` + `SDL_TouchFingerEvent` + `SDL_GetNumTouchDevices/GetTouchDevice/GetTouchDeviceType`，且 `SDL_PushEvent` 可**注入合成触摸事件**（SDL2 无 `SDL_SendTouch`，那是 SDL3）⇒ native 端到端可验收；web 侧受管浏览器 CDP `Input.dispatchTouchEvent` 造真 DOM touch ⇒ 可实测。**AIR 基线本机仍无法实测**（macOS 无触摸屏，`adl` 不派发 `TouchEvent`） | **已立项**：范围 native + web 两条臂；手势三类**只补类形状、不派发**；验收口径 = **airsdk.dev 文档 + 既有类形状定标**，阶段里明写「AIR 端到端未实测」；`TODO.md:14742` 记的 G5 冻结（理由「无触摸设备」）**已解除**。入表状态**仍留「口径未实测」**——按 §1.5，欠账要 `adl` 实测，文档定标不足以进 `### 遗留待开发` |
 | **M1 落地记录** | **阶段四百八十三**（v0.4.465）：native 臂已通 —— `sk_touch_cb` + 每窗口主触点闩锁 + 归一化坐标换算 + `inputMode` 闸门 + `Stage.dispatchTouch` 注入缝（`SDL_PushEvent` 走真实事件泵）；`examples/touch/` + `test/unit/touch.ts`（29 条）已入库 | 缺口如右 | **M2（能力面）/ M3（web 臂）/ M4（手势类形状）/ M5（文档+全量+提交）见下方里程碑表**；AIR 端到端仍未实测，故仍不进 `### 遗留待开发` |
 
-> **触摸输入立项（2026-12-16 裁决；M1~M4 已落地 = 阶段四百八十三~四百八十六，M5 待实施）**
+> **触摸输入立项（2026-12-16 裁决；M1~M5 全部落地 = 阶段四百八十三~四百八十七）**
 >
 > **里程碑（顺序固定，后一条以前一条为前提；每条各自占阶段号 + 升一个小版本）**
 >
@@ -21183,7 +21183,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 > | **M2** | **能力面如实回答 + AIR 契约补齐**：`Multitouch.maxTouchPoints`（`int`）/ `supportsTouchEvents` / `supportsGestureEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 不再硬编码；`inputMode` 默认值改 AIR 文档的 `gesture`；两个类 `final` 且 `new Multitouch()` 抛 `#2012`；补 `flash.events.TouchEventIntent`；**顺带修掉 M1 弄坏的 web 链接** | ✅ **阶段四百八十四**（v0.4.465 → v0.4.466） |
 > | **M3** | **web 臂**：`vendor/web_glue.cc` 接 DOM touch → **同一**派发入口与同一套字段口径；受管浏览器派发 DOM `TouchEvent` 实测 | ✅ **阶段四百八十五**（v0.4.466 → v0.4.467） |
 > | **M4** | **手势类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndTapGestureEvent` / `GesturePhase`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。**口径更正（2026-12-16 查 airsdk.dev）**：原计划写的 `PressAndHoldGestureEvent` 在 AIR 里**不存在**（实测 HTTP 404），真实类是 `PressAndTapGestureEvent`，另有两个常量类 `GesturePhase` / `TouchEventIntent`（后者已在 M2 落地） | ✅ **阶段四百八十六**（v0.4.467 → v0.4.468） |
-> | **M5** | **收口**：`docs/zh-cn` / `docs/en` 触摸专题 + README 两份、阶段节、版本号、全量 `node test.ts`、本地提交（**推送需另行批准**） | ⏳ 待实施 |
+> | **M5** | **收口**：`docs/zh-cn` / `docs/en` 触摸专题 + README 两份、阶段节、版本号、全量 `node test.ts`、本地提交（**推送需另行批准**） | ✅ **阶段四百八十七**（v0.4.468 → v0.4.469） |
 >
 > - **范围**：① **native**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent` 派发（`touchPointID` / `isPrimaryTouchPoint` / `localX`·`localY` / `stageX`·`stageY` / `sizeX`·`sizeY` / `pressure` / `relatedObject` / 修饰键），复用既有鼠标命中与派发链路（`hitTestPoint` / `as_obj_hit_local`、`ASC_mouse_down`、`as_mouse_owner_stage`、`as_mouse_refresh_target`，`src/emit.ts:24141–24393`）；② **web**：DOM touch → 同一派发入口；③ **能力面**：`Multitouch.maxTouchPoints` / `supportsTouchEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 改为**按平台真实回答**，不再硬编码 `0.0` / `"none"`；④ **手势三类只补类形状**（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。
 > - **不做**：手势识别（维持本节「明确不做」）；不改写任何 AIR 已定义行为；**不给 `--features` 开关**（属欠账候选，不是增强）。
@@ -25501,3 +25501,19 @@ touchweb: events=7 / touchweb: OK
 **钉子要点**：构造器参数**顺序**（换位是错值、不是编译错）、`phase` 写屏障、只读访问器**写必须是编译错**（`cannot assign to read-only property 'stageX' of 'GestureEvent'` / `'tapStageY' of 'PressAndTapGestureEvent'`）、**形状 ≠ 支持**（`ASC_stage_dispatch_touch` 体内不得出现 `Gesture`；`supportsGestureEvents` 恒 `false`、`supportedGestures` 仍 `NULL`）、以及「AIR 里不存在的 `PressAndHoldGestureEvent` 不得被引入源码」。
 
 **没做 / 已知缺口**：`clone()` 的子类返回类型与 `toString()` 的 AIR 文案**未建模**（手势事件的 `toString()` 从未实测过，凭空造一个就是猜 AIR 行为）⇒ 三个类继承 `Event.clone()` / `Event.toString()`；**手势识别与派发仍不做**（立项即「明确不做」）；AIR 端到端仍未实测（本机无触摸屏）。
+
+### 阶段四百八十七：触摸立项收口（触摸立项 M5，v0.4.468 → v0.4.469）✅ 已完成
+
+**为什么**：M1~M4 落地后，触摸这条线的口径散在四个阶段节与 `examples/touch/README.md` 里，**没有一份专题**——能力面表格、字段口径、web 差异、手势类形状与「明确不做」清单各在一处，读的人得自己拼。M5 按立项表收口：新增中英双份专题、两份 README 指向它、补阶段节与版本号、跑全量回归、本地提交。
+
+**做了什么**：
+
+① `docs/zh-cn/touch.md` + `docs/en/touch.md`（新增，双语镜像）：范围与阶段；派发链路（并写出六个要点各自的理由——窗口 id 取 `tfinger.windowID`、归一化坐标换算、主触点闩锁用显式标志、只读 `stageX`/`stageY` 背后的私有槽、注入走真实 SDL 队列、触摸回调也种帧缓冲）；`inputMode` 三档闸门；**字段口径对照表**（native vs web，逐字段写明恒为默认值的地方）；能力面表；web 臂口径与「验证方式如实说明」；手势类形状表；复现命令；§9 实测记录（native 七事件 + web 七事件）；§10 已知缺口汇总。
+
+② 两份 README 的 `Multitouch` / 手势小节补上专题链接；`examples/touch/README.md` 修掉一条 M1 时期留下的**过期表述**（「web 臂未做（M3）」——M3 早已落地）。
+
+③ 版本 `0.4.468 → 0.4.469`。本阶段**无代码改动**（纯文档 + 版本号），钉子数不变。
+
+**验收**：全量 `node test.ts` —— examples 368/368、unit 414/414、exit 0。
+
+**状态**：触摸立项 M1~M5 **全部落地**。仍**不进** `### 遗留待开发`：按 §1.5，欠账要 `adl` 实测，而本机无触摸屏、AIR 端到端未实测；口径按 airsdk.dev 文档 + 既有类形状定标。**推送需另行批准**（M1~M5 五个本地提交均未推送）。
