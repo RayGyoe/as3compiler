@@ -1,4 +1,5 @@
-// Unit checks: multi-touch dispatch (阶段四百八十三 M1).
+// Unit checks: multi-touch dispatch (阶段四百八十三 M1) and the capability
+// surface (阶段四百八十四 M2).
 //
 // examples/touch pins the RUNTIME half -- seven injected finger events, the primary
 // latch and the inputMode gate, all through the real SDL pump. What an example cannot
@@ -30,12 +31,16 @@ import { registerGroup, root, readNorm } from '../harness.ts';
 const SRC = `
 package {
   import flash.events.TouchEvent;
+  import flash.system.Capabilities;
   import flash.ui.Multitouch;
   public class Probe {
     public function Probe() {
       Multitouch.inputMode = "touchPoint";
       var e:TouchEvent = new TouchEvent(TouchEvent.TOUCH_BEGIN);
       trace(e.type + e.touchPointID + e.stageX);
+      trace(Multitouch.maxTouchPoints + Multitouch.supportsTouchEvents
+            + Multitouch.supportsGestureEvents + Multitouch.supportedGestures
+            + Capabilities.touchscreenType);
     }
   }
 }
@@ -123,6 +128,83 @@ export function checkTouch(): string[] {
   ok(c.includes('as_touch_set_cb(ASC_window_on_touch);'), 'the generated C must register the callback');
   ok(c.includes('as_touch_inject('), 'the generated C must route the test hook through the injection seam');
   ok(c.includes('o->_stageX = NAN;'), 'the generated C must default the private stage slots to NaN');
+
+  // ================= M2: the capability surface (阶段四百八十四) =================
+  const webSrc = readNorm(join(root, 'vendor', 'web_glue.cc'));
+
+  // ---- native answers come from the device, never from a guessed number ----
+  ok(/int sk_touch_max_points\(void\) \{\s*#if defined\(_WIN32\)\s*int n = \(int\)GetSystemMetrics\(SM_MAXIMUMTOUCHES\);/.test(glue),
+    'maxTouchPoints must ask the OS where an OS answer exists (Windows SM_MAXIMUMTOUCHES)');
+  ok(/if \(SDL_GetNumTouchDevices\(\) <= 0\) return 0;\s*static int warned = 0;/.test(glue),
+    'where SDL2 cannot measure a maximum the answer must be 0 plus a one-time note, not a guess');
+  ok(/int sk_touch_supports\(void\) \{ return SDL_GetNumTouchDevices\(\) > 0 \? 1 : 0; \}/.test(glue),
+    'supportsTouchEvents must mean "this environment can deliver touch"');
+  ok(/if \(SDL_GetTouchDeviceType\(SDL_GetTouchDevice\(i\)\) == SDL_TOUCH_DEVICE_DIRECT\) return "finger";/.test(glue),
+    'only a DIRECT device is a touchscreen; a trackpad (INDIRECT_*) must answer "none"');
+
+  // ---- the web arm must define the SAME seam (M1 shipped without it: wasm-ld
+  //      reported `undefined symbol: sk_touch_set_cb / sk_touch_inject`) ----
+  const SEAM = [
+    'sk_window_show', 'sk_window_probe_scale', 'sk_window_get_display_size',
+    'sk_window_get_display_refresh', 'sk_touch_set_cb', 'sk_touch_inject',
+    'sk_touch_max_points', 'sk_touch_supports', 'sk_touch_type',
+  ];
+  const defined = (src: string, n: string): boolean =>
+    new RegExp(`(?:^|\\n)[^\\n;{}]*\\b${n}\\s*\\([^;{]*\\)\\s*\\{`).test(src)
+    || new RegExp(`EM_JS\\([^,]+,\\s*${n}\\s*,`).test(src);
+  const missing = SEAM.filter((n) => !defined(glue, n) || !defined(webSrc, n));
+  ok(missing.length === 0,
+    `both window backends must define the whole input/capability seam (missing: ${missing.join(', ') || 'none'})`);
+  // The detector itself must be able to fail, and a CALL SITE must not pass for a
+  // definition -- otherwise the pin above is green for the wrong reason.
+  ok(!defined(glue, 'sk_touch_definitely_absent') && !defined('void f(void) { sk_touch_max_points(); }', 'sk_touch_max_points'),
+    'the seam detector must reject an absent symbol and a bare call site');
+  ok(/EM_JS\(int, sk_touch_max_points, \(void\), \{\s*return \(navigator\.maxTouchPoints \| 0\);/.test(webSrc),
+    'the browser answers maxTouchPoints from navigator.maxTouchPoints');
+  ok(!/EM_ASM(_INT|_INT64|_FLOAT)?\s*\(\s*\{\s*return \(navigator\.maxTouchPoints/.test(webSrc),
+    'the touch capability accessors must use EM_JS, never EM_ASM (inline asm may not share a function with setjmp)');
+  ok(/int sk_touch_inject\([^)]*\) \{[\s\S]{0,400}return -1;/.test(webSrc),
+    'the web injection seam must report that it cannot deliver instead of pretending');
+
+  // ---- the emitted contract ----
+  ok(/static char\* ASC_multitouch_input_mode = \(char\*\)"gesture";/.test(emitted),
+    'AIR documents inputMode defaulting to GESTURE, not "none"');
+  ok(/int Multitouch_get_maxTouchPoints_static\(void\* _this\) \{ \(void\)_this; return as_touch_max_points\(\); \}/.test(emitted),
+    'maxTouchPoints must be an int answered by the backend');
+  ok(/bool Multitouch_get_supportsTouchEvents_static\(void\* _this\) \{ \(void\)_this; return as_touch_supports\(\) != 0; \}/.test(emitted),
+    'supportsTouchEvents must come from the backend');
+  ok(/bool Multitouch_get_supportsGestureEvents_static\(void\* _this\) \{ \(void\)_this; return false; \}/.test(emitted),
+    'supportsGestureEvents must answer false: this backend recognises no gestures');
+  ok(/as_vector_string\* Multitouch_get_supportedGestures_static\(void\* _this\) \{ \(void\)_this; return NULL; \}/.test(emitted),
+    'supportedGestures must be NULL (AIR value for an environment with no gestures)');
+  ok(/Multitouch\* Multitouch_new\(void\) \{ as_throw\(Error_new\(\(char\*\)"Error #2012: Multitouch\$ class cannot be instantiated\.", 2012\)\); return NULL; \}/.test(emitted),
+    'new Multitouch() must throw #2012 (AIR: the class cannot be instantiated)');
+
+  // ---- symbols: the AIR shape, and the one property we deliberately do NOT have ----
+  ok(/\['maxTouchPoints', \{ returnType: \{ kind: 'int' \}/.test(symbolsSrc),
+    'maxTouchPoints is an int in AIR, not a Number');
+  // The comment in symbols.ts NAMES the property to explain why it is missing, so
+  // this must look for the DECLARATION, not the word.
+  ok(!/\['mapTouchToMouse',/.test(symbolsSrc),
+    'mapTouchToMouse must stay absent until the touch->mouse mapping exists (a flag we cannot honour is worse than no flag)');
+  ok(/this\.classMap\.set\('TouchEventIntent', \{[\s\S]{0,1600}?isFinal: true/.test(symbolsSrc),
+    'TouchEventIntent must exist and be final');
+
+  // ---- runtime: the wrappers exist on BOTH sides of ASC_USE_WINDOW ----
+  ok(/static inline int as_touch_max_points\(void\) \{\s*#ifdef ASC_USE_WINDOW\s*return sk_touch_max_points\(\);/.test(runtimeSrc)
+    && /static inline const char\* as_touch_type\(void\) \{\s*#ifdef ASC_USE_WINDOW\s*return sk_touch_type\(\);/.test(runtimeSrc),
+    'the capability wrappers must call the glue under ASC_USE_WINDOW');
+  ok(/static inline int as_touch_max_points\(void\) \{ return 0; \}/.test(runtimeSrc)
+    && /static inline int as_touch_supports\(void\) \{ return 0; \}/.test(runtimeSrc)
+    && /static inline const char\* as_touch_type\(void\) \{ return "none"; \}/.test(runtimeSrc),
+    'an offscreen build must answer "no touch" rather than fail to link');
+
+  // ---- and the generated C really carries it ----
+  const c2 = generateC(parse(SRC), [], [], undefined, [], undefined, undefined, [], []).c;
+  ok(c2.includes('ASC_multitouch_input_mode = (char*)"gesture"'), 'the generated C must default inputMode to gesture');
+  ok(c2.includes('as_touch_max_points()'), 'the generated C must ask the backend for maxTouchPoints');
+  ok(c2.includes('Multitouch$ class cannot be instantiated'), 'the generated C must carry the non-instantiable Multitouch');
+  ok(c2.includes('(char*)as_touch_type()'), 'Capabilities.touchscreenType must no longer be a folded "none"');
 
   return fails;
 }

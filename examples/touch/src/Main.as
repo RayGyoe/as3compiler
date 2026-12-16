@@ -3,6 +3,7 @@ package demo {
   import flash.display.Shape;
   import flash.events.Event;
   import flash.events.TouchEvent;
+  import flash.system.Capabilities;
   import flash.system.System;
   import flash.ui.Multitouch;
   import flash.ui.MultitouchInputMode;
@@ -19,6 +20,7 @@ package demo {
     private var xs:Array = [];
     private var ys:Array = [];
     private var ps:Array = [];
+    private var defaultMode:String = "";
 
     public function Main() {
       if (stage) start(); else addEventListener(Event.ADDED_TO_STAGE, onAdded);
@@ -26,6 +28,9 @@ package demo {
     private function onAdded(e:Event):void { removeEventListener(Event.ADDED_TO_STAGE, onAdded); start(); }
 
     private function start():void {
+      // AIR's documented default is GESTURE; this backend dispatches no TouchEvent in
+      // that mode (no gesture recognition exists), so the probe opts in explicitly.
+      defaultMode = Multitouch.inputMode;
       Multitouch.inputMode = MultitouchInputMode.TOUCH_POINT;
       var s:Shape = new Shape();
       s.graphics.beginFill(0x3366CC, 1.0); s.graphics.drawRect(0, 0, 300, 200); s.graphics.endFill();
@@ -34,7 +39,12 @@ package demo {
       stage.addEventListener(TouchEvent.TOUCH_MOVE, onTouch);
       stage.addEventListener(TouchEvent.TOUCH_END, onTouch);
       addEventListener(Event.ENTER_FRAME, onFrame);
-      trace("touchprobe: start inputMode=" + Multitouch.inputMode + " maxTouchPoints=" + Multitouch.maxTouchPoints);
+      trace("touchprobe: start inputMode=" + Multitouch.inputMode + " default=" + defaultMode);
+      trace("touchprobe: caps maxTouchPoints=" + Multitouch.maxTouchPoints
+            + " supportsTouchEvents=" + Multitouch.supportsTouchEvents
+            + " supportsGestureEvents=" + Multitouch.supportsGestureEvents
+            + " supportedGestures=" + Multitouch.supportedGestures
+            + " touchscreenType=" + Capabilities.touchscreenType);
     }
 
     private function onTouch(e:TouchEvent):void {
@@ -69,6 +79,13 @@ package demo {
     private function report():void {
       var fails:Array = [];
       if (types.length != 7) fails.push("count=" + types.length + " (want 7)");
+      // ---- the capability contract (阶段四百八十四) ----
+      if (defaultMode != MultitouchInputMode.GESTURE) fails.push("default inputMode=" + defaultMode);
+      if (Multitouch.maxTouchPoints < 0) fails.push("maxTouchPoints=" + Multitouch.maxTouchPoints);
+      if (Multitouch.supportsGestureEvents != false) fails.push("supportsGestureEvents must be false");
+      if (Multitouch.supportedGestures != null) fails.push("supportedGestures must be null");
+      var tst:String = Capabilities.touchscreenType;
+      if (tst != "none" && tst != "finger") fails.push("touchscreenType=" + tst);
       var wantTypes:Array = ["touchBegin", "touchMove", "touchEnd", "touchBegin", "touchBegin", "touchEnd", "touchEnd"];
       var wantIds:Array = [7, 7, 7, 9, 11, 11, 9];
       var wantPrim:Array = [true, true, true, true, false, false, true];

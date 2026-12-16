@@ -41,6 +41,32 @@ static uint64_t g_redraw_generation = 0;
 static void (*g_on_frame)(int) = nullptr;
 static double (*g_on_frame_delay)(int) = nullptr;
 
+// ---- multi-touch (阶段四百八十三 的 web 侧接缝) ----
+// The generated C registers ONE process-wide touch callback on BOTH window backends,
+// so this file must define the seam or every web build fails to link (measured:
+// wasm-ld undefined symbol sk_touch_set_cb / sk_touch_inject). Routing DOM touch
+// events into it is M3; until then nothing arrives, and the injection seam says so
+// instead of pretending an event was delivered.
+static void (*g_on_touch)(int, int, double, double, double, int, int, const char*) = nullptr;
+void sk_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*)) { g_on_touch = cb; }
+int sk_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) {
+  (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type;
+  return -1;   // no queue to push into until the DOM touch callbacks are wired (M3)
+}
+
+// Capability queries (阶段四百八十四). navigator.maxTouchPoints IS the browser's own
+// "maximum concurrent touch points", which is exactly what AIR's maxTouchPoints
+// means -- so the web arm answers with a real number rather than a placeholder.
+// EM_JS, never EM_ASM: inline asm may not share a function with setjmp (see the
+// frame-recovery rule in test/unit/transport.ts).
+EM_JS(int, sk_touch_max_points, (void), {
+  return (navigator.maxTouchPoints | 0);
+});
+EM_JS(int, sk_touch_supports, (void), {
+  return (navigator.maxTouchPoints | 0) > 0 ? 1 : 0;
+});
+const char* sk_touch_type(void) { return sk_touch_max_points() > 0 ? "finger" : "none"; }
+
 // ---- responsive canvas (the web analogue of a resizable OS window) ----
 //
 // On a desktop the window manager resizes the window and the glue reports it

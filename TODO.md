@@ -21180,9 +21180,9 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 > | 里程碑 | 内容 | 状态 |
 > |---|---|---|
 > | **M1** | **native 派发**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent`（主触点闩锁、归一化坐标换算、`Multitouch.inputMode` 闸门、`Stage.dispatchTouch` 注入缝走真实事件泵） | ✅ **阶段四百八十三**（v0.4.464 → v0.4.465） |
-> | **M2** | **能力面如实回答**：`Multitouch.maxTouchPoints` / `supportsTouchEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 不再硬编码 `0.0` / `"none"`；native / web / 离屏三态各有明确答案，缺能力**报明**而非假装有 | ⏳ 待实施 |
+> | **M2** | **能力面如实回答 + AIR 契约补齐**：`Multitouch.maxTouchPoints`（`int`）/ `supportsTouchEvents` / `supportsGestureEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 不再硬编码；`inputMode` 默认值改 AIR 文档的 `gesture`；两个类 `final` 且 `new Multitouch()` 抛 `#2012`；补 `flash.events.TouchEventIntent`；**顺带修掉 M1 弄坏的 web 链接** | ✅ **阶段四百八十四**（v0.4.465 → v0.4.466） |
 > | **M3** | **web 臂**：`vendor/web_glue.cc` 接 DOM touch → **同一**派发入口与同一套字段口径；CDP `Input.dispatchTouchEvent` 造真 DOM touch 实测 | ⏳ 待实施 |
-> | **M4** | **手势三类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndHoldGestureEvent`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别** | ⏳ 待实施 |
+> | **M4** | **手势类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndTapGestureEvent` / `GesturePhase`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。**口径更正（2026-12-16 查 airsdk.dev）**：原计划写的 `PressAndHoldGestureEvent` 在 AIR 里**不存在**（实测 HTTP 404），真实类是 `PressAndTapGestureEvent`，另有两个常量类 `GesturePhase` / `TouchEventIntent`（后者已在 M2 落地） | ⏳ 待实施 |
 > | **M5** | **收口**：`docs/zh-cn` / `docs/en` 触摸专题 + README 两份、阶段节、版本号、全量 `node test.ts`、本地提交（**推送需另行批准**） | ⏳ 待实施 |
 >
 > - **范围**：① **native**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent` 派发（`touchPointID` / `isPrimaryTouchPoint` / `localX`·`localY` / `stageX`·`stageY` / `sizeX`·`sizeY` / `pressure` / `relatedObject` / 修饰键），复用既有鼠标命中与派发链路（`hitTestPoint` / `as_obj_hit_local`、`ASC_mouse_down`、`as_mouse_owner_stage`、`as_mouse_refresh_target`，`src/emit.ts:24141–24393`）；② **web**：DOM touch → 同一派发入口；③ **能力面**：`Multitouch.maxTouchPoints` / `supportsTouchEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 改为**按平台真实回答**，不再硬编码 `0.0` / `"none"`；④ **手势三类只补类形状**（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。
@@ -25405,3 +25405,42 @@ D3D12。
 **没做 / 已知缺口**：`sizeX`/`sizeY` 恒 `0.0`（SDL2 手指事件不带接触面积）；`relatedObject` 恒 `NULL`；`controlKey` 恒 `false`；`touchIntent` 为 `"unknown"`；只派发 `touchBegin`/`touchMove`/`touchEnd`；**默认 gesture 模式不派发**（本后端无手势识别，AIR 在该模式下派发的是 `GestureEvent`，凭空造 `TouchEvent` 属静默错语义）；stage 坐标有约 `1e-6` 的 float32 往返误差；**AIR 端到端未实测**（本机无触摸屏）；**M2 能力面 / M3 web 臂 / M4 手势类形状 / M5 文档+全量+提交未做**；`asaotui` 侧的 G5 未改（那是另一个仓库）。
 
 **文档**：`examples/touch/README.md`（构建运行命令、断言序列、实测输出、全部缺口）；`README.md` / `README-CN.md` 中「`TouchEvent` 同属只由用户代码构造的事件类」的表述已改写为「自本阶段起由原生 SDL 触摸输入在 `TOUCH_POINT` 模式下真实派发」。
+
+
+### 阶段四百八十四：触摸能力面如实回答 + AIR 契约补齐（触摸立项 M2，v0.4.465 → v0.4.466）✅ 已完成
+
+**为什么**：M1 落地后能力面仍是硬编码（`Multitouch.maxTouchPoints` 恒 `0.0`、`Capabilities.touchscreenType` 恒 `"none"`），而按规范查 airsdk.dev 的 `flash.ui.Multitouch` / `MultitouchInputMode` / `TouchEvent` 三份文档后，发现远不止「把常量换成查询」：
+
+- `inputMode` 的 **AIR 默认值是 `gesture`**，我们一直是 `none`（AIR 已定义行为，必须对齐）；
+- `Multitouch` 是 `public final class`，`new Multitouch()` **抛异常**（我们允许 new、且类不是 final）；
+- 缺 `supportsTouchEvents` / `supportsGestureEvents` / `supportedGestures`（无手势环境答 `null`）三个只读属性，`maxTouchPoints` 文档类型是 `int`（我们是 `Number`）；
+- `TouchEvent.isPrimaryTouchPoint` 的官方定义就是「第一个触点被映射为鼠标事件」——即 `mapTouchToMouse`（AIR 3，默认 `true`）只对主触点生效，而该属性我们没有、映射也没实现。
+
+**做了什么**：
+
+① **能力面如实回答**：native glue 新增 `sk_touch_max_points`（Windows 取 `GetSystemMetrics(SM_MAXIMUMTOUCHES)`；其余平台 SDL2 **没有**硬件上限查询——`SDL_GetNumTouchFingers` 只给当前手指数——故答 `0` 并**一次性报明**，绝不猜数）、`sk_touch_supports`（有触摸设备即真）、`sk_touch_type`（只有 `SDL_TOUCH_DEVICE_DIRECT` 答 `"finger"`，轨迹板 `INDIRECT_*` 答 `"none"`；SDL2 区分不了笔与指，故永不报 `"stylus"`）；web glue 用 `EM_JS` 读 `navigator.maxTouchPoints`（**不用 `EM_ASM`**：内联汇编不能与 setjmp 同处一个函数）；`src/runtime.ts` 两侧各补三个包装与无窗口 stub。
+
+② **AIR 契约补齐**：`inputMode` 默认值改 `"gesture"`；`maxTouchPoints` 改 `int`；新增 `supportsTouchEvents` / `supportsGestureEvents`（**恒 `false`**——本后端不做手势识别，AIR 文档说 macOS 恒 `true`，这是刻意的已登记差异：能力标志报真会把 `if` 变成静默空操作）/ `supportedGestures`（`null`）；`Multitouch` 与 `MultitouchInputMode` 标 `final`（`extends` 现在是编译错）、`new Multitouch()` 抛 `#2012`；新增 `flash.events.TouchEventIntent`（`ERASER`/`PEN`/`UNKNOWN`）。
+
+③ `Capabilities.touchscreenType` 由**编译期折叠的 `"none"`** 改为后端调用（折叠值在 M1 派发落地后已不成立）。
+
+④ **修掉 M1 的 web 回归**：`vendor/web_glue.cc` 补 `sk_touch_set_cb` / `sk_touch_inject`。M1 只改了 `window_glue.cc`，而生成的 C 在两个窗口后端下**无条件**注册触摸回调 ⇒ 阶段四百八十三合入后**每个 web 构建都链接失败**（实测 `wasm-ld: undefined symbol: sk_touch_set_cb / sk_touch_inject`）；示例套件里没有 web 构建，所以全量回归看不见。
+
+⑤ 示例：`examples/multitouch-caps.as`（14 条无头断言，自动进套件）、`examples/touch/src/Main.as` 加能力面断言与输出。
+
+**实测**：
+
+- 无头：`multitouch-caps: 14 passed, 0 failed`。
+- 窗口臂（macOS arm64，300×200）：`start inputMode=touchPoint default=gesture` / `caps maxTouchPoints=0 supportsTouchEvents=false supportsGestureEvents=false supportedGestures=null touchscreenType=none` / 7 个事件 / `touchprobe: OK`。
+- web：`--air-app … --target wasm --package web` 由 `exit=1`（两个 undefined symbol）变为 `exit=0`，产出 `.html` / `.js` / `.wasm`（3.25 MB）。
+- final 类：`extends Multitouch` / `MultitouchInputMode` / `TouchEventIntent` 均报 `cannot inherit from final class`。
+- 本机 SDL 独立探针（`temp/touchcaps.c`）：`SDL_GetNumTouchDevices() == 0`——macOS 没有触摸屏，轨迹板也不被 SDL2 暴露为触摸设备。
+
+**钉子**：`test/unit/touch.ts` 由 30 条扩到 **54 条**（新增 24 条）。其中一条是**结构钉**：「两个窗口后端必须定义同一套输入/能力接缝」——正是它能抓住本次的 web 回归；并带**探测器自测**（不存在的符号、以及只有调用点没有定义的符号都必须判红，否则上面那条会因错误的原因变绿）。
+
+**没做 / 已知缺口**：
+
+- **`Multitouch.mapTouchToMouse` 刻意缺席**（AIR 3，默认 `true`，承诺触摸输入额外派发鼠标事件）：映射未实现前不提供该属性——报一个兑现不了的标志比不报更糟。同理 `inputMode=NONE` 下「接触一律按鼠标事件处理」、`TOUCH_OVER/OUT/ROLL_OVER/ROLL_OUT/TAP` 派发、`InteractiveObject.startTouchDrag/stopTouchDrag`、proximity 事件均未做。
+- **Windows 分支本机未编译验证**（`SM_MAXIMUMTOUCHES` 那条在 `_WIN32` 下），由 Windows CI 兜底。
+- `TouchEventIntent.UNKNOWN` 的字面量：AIR 文档**没有印**，沿用本运行时既有的 `touchIntent` 默认值 `"unknown"`（文档定标，非实测）。
+- **AIR 端到端仍未实测**（本机无触摸屏）；web 的 DOM 触摸派发是 M3。

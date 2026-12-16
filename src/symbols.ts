@@ -3760,9 +3760,25 @@ export class SymbolTable {
       setters: new Map(),
       constructor: { params: [] },
       superClass: 'Object',
-      isFinal: false,
+      // AIR: `public final class MultitouchInputMode`.
+      isFinal: true,
       implements: [],
     });
+    // The AIR surface (airsdk.dev flash.ui.Multitouch), member by member:
+    //   inputMode            [read-write]  default "gesture" (NOT "none")
+    //   maxTouchPoints       [read-only]   int -- the maximum number of CONCURRENT
+    //                                      touch points the environment supports
+    //   supportsTouchEvents  [read-only]   Boolean
+    //   supportsGestureEvents[read-only]   Boolean
+    //   supportedGestures    [read-only]   Vector.<String>, NULL when the environment
+    //                                      supports no multi-touch gestures
+    //   mapTouchToMouse      [read-write]  AIR 3, default true -- DELIBERATELY ABSENT:
+    //                                      it promises that touch input also dispatches
+    //                                      mouse events, and this backend does not
+    //                                      implement that mapping yet. Reporting it (even
+    //                                      as false) would advertise a contract we cannot
+    //                                      honour; it is registered in TODO.md instead.
+    // The class is `public final class Multitouch` and `new Multitouch()` throws.
     this.classMap.set('Multitouch', {
       fields: new Map(),
       methods: new Map(),
@@ -3771,10 +3787,10 @@ export class SymbolTable {
       getters: new Map(),
       staticGetters: new Map([
         ['inputMode', { returnType: { kind: 'string' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
-        // maxTouchPoints: AIR reports 0 when the device has no touch input. This
-        // build's backends (window/mouse only) never see a touch point, so 0 is the
-        // measured truth here rather than a placeholder.
-        ['maxTouchPoints', { returnType: { kind: 'number' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
+        ['maxTouchPoints', { returnType: { kind: 'int' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
+        ['supportsTouchEvents', { returnType: { kind: 'bool' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
+        ['supportsGestureEvents', { returnType: { kind: 'bool' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
+        ['supportedGestures', { returnType: { kind: 'vector', elem: { kind: 'string' } }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
       ]),
       setters: new Map(),
       staticSetters: new Map([
@@ -3782,7 +3798,28 @@ export class SymbolTable {
       ]),
       constructor: { params: [] },
       superClass: 'Object',
-      isFinal: false,
+      isFinal: true,
+      implements: [],
+    });
+    // flash.events.TouchEventIntent (AIR 3): the values TouchEvent.touchIntent can
+    // take. The AIR reference prints ERASER = "eraser" and PEN = "pen"; it does NOT
+    // print UNKNOWN's literal, and this runtime's TouchEvent.touchIntent has always
+    // defaulted to "unknown", so that is the value the constant carries (documented,
+    // not measured -- there is no touch hardware here to measure it on).
+    this.classMap.set('TouchEventIntent', {
+      fields: new Map(),
+      methods: new Map(),
+      staticFields: new Map([
+        ['ERASER', { type: { kind: 'string' }, init: { kind: 'Str', value: 'eraser' }, visibility: 'public', owner: 'TouchEventIntent', isStatic: true, isConst: true }],
+        ['PEN', { type: { kind: 'string' }, init: { kind: 'Str', value: 'pen' }, visibility: 'public', owner: 'TouchEventIntent', isStatic: true, isConst: true }],
+        ['UNKNOWN', { type: { kind: 'string' }, init: { kind: 'Str', value: 'unknown' }, visibility: 'public', owner: 'TouchEventIntent', isStatic: true, isConst: true }],
+      ]),
+      staticMethods: new Map(),
+      getters: new Map(),
+      setters: new Map(),
+      constructor: { params: [] },
+      superClass: 'Object',
+      isFinal: true,
       implements: [],
     });
     // flash.system.IMEConversionMode: the conversion-mode strings, "for use with the

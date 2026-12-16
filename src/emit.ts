@@ -14208,13 +14208,33 @@ Icon* NativeApplication_get_icon(void* _this) { (void)_this; return (Icon*)as_do
     // stay identical (see sk_window_request_exit in the glue).
     this.line('void NativeApplication_exit(void* _this) { (void)_this; as_window_request_exit(); }');
     this.line('');
-    // flash.ui.Multitouch: inputMode is a global string (default "none").
-    this.line('static char* ASC_multitouch_input_mode = (char*)"none";');
+    // flash.ui.Multitouch: inputMode is a global string. AIR's documented DEFAULT is
+    // MultitouchInputMode.GESTURE ("gesture"), not "none" -- and since this backend
+    // implements no gesture recognition, the default mode dispatches NO TouchEvent
+    // (see the gate in ASC_stage_dispatch_touch): an app has to opt into
+    // MultitouchInputMode.TOUCH_POINT to receive touch events at all.
+    this.line('static char* ASC_multitouch_input_mode = (char*)"gesture";');
     this.line('char* Multitouch_get_inputMode_static(void* _this) { (void)_this; return ASC_multitouch_input_mode; }');
-    // maxTouchPoints: no backend here ever delivers a touch point, so 0 -- AIR's own
-    // value for a device without touch input (not a placeholder).
-    this.line('double Multitouch_get_maxTouchPoints_static(void* _this) { (void)_this; return 0.0; }');
+    // maxTouchPoints is an int (AIR), answered by the backend rather than folded into
+    // a constant: Windows reports SM_MAXIMUMTOUCHES, the browser reports
+    // navigator.maxTouchPoints, and anything SDL2 cannot measure answers 0 (with a
+    // one-time note) instead of a guessed number.
+    this.line('int Multitouch_get_maxTouchPoints_static(void* _this) { (void)_this; return as_touch_max_points(); }');
+    this.line('bool Multitouch_get_supportsTouchEvents_static(void* _this) { (void)_this; return as_touch_supports() != 0; }');
+    // supportsGestureEvents answers FALSE here even though AIR's own note says macOS
+    // always answers true: this backend implements no gesture recognition, and a
+    // capability flag that reports true turns `if (Multitouch.supportsGestureEvents)`
+    // into a silent no-op (same policy as NativeApplication.supportsSystemTrayIcon).
+    this.line('bool Multitouch_get_supportsGestureEvents_static(void* _this) { (void)_this; return false; }');
+    // supportedGestures: AIR's value is NULL in an environment that supports no
+    // multi-touch gestures, which is exactly this one.
+    this.line('as_vector_string* Multitouch_get_supportedGestures_static(void* _this) { (void)_this; return NULL; }');
     this.line('void Multitouch_set_inputMode_static(void* _this, char* value) { (void)_this; ASC_multitouch_input_mode = value; }');
+    // `public final class Multitouch` has no public constructor: AIR throws when
+    // `new Multitouch()` is called (the reference does not name the error; #2012
+    // "<Class>$ class cannot be instantiated." is this runtime's standing shape for
+    // a non-instantiable built-in, the same one Screen/IME/Accessibility use).
+    this.line('Multitouch* Multitouch_new(void) { as_throw(Error_new((char*)"Error #2012: Multitouch$ class cannot be instantiated.", 2012)); return NULL; }');
     this.line('');
     // ---- flash.display display list (stage 34) ----
     // DisplayObject: EventDispatcher + transform properties. Fields are laid out
@@ -44890,7 +44910,10 @@ void FileStream_writeObject(void* _this, as_value v) {
       case 'playerType': return { code: '"Desktop"', type: { kind: 'string' } };
       case 'manufacturer': return { code: '"AS-AOT"', type: { kind: 'string' } };
       case 'isDebugger': return { code: 'false', type: { kind: 'bool' } };
-      case 'touchscreenType': return { code: '"none"', type: { kind: 'string' } };
+      // touchscreenType: answered by the backend (a real touchscreen => "finger",
+      // otherwise "none"), no longer folded into a constant -- the old hardcoded
+      // "none" claimed there is never a touchscreen, which M1's dispatch made false.
+      case 'touchscreenType': return { code: '(char*)as_touch_type()', type: { kind: 'string' } };
       case 'language': return { code: '(char*)as_cap_language()', type: { kind: 'string' } };
       // languages: the preferred-language list, most preferred first (an Array of
       // BCP-47 strings whose first entry is the same as `language`). Read from the

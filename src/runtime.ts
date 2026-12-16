@@ -12862,6 +12862,15 @@ extern void sk_window_set_text_input_rect(int id, double x, double y, double w, 
 // machine with no touch hardware.
 extern void sk_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*));
 extern int sk_touch_inject(int win, int finger, double x, double y, double pressure, const char* type);
+// Capability queries (阶段四百八十四). SDL2 has NO "maximum touch points" query -- it
+// only reports the CURRENT finger count -- so the glue answers from the OS where an
+// OS answer exists (Windows SM_MAXIMUMTOUCHES) and 0 elsewhere; the browser answers
+// from navigator.maxTouchPoints. sk_touch_type is AIR's Capabilities.touchscreenType:
+// "finger" for a real touchscreen, "none" otherwise (a trackpad is not one, and SDL2
+// cannot tell a stylus from a finger).
+extern int sk_touch_max_points(void);
+extern int sk_touch_supports(void);
+extern const char* sk_touch_type(void);
 extern int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* title,
                           int fullscreen,
                           void (*on_mouse)(int, double, double, const char*),
@@ -13063,6 +13072,27 @@ static inline int as_touch_inject(int win, int finger, double x, double y, doubl
 #else
     (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type;
     return -1;
+#endif
+}
+static inline int as_touch_max_points(void) {
+#ifdef ASC_USE_WINDOW
+    return sk_touch_max_points();
+#else
+    return 0;
+#endif
+}
+static inline int as_touch_supports(void) {
+#ifdef ASC_USE_WINDOW
+    return sk_touch_supports();
+#else
+    return 0;
+#endif
+}
+static inline const char* as_touch_type(void) {
+#ifdef ASC_USE_WINDOW
+    return sk_touch_type();
+#else
+    return "none";
 #endif
 }
 // The refresh rate in Hz of the display a given window occupies, or 0 when it
@@ -13843,6 +13873,9 @@ static inline double as_window_display_refresh(int win) { (void)win; return 0.0;
 // No window backend: no event pump, so no touch can arrive and nothing can be injected.
 static inline void as_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*)) { (void)cb; }
 static inline int as_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) { (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type; return -1; }
+static inline int as_touch_max_points(void) { return 0; }
+static inline int as_touch_supports(void) { return 0; }
+static inline const char* as_touch_type(void) { return "none"; }
 #endif
 
 // ---------- Graphics.beginGradientFill: what the 2-stop linear path cannot draw ----------

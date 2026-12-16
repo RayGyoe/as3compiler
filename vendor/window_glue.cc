@@ -1992,6 +1992,44 @@ int sk_touch_inject(int win, int finger, double x, double y, double pressure, co
   return (SDL_PushEvent(&e) == 1) ? 0 : -1;
 }
 
+// ---- touch capability queries (阶段四百八十四) ----
+// AIR's Multitouch.maxTouchPoints is "the maximum number of CONCURRENT touch points
+// supported by the current environment". SDL2 has no such query -- SDL_GetNumTouchFingers
+// reports the CURRENT finger count, never the hardware maximum -- so the answer comes
+// from the OS where an OS answer exists and is 0 everywhere else. A guessed number would
+// be worse than an honest 0, and a device that exists but cannot be measured says so once.
+int sk_touch_max_points(void) {
+#if defined(_WIN32)
+  int n = (int)GetSystemMetrics(SM_MAXIMUMTOUCHES);
+  return n > 0 ? n : 0;
+#else
+  if (SDL_GetNumTouchDevices() <= 0) return 0;
+  static int warned = 0;
+  if (!warned) {
+    warned = 1;
+    fprintf(stderr, "as-aot: a touch device is present, but SDL2 cannot report its maximum touch-point count; Multitouch.maxTouchPoints answers 0\n");
+  }
+  return 0;
+#endif
+}
+
+// Whether this environment can deliver touch input at all: one SDL touch device is
+// enough. (Measured on macOS arm64: SDL_GetNumTouchDevices() == 0, so a Mac answers
+// false -- no Mac has a touchscreen and SDL2 does not expose the trackpad as one.)
+int sk_touch_supports(void) { return SDL_GetNumTouchDevices() > 0 ? 1 : 0; }
+
+// Capabilities.touchscreenType. Only a DIRECT device (a touch screen with
+// window-relative coordinates) is a touchscreen; SDL_TOUCH_DEVICE_INDIRECT_* is a
+// trackpad and answers "none". SDL2 carries no stylus/eraser information, so
+// AIR's "stylus" is never reported -- answering it would be a guess.
+const char* sk_touch_type(void) {
+  int n = SDL_GetNumTouchDevices();
+  for (int i = 0; i < n; i++) {
+    if (SDL_GetTouchDeviceType(SDL_GetTouchDevice(i)) == SDL_TOUCH_DEVICE_DIRECT) return "finger";
+  }
+  return "none";
+}
+
 static void sk_run_loop(void) {
   // Anything the app installed before the window opened is applied NOW (see
   // sk_pending_menu): NSApp only exists once video is up.
