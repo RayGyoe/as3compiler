@@ -1,0 +1,46 @@
+{
+  "target": "wasm",
+  "package": "web",
+  "opt": "-O2",
+  "sources": [
+    "../../vendor/skia_glue.cc",
+    "../../vendor/web_glue.cc"
+  ],
+  "include-paths": [
+    "../../vendor/skia"
+  ],
+  "link-libs": [
+    "skia",
+    "skparagraph",
+    "skshaper",
+    "skunicode",
+    "skcms",
+    "wuffs",
+    "png",
+    "jpeg",
+    "webp",
+    "webp_sse41",
+    "freetype2",
+    "harfbuzz",
+    "icu"
+  ],
+  "link-paths": [
+    "../../vendor/skia/lib/wasm"
+  ],
+  "defines": [
+    "ASC_USE_SKIA=1",
+    "ASC_USE_WINDOW=1",
+    "ASC_APP_ID=\"demo.touchweb\"",
+    "ASC_SWF_PATH=\"main.swf\""
+  ],
+  "font-urls": [],
+  "preload-paths": [
+    "app.xml"
+  ],
+  "preload-excludes": [],
+  "features": [],
+  "objects": [],
+  "bundle-id": "demo.touchweb",
+  "display-name": "touch-web",
+  "version": "1.0"
+}

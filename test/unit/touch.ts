@@ -70,11 +70,11 @@ export function checkTouch(): string[] {
     'the window id must be resolved from e.tfinger.windowID (else it defaults to 0)');
   ok(/\(double\)e\.tfinger\.x \* \(double\)lw/.test(glue) && /\(double\)e\.tfinger\.y \* \(double\)lh/.test(glue),
     'SDL reports NORMALIZED finger coordinates; the pump must scale them to window points');
-  ok(/if \(c->touch_primary == 0\) \{ c->touch_primary = fid; primary = 1; \}/.test(glue),
+  ok(/if \(!c->touch_has_primary\) \{ c->touch_primary = fid; c->touch_has_primary = 1; primary = 1; \}/.test(glue),
     'the first finger down must take the primary role');
-  ok(/if \(e\.type == SDL_FINGERUP && primary\) c->touch_primary = 0;/.test(glue),
+  ok(/if \(e\.type == SDL_FINGERUP && primary\) c->touch_has_primary = 0;/.test(glue),
     'the primary role must be released when the primary finger lifts');
-  ok(/primary = \(fid == c->touch_primary\) \? 1 : 0;/.test(glue),
+  ok(/primary = \(c->touch_has_primary && fid == c->touch_primary\) \? 1 : 0;/.test(glue),
     'a finger that is not the primary one must report isPrimaryTouchPoint = false');
   ok(/int sk_touch_inject\(int win, int finger, double x, double y, double pressure, const char\* type\)/.test(glue)
     && /SDL_PushEvent\(&e\)/.test(glue),
@@ -205,6 +205,42 @@ export function checkTouch(): string[] {
   ok(c2.includes('as_touch_max_points()'), 'the generated C must ask the backend for maxTouchPoints');
   ok(c2.includes('Multitouch$ class cannot be instantiated'), 'the generated C must carry the non-instantiable Multitouch');
   ok(c2.includes('(char*)as_touch_type()'), 'Capabilities.touchscreenType must no longer be a folded "none"');
+
+  // ================= M3: the web arm (阶段四百八十五) =================
+  // The browser has no SDL queue, so the web arm converts DOM touch events into the
+  // SAME callback. What can silently go wrong here: dispatching every active touch
+  // instead of the changed ones (Emscripten's list holds ALL of them), losing the
+  // primary latch, reporting a pressure the struct does not carry, or letting the
+  // page ALSO synthesize compatibility mouse events (a second, unasked-for source).
+  ok(/static EM_BOOL on_touch_evt\(int eventType, const EmscriptenTouchEvent\* e, void\* ud\)/.test(webSrc),
+    'the web arm must convert DOM touch events through a callback');
+  ok(/emscripten_set_touchstart_callback\("#canvas", nullptr, EM_FALSE, on_touch_evt\);/.test(webSrc)
+    && /emscripten_set_touchmove_callback\("#canvas", nullptr, EM_FALSE, on_touch_evt\);/.test(webSrc)
+    && /emscripten_set_touchend_callback\("#canvas", nullptr, EM_FALSE, on_touch_evt\);/.test(webSrc)
+    && /emscripten_set_touchcancel_callback\("#canvas", nullptr, EM_FALSE, on_touch_evt\);/.test(webSrc),
+    'all four DOM touch phases must be registered on the canvas');
+  ok(/if \(!t\.isChanged\) continue;/.test(webSrc),
+    'only the CHANGED touches may be dispatched (Emscripten lists every active touch)');
+  ok(/const bool is_down = \(eventType == EMSCRIPTEN_EVENT_TOUCHSTART\);/.test(webSrc)
+    && /const bool is_up = \(eventType == EMSCRIPTEN_EVENT_TOUCHEND \|\| eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL\);/.test(webSrc)
+    && /const char\* type = is_down \? "touchBegin" : \(is_up \? "touchEnd" : "touchMove"\);/.test(webSrc),
+    'start -> touchBegin, end AND cancel -> touchEnd, everything else -> touchMove');
+  ok(/g_on_touch\(0, \(int\)t\.identifier, \(double\)t\.targetX, \(double\)t\.targetY, 1\.0, primary, mod, type\);/.test(webSrc),
+    'the callback must carry targetX/targetY and pressure 1.0 (no force in the struct; AIR documents 1.0)');
+  ok(/if \(!g_touch_has_primary\) \{ g_touch_primary = t\.identifier; g_touch_has_primary = true; primary = 1; \}/.test(webSrc),
+    'the web latch must use an explicit flag, not an id sentinel');
+  ok(/\/\/ EM_FALSE => preventDefault:[\s\S]{0,300}return EM_FALSE;/.test(webSrc),
+    'the callback must preventDefault, or the page also synthesizes mouse events for the same contact');
+  ok(/#define ASC_WEB_MOD_CTRL  1[\s\S]{0,200}#define ASC_WEB_MOD_CMD   8/.test(webSrc)
+    && /if \(e->ctrlKey\) mod \|= ASC_WEB_MOD_CTRL;/.test(webSrc)
+    && /if \(e->metaKey\) mod \|= ASC_WEB_MOD_CMD;/.test(webSrc),
+    'the web modifier bits must match the native SK_MOD_* layout (1 ctrl, 2 alt, 4 shift, 8 command)');
+
+  // ---- the native latch must not treat finger id 0 as "nobody" ----
+  ok(/SDL_FingerID touch_primary;\s*int touch_has_primary;/.test(glue)
+    && /if \(!c->touch_has_primary\) \{ c->touch_primary = fid; c->touch_has_primary = 1; primary = 1; \}/.test(glue)
+    && !/c->touch_primary == 0/.test(glue),
+    'an SDL_FingerID of 0 is legal, so the latch must not use it as the empty sentinel');
 
   return fails;
 }

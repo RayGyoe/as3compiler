@@ -235,7 +235,7 @@ const SKIP_FILES = new Set(['boot-gui.as', 'entry-ui.as', 'system-exit-status.as
 // manifest nobody exercised had grown a Windows-only D3D backend. It is now
 // compile+link only, with the real manifest, and the assertions are a manual
 // windowed run (source header has the command).
-const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch']);
+const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch', 'touch-web']);
 // The shared AS3 library root (阶段二百五十四). air-native used to VENDOR its
 // third-party sources inside its own source root (examples/air-native/src/com,
 // 352 tracked files), which made a library part of one app and forced this file
@@ -988,6 +988,30 @@ test('example: touch/ (--air-app: compile+link only)', async (t) => {
     '--target', 'native', '-o', scratchOut('touch-app')],
     { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
   console.log('PASS  touch (--air-app)');
+});
+
+// Web-arm touch probe (阶段四百八十五 M3). Compile+link only, and on the NATIVE target:
+// its assertions are the DOM touch events it waits for, which need a browser (the
+// measured run + the drive recipe are in examples/touch/README.md). Building it
+// natively still keeps the AS3 half compiling and linking; the web glue itself is
+// pinned structurally in test/unit/touch.ts (the seam both backends must define).
+test('example: touch-web/ (--air-app: compile+link only)', async (t) => {
+  const xml = join(dir, 'touch-web', 'app.xml');
+  const vendorLibs = ['skia', 'sdl2'].map((v) => join(root, 'vendor', v));
+  if (!existsSync(xml) || !vendorLibs.every((p) => existsSync(p))) {
+    console.log('SKIP  touch-web (--air-app: needs the native Skia/SDL2 vendor libs)');
+    t.skip('needs vendor/skia and vendor/sdl2');
+    return;
+  }
+  const fx = join(SCRATCH, 'touch-web-fixture');
+  rmSync(fx, { recursive: true, force: true });
+  mkdirSync(fx, { recursive: true });
+  cpSync(xml, join(fx, 'app.xml'));
+  cpSync(join(dir, 'touch-web', 'src'), join(fx, 'src'), { recursive: true });
+  await runAsync('node', ['src/index.ts', '--air-app', join(fx, 'app.xml'), '--main-class', 'Main',
+    '--target', 'native', '-o', scratchOut('touch-web-app')],
+    { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
+  console.log('PASS  touch-web (--air-app)');
 });
 
 test('example: native-window.as (windowed: compile+link only)', async (t) => {

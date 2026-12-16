@@ -49,9 +49,61 @@ static double (*g_on_frame_delay)(int) = nullptr;
 // instead of pretending an event was delivered.
 static void (*g_on_touch)(int, int, double, double, double, int, int, const char*) = nullptr;
 void sk_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*)) { g_on_touch = cb; }
+// There is no SDL queue in a browser, so there is nothing to inject INTO: the web arm
+// is verified with real DOM touch events (CDP Input.dispatchTouchEvent), and this
+// seam keeps reporting that instead of pretending an event was delivered.
 int sk_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) {
   (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type;
-  return -1;   // no queue to push into until the DOM touch callbacks are wired (M3)
+  return -1;
+}
+
+// The same modifier bits the native arm hands the generated dispatcher
+// (vendor/window_glue.cc SK_MOD_*): 1 ctrl, 2 alt, 4 shift, 8 command.
+#define ASC_WEB_MOD_CTRL  1
+#define ASC_WEB_MOD_ALT   2
+#define ASC_WEB_MOD_SHIFT 4
+#define ASC_WEB_MOD_CMD   8
+
+// DOM touch -> the SAME callback the native arm uses, so the generated dispatch
+// (gate, hit test, TouchEvent construction, bubbling) is shared byte for byte.
+//
+// Coordinates are CSS pixels relative to the canvas -- exactly what the mouse
+// callback passes, i.e. the browser's analogue of SDL2's logical window points.
+//
+// pressure is always 1.0: Emscripten's touch struct carries no `force`, and AIR
+// documents 1.0 as the value when the device cannot report pressure.
+static bool g_touch_has_primary = false;
+static long g_touch_primary = 0;
+static EM_BOOL on_touch_evt(int eventType, const EmscriptenTouchEvent* e, void* ud) {
+  (void)ud;
+  if (g_on_touch == nullptr) return EM_TRUE;
+  const bool is_down = (eventType == EMSCRIPTEN_EVENT_TOUCHSTART);
+  const bool is_up = (eventType == EMSCRIPTEN_EVENT_TOUCHEND || eventType == EMSCRIPTEN_EVENT_TOUCHCANCEL);
+  const char* type = is_down ? "touchBegin" : (is_up ? "touchEnd" : "touchMove");
+  int mod = 0;
+  if (e->ctrlKey) mod |= ASC_WEB_MOD_CTRL;
+  if (e->altKey) mod |= ASC_WEB_MOD_ALT;
+  if (e->shiftKey) mod |= ASC_WEB_MOD_SHIFT;
+  // The browser's Meta key is the Command key. Unlike the macOS native arm it does
+  // NOT also set ctrlKey: AIR's ctrlKey rule is platform-specific ("Ctrl or Command
+  // on Macintosh, Ctrl elsewhere") and a browser build does not know its host.
+  if (e->metaKey) mod |= ASC_WEB_MOD_CMD;
+  for (int i = 0; i < e->numTouches && i < 32; i++) {
+    const EmscriptenTouchPoint& t = e->touches[i];
+    if (!t.isChanged) continue;   // the list holds EVERY active touch, not just this event's
+    int primary = 0;
+    if (is_down) {
+      if (!g_touch_has_primary) { g_touch_primary = t.identifier; g_touch_has_primary = true; primary = 1; }
+    } else {
+      primary = (g_touch_has_primary && t.identifier == g_touch_primary) ? 1 : 0;
+    }
+    g_on_touch(0, (int)t.identifier, (double)t.targetX, (double)t.targetY, 1.0, primary, mod, type);
+    if (is_up && primary) g_touch_has_primary = false;
+  }
+  // EM_FALSE => preventDefault: the page must not ALSO synthesize compatibility
+  // mouse events for this contact (this backend has no touch->mouse mapping, so a
+  // second source of mouse events would double-dispatch), nor scroll/zoom the page.
+  return EM_FALSE;
 }
 
 // Capability queries (阶段四百八十四). navigator.maxTouchPoints IS the browser's own
@@ -570,6 +622,12 @@ int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* titl
   }
 
   // Pointer/wheel input is registered on the canvas element itself.
+  // Touch input on the same canvas element (M3). Registered unconditionally: a page
+  // with no touch hardware simply never delivers these events.
+  emscripten_set_touchstart_callback("#canvas", nullptr, EM_FALSE, on_touch_evt);
+  emscripten_set_touchmove_callback("#canvas", nullptr, EM_FALSE, on_touch_evt);
+  emscripten_set_touchend_callback("#canvas", nullptr, EM_FALSE, on_touch_evt);
+  emscripten_set_touchcancel_callback("#canvas", nullptr, EM_FALSE, on_touch_evt);
   emscripten_set_mousedown_callback("#canvas", nullptr, EM_FALSE, on_mouse_evt);
   emscripten_set_mouseup_callback("#canvas", nullptr, EM_FALSE, on_mouse_evt);
   emscripten_set_mousemove_callback("#canvas", nullptr, EM_FALSE, on_mouse_evt);

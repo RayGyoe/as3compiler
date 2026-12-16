@@ -21181,7 +21181,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 > |---|---|---|
 > | **M1** | **native 派发**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent`（主触点闩锁、归一化坐标换算、`Multitouch.inputMode` 闸门、`Stage.dispatchTouch` 注入缝走真实事件泵） | ✅ **阶段四百八十三**（v0.4.464 → v0.4.465） |
 > | **M2** | **能力面如实回答 + AIR 契约补齐**：`Multitouch.maxTouchPoints`（`int`）/ `supportsTouchEvents` / `supportsGestureEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 不再硬编码；`inputMode` 默认值改 AIR 文档的 `gesture`；两个类 `final` 且 `new Multitouch()` 抛 `#2012`；补 `flash.events.TouchEventIntent`；**顺带修掉 M1 弄坏的 web 链接** | ✅ **阶段四百八十四**（v0.4.465 → v0.4.466） |
-> | **M3** | **web 臂**：`vendor/web_glue.cc` 接 DOM touch → **同一**派发入口与同一套字段口径；CDP `Input.dispatchTouchEvent` 造真 DOM touch 实测 | ⏳ 待实施 |
+> | **M3** | **web 臂**：`vendor/web_glue.cc` 接 DOM touch → **同一**派发入口与同一套字段口径；受管浏览器派发 DOM `TouchEvent` 实测 | ✅ **阶段四百八十五**（v0.4.466 → v0.4.467） |
 > | **M4** | **手势类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndTapGestureEvent` / `GesturePhase`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。**口径更正（2026-12-16 查 airsdk.dev）**：原计划写的 `PressAndHoldGestureEvent` 在 AIR 里**不存在**（实测 HTTP 404），真实类是 `PressAndTapGestureEvent`，另有两个常量类 `GesturePhase` / `TouchEventIntent`（后者已在 M2 落地） | ⏳ 待实施 |
 > | **M5** | **收口**：`docs/zh-cn` / `docs/en` 触摸专题 + README 两份、阶段节、版本号、全量 `node test.ts`、本地提交（**推送需另行批准**） | ⏳ 待实施 |
 >
@@ -25444,3 +25444,40 @@ D3D12。
 - **Windows 分支本机未编译验证**（`SM_MAXIMUMTOUCHES` 那条在 `_WIN32` 下），由 Windows CI 兜底。
 - `TouchEventIntent.UNKNOWN` 的字面量：AIR 文档**没有印**，沿用本运行时既有的 `touchIntent` 默认值 `"unknown"`（文档定标，非实测）。
 - **AIR 端到端仍未实测**（本机无触摸屏）；web 的 DOM 触摸派发是 M3。
+
+
+### 阶段四百八十五：web 臂接上 DOM 触摸（触摸立项 M3，v0.4.466 → v0.4.467）✅ 已完成
+
+**为什么**：M1/M2 之后 web 侧只有接缝、没有输入——`vendor/web_glue.cc` 定义了回调槽却没人往里送事件，浏览器里的触摸是**静默丢弃**的（而 M2 刚把 `navigator.maxTouchPoints` 接上，能力面已经会如实报「有触摸」，输入却不响应——这是最坏的组合：能力面说能，行为却没有）。
+
+**做了什么**：
+
+① `vendor/web_glue.cc`：新增 `on_touch_evt`，在 `#canvas` 上注册 `touchstart`/`touchmove`/`touchend`/`touchcancel` 四个回调，转成**与 native 完全相同的回调签名**（窗口 id 恒 0），因此生成的派发器（`inputMode` 闸门、命中、舞台兜底、构造、冒泡）一行不改。
+
+② 口径：只派发 `isChanged` 的触点（Emscripten 的列表里是**全部**活动触点，不筛会重复派发）；主触点闩锁与 native 同规则（第一个按下的手指独占到抬起），用**显式标志**而非 id 哨兵；坐标取 `targetX/targetY`（与鼠标回调同一约定）；`pressure` 恒 `1.0`（结构里没有 `force`，AIR 文档写明测不出压力时为 `1.0`）；`touchcancel` 归为 `touchEnd`；修饰键位与 native `SK_MOD_*` 同布局；回调返回 `EM_FALSE`（`preventDefault`）——否则页面会为同一次接触**再合成一套鼠标事件**，而本后端没有触摸→鼠标映射。
+
+③ **顺带修掉 M1 的一个潜在缺陷**：native 闩锁原先用 `touch_primary == 0` 当「没人按下」的哨兵，而 `SDL_FingerID` 为 0 在某些后端是**合法 id**——那样第二个手指按下时会被误判成「还没人」而**双双成为主触点**。改为显式 `touch_has_primary` 标志（native 与 web 两端一致）。
+
+④ 示例：`examples/touch-web/`（`app.xml` + `src/Main.as`，不注入、只等真实 DOM 触摸，自带契约断言），套件里做 native 编译+链接；`examples/touch/README.md` 补 web 臂小节与实测。
+
+**实测**（emcc 3.1.44 + 受管浏览器；画布 CSS 盒 1534×834、舞台 300×200 `showAll` ⇒ 缩放 4.17；该无头浏览器 `navigator.maxTouchPoints == 0`，故能力面如实答 `0`/`false`/`"none"`）：
+
+```
+touchweb: ready caps maxTouchPoints=0 supportsTouchEvents=false touchscreenType=none stage=300x200
+touchweb: touchBegin id=7  primary=true  stage=9.59232613908873,14.388489208633093 pressure=1
+touchweb: touchMove  id=7  primary=true  stage=11.990407673860911,16.786570743405274 pressure=1
+touchweb: touchEnd   id=7  primary=true  stage=11.990407673860911,16.786570743405274 pressure=1
+touchweb: touchBegin id=9  primary=true  stage=28.776978417266186,7.194244604316546 pressure=1
+touchweb: touchBegin id=11 primary=false stage=47.961630695443645,35.97122302158274 pressure=1
+touchweb: touchEnd   id=11 primary=false stage=47.961630695443645,35.97122302158274 pressure=1
+touchweb: touchEnd   id=9  primary=true  stage=28.776978417266186,7.194244604316546 pressure=1
+touchweb: events=7 / touchweb: OK
+```
+
+`targetX 40 → stageX 9.59` 正是 `showAll` 的 4.17 倍缩放，说明窗口→舞台换算走的是同一条生成路径。
+
+**验证方式如实说明**：实测用页面脚本在 `#canvas` 上派发 `TouchEvent`（经 Emscripten 注册的监听器进入同一个 C 回调），**不是** CDP `Input.dispatchTouchEvent` 的浏览器级输入注入——可用工具暴露的是页面脚本；两者从监听器往里的路径相同，差别只在事件是否 `isTrusted`。
+
+**钉子**：`test/unit/touch.ts` 54 → **63 条**（新增 9 条 web 侧 + 1 条 native 哨兵修复，M1 的三条闩锁钉子随之改写为标志版）。
+
+**没做 / 已知缺口**：`isTouchPointCanceled` 不置位；`mapTouchToMouse` 仍缺席（触摸→鼠标映射未做，故 web 侧靠 `preventDefault` 阻断浏览器合成的鼠标事件）；`TOUCH_OVER/OUT/ROLL_*/TAP`、`startTouchDrag`、proximity 仍未做；AIR 端到端仍未实测；**web 构建没有进自动套件**（套件里没有 emcc），web 臂靠结构钉子 + 上述人工实测。

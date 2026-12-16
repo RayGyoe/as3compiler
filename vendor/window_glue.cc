@@ -565,10 +565,14 @@ struct WinCtx {
   int close_request;
   int in_watch;
   sk_mouse_cb on_mouse;
-  // The finger that owns isPrimaryTouchPoint on this window (0 = no finger down).
-  // AIR reports exactly one primary touch point; SDL does not say which finger that
-  // is, so the first finger down keeps the role until it lifts.
+  // The finger that owns isPrimaryTouchPoint on this window. AIR reports exactly one
+  // primary touch point; SDL does not say which finger that is, so the first finger
+  // down keeps the role until it lifts. `touch_has_primary` is the real "is anyone
+  // down" flag: an SDL_FingerID of 0 is a LEGAL id on some backends, so using 0 as
+  // the empty sentinel would let a second finger become primary while the first is
+  // still down (measured shape of the bug, fixed with the flag).
   SDL_FingerID touch_primary;
+  int touch_has_primary;
   sk_wheel_cb on_wheel;
   sk_key_cb on_key;
   // Pending composed text from SDL_TEXTINPUT, drained by sk_window_text_take().
@@ -2240,10 +2244,10 @@ static void sk_run_loop(void) {
           SDL_FingerID fid = e.tfinger.fingerId;
           int primary = 0;
           if (e.type == SDL_FINGERDOWN) {
-            if (c->touch_primary == 0) { c->touch_primary = fid; primary = 1; }
+            if (!c->touch_has_primary) { c->touch_primary = fid; c->touch_has_primary = 1; primary = 1; }
           } else {
-            primary = (fid == c->touch_primary) ? 1 : 0;
-            if (e.type == SDL_FINGERUP && primary) c->touch_primary = 0;
+            primary = (c->touch_has_primary && fid == c->touch_primary) ? 1 : 0;
+            if (e.type == SDL_FINGERUP && primary) c->touch_has_primary = 0;
           }
           const char* tt = (e.type == SDL_FINGERDOWN) ? "touchBegin"
                           : (e.type == SDL_FINGERUP) ? "touchEnd" : "touchMove";

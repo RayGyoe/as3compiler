@@ -80,6 +80,51 @@ touchprobe: events=7 / OK
 `PEN="pen"`、`UNKNOWN="unknown"`（AIR 文档没印 `UNKNOWN` 的字面量，沿用本运行时既有的
 `touchIntent` 默认值）。
 
+## web 臂（M3，阶段四百八十五）
+
+`examples/touch-web/` 是 web 侧的探针：浏览器没有 SDL 队列，所以它**不注入**，只等真实
+DOM 触摸事件，断言与 native 同一套契约（类型集合、唯一主触点且终身持有、stage 坐标有限且
+落在舞台内、`pressure == 1.0`、id 抬起后不再说话）。
+
+```sh
+node src/index.ts --air-app examples/touch-web/app.xml --main-class Main \
+  --target wasm --package web -o temp/touchweb
+# 起一个静态服务，然后在页面上对 #canvas 派发 DOM TouchEvent（见下方实测）
+```
+
+实测（emcc 3.1.44 + 受管浏览器，画布 CSS 盒 1534×834、舞台 300×200 `showAll`，缩放 4.17；
+该无头浏览器的 `navigator.maxTouchPoints` 为 0，故能力面如实答「没有」）：
+
+```
+touchweb: ready caps maxTouchPoints=0 supportsTouchEvents=false touchscreenType=none stage=300x200
+touchweb: touchBegin id=7  primary=true  stage=9.59232613908873,14.388489208633093 pressure=1
+touchweb: touchMove  id=7  primary=true  stage=11.990407673860911,16.786570743405274 pressure=1
+touchweb: touchEnd   id=7  primary=true  stage=11.990407673860911,16.786570743405274 pressure=1
+touchweb: touchBegin id=9  primary=true  stage=28.776978417266186,7.194244604316546 pressure=1
+touchweb: touchBegin id=11 primary=false stage=47.961630695443645,35.97122302158274 pressure=1
+touchweb: touchEnd   id=11 primary=false stage=47.961630695443645,35.97122302158274 pressure=1
+touchweb: touchEnd   id=9  primary=true  stage=28.776978417266186,7.194244604316546 pressure=1
+touchweb: events=7
+touchweb: OK
+```
+
+**口径**：
+
+- 坐标走 `targetX/targetY`（相对画布的 CSS 像素，与鼠标回调同一约定），再由生成的派发器
+  按窗口→舞台换算——上面 `targetX 40 → stageX 9.59` 正是 `showAll` 的 4.17 倍缩放。
+- **`pressure` 恒 `1.0`**：Emscripten 的触摸结构没有 `force`，而 AIR 文档写明「设备测不出
+  压力时为 `1.0`」。
+- 回调返回 `EM_FALSE`（`preventDefault`）：否则页面会为同一次接触**再合成一套鼠标事件**，
+  而本后端没有触摸→鼠标映射，等于凭空多一路输入。
+- `touchcancel` 映射为 `touchEnd`（AIR 的 `isTouchPointCanceled` 只可能在 `touchEnd` 里为真，
+  但本后端目前不置这个字段）。
+- 修饰键位与 native 的 `SK_MOD_*` 同布局（1 ctrl / 2 alt / 4 shift / 8 command）；浏览器的
+  Meta 键只报 `commandKey`，**不**顺带置 `ctrlKey`——AIR 的 `ctrlKey` 规则是平台相关的，
+  而浏览器构建不知道宿主是不是 macOS。
+- **验证方式如实说明**：实测用的是页面脚本在 `#canvas` 上派发的 `TouchEvent`（经 Emscripten
+  注册的监听器进入同一个 C 回调），**不是** CDP `Input.dispatchTouchEvent` 的浏览器级输入注入
+  ——可用工具暴露的是页面脚本。两者从监听器往里的路径完全相同；差别只在事件是否 `isTrusted`。
+
 **仍然缺席、已登记**：`Multitouch.mapTouchToMouse`（AIR 3，默认 `true`，承诺触摸输入额外
 派发鼠标事件）——映射未实现前**不提供这个属性**，报一个兑现不了的标志比不报更糟；同理
 `TOUCH_OVER/OUT/ROLL_OVER/ROLL_OUT/TAP` 派发与 `InteractiveObject.startTouchDrag` 未做。
