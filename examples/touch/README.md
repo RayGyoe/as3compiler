@@ -1,4 +1,4 @@
-# touch — 多点触摸派发（阶段四百八十三 M1）与能力面（阶段四百八十四 M2）
+# touch — 多点触摸派发（阶段四百八十三 M1）、能力面（阶段四百八十四 M2）、web 臂（阶段四百八十五 M3）与手势类形状（阶段四百八十六 M4）
 
 `flash.events.TouchEvent` 此前只有类、没有输入源（`Multitouch.maxTouchPoints` 恒 `0`、
 `vendor/window_glue.cc` 零命中 `SDL_FINGER*`）。M1 把 native 那条链接上：
@@ -128,3 +128,28 @@ touchweb: OK
 **仍然缺席、已登记**：`Multitouch.mapTouchToMouse`（AIR 3，默认 `true`，承诺触摸输入额外
 派发鼠标事件）——映射未实现前**不提供这个属性**，报一个兑现不了的标志比不报更糟；同理
 `TOUCH_OVER/OUT/ROLL_OVER/ROLL_OUT/TAP` 派发与 `InteractiveObject.startTouchDrag` 未做。
+
+## 手势类形状（M4，阶段四百八十六）
+
+本例之外的 `examples/gesture-shapes.as` 断言**只有类形状**的三类手势事件与一个常量类：
+
+```bash
+node src/index.ts examples/gesture-shapes.as --run    # 29 条断言
+```
+
+| 类 | 继承 | 构造器 | 自己的只读访问器 | 常量 |
+|---|---|---|---|---|
+| `GestureEvent` | `Event` | 11 参 `(type, bubbles=true, cancelable=false, phase=null, localX=0, localY=0, ctrlKey, altKey, shiftKey, commandKey, controlKey)` | `stageX` / `stageY`（派生） | `GESTURE_TWO_FINGER_TAP` |
+| `TransformGestureEvent` | `GestureEvent` | 17 参（…`scaleX=1.0`, `scaleY=1.0`, `rotation=0`, `offsetX=0`, `offsetY=0`, 五个修饰键, `velocity=0`） | — | `GESTURE_DIRECTIONAL_TAP` / `GESTURE_PAN` / `GESTURE_ROTATE` / `GESTURE_SWIPE` / `GESTURE_ZOOM` |
+| `PressAndTapGestureEvent` | `GestureEvent` | 13 参（…`tapLocalX=0`, `tapLocalY=0`, 五个修饰键） | `tapStageX` / `tapStageY`（派生） | `GESTURE_PRESS_AND_TAP` |
+| `GesturePhase` | `Object` | — | — | `ALL` / `BEGIN` / `END` / `UPDATE` |
+
+**不派发、不识别**：本后端没有手势识别，故这三个类与 M1 之前的 `TouchEvent` 同站立点——
+只有用户代码会构造它们；`Multitouch.supportedGestures` 仍答 `null`、`supportsGestureEvents`
+恒 `false`。**AIR 里没有 `PressAndHoldGestureEvent`**（参考页 404），真实类是
+`PressAndTapGestureEvent`。
+
+**未建模（已登记）**：`clone()` 的子类返回类型与 `toString()` 的 AIR 文案——手势事件的
+`toString()` 从未在本机实测过，凭空造一个就是猜 AIR 行为，故三个类继承 `Event.clone()` /
+`Event.toString()`。派生 `stageX`/`stageY`/`tapStageX`/`tapStageY` 沿用 `TouchEvent` 的实测
+规则（`local*` 为 `NaN` 时回 `NaN`、否则 `0.0`），**手势事件上未实测**。

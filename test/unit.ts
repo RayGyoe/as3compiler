@@ -70,3 +70,4 @@ import './unit/sound-sampledata.ts';
 import './unit/accessibility.ts';
 import './unit/a11y-bridge.ts';
 import './unit/touch.ts';
+import './unit/gesture.ts';

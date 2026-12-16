@@ -21173,7 +21173,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | **窗口后端不转发触摸事件**（**2026-12-16 已立项**，见下方立项块） | 活树复核（2026-12-16）：`vendor/window_glue.cc` 事件泵（`:1975 SDL_PollEvent`）只处理 WINDOWEVENT / MOUSE\* / KEY\* / TEXT\* / MOUSEWHEEL，**无 `SDL_FINGER*`**；`vendor/web_glue.cc` **无任何 touch/pointer**；`TouchEvent` 类完整（`src/emit.ts:16539–16575`，阶段九十三，20 参 AIR 形状）但**无派发入口**（无 `as_touch_*`；`src/symbols.ts:5964` 的 `TOUCH_BEGIN` 只是类常量）；`Multitouch` 只有 `inputMode`（默认 `"none"`）与**硬编码 0.0** 的 `maxTouchPoints`，**无 `supportsTouchEvents` / `supportedGestures`**（`src/emit.ts:14207–14212`）；`Capabilities.touchscreenType` 硬编码 `"none"`（`:44825`）；**手势三类零命中**（`GestureEvent` / `TransformGestureEvent` / `PressAndHoldGestureEvent`） | 历史阻塞「无触摸设备」**已解除**：vendored SDL（macos-arm64 + windows-x64 头）有 `SDL_FINGERDOWN/MOTION/UP` + `SDL_TouchFingerEvent` + `SDL_GetNumTouchDevices/GetTouchDevice/GetTouchDeviceType`，且 `SDL_PushEvent` 可**注入合成触摸事件**（SDL2 无 `SDL_SendTouch`，那是 SDL3）⇒ native 端到端可验收；web 侧受管浏览器 CDP `Input.dispatchTouchEvent` 造真 DOM touch ⇒ 可实测。**AIR 基线本机仍无法实测**（macOS 无触摸屏，`adl` 不派发 `TouchEvent`） | **已立项**：范围 native + web 两条臂；手势三类**只补类形状、不派发**；验收口径 = **airsdk.dev 文档 + 既有类形状定标**，阶段里明写「AIR 端到端未实测」；`TODO.md:14742` 记的 G5 冻结（理由「无触摸设备」）**已解除**。入表状态**仍留「口径未实测」**——按 §1.5，欠账要 `adl` 实测，文档定标不足以进 `### 遗留待开发` |
 | **M1 落地记录** | **阶段四百八十三**（v0.4.465）：native 臂已通 —— `sk_touch_cb` + 每窗口主触点闩锁 + 归一化坐标换算 + `inputMode` 闸门 + `Stage.dispatchTouch` 注入缝（`SDL_PushEvent` 走真实事件泵）；`examples/touch/` + `test/unit/touch.ts`（29 条）已入库 | 缺口如右 | **M2（能力面）/ M3（web 臂）/ M4（手势类形状）/ M5（文档+全量+提交）见下方里程碑表**；AIR 端到端仍未实测，故仍不进 `### 遗留待开发` |
 
-> **触摸输入立项（2026-12-16 裁决；M1 已落地 = 阶段四百八十三，M2~M5 待实施）**
+> **触摸输入立项（2026-12-16 裁决；M1~M4 已落地 = 阶段四百八十三~四百八十六，M5 待实施）**
 >
 > **里程碑（顺序固定，后一条以前一条为前提；每条各自占阶段号 + 升一个小版本）**
 >
@@ -21182,7 +21182,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 > | **M1** | **native 派发**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent`（主触点闩锁、归一化坐标换算、`Multitouch.inputMode` 闸门、`Stage.dispatchTouch` 注入缝走真实事件泵） | ✅ **阶段四百八十三**（v0.4.464 → v0.4.465） |
 > | **M2** | **能力面如实回答 + AIR 契约补齐**：`Multitouch.maxTouchPoints`（`int`）/ `supportsTouchEvents` / `supportsGestureEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 不再硬编码；`inputMode` 默认值改 AIR 文档的 `gesture`；两个类 `final` 且 `new Multitouch()` 抛 `#2012`；补 `flash.events.TouchEventIntent`；**顺带修掉 M1 弄坏的 web 链接** | ✅ **阶段四百八十四**（v0.4.465 → v0.4.466） |
 > | **M3** | **web 臂**：`vendor/web_glue.cc` 接 DOM touch → **同一**派发入口与同一套字段口径；受管浏览器派发 DOM `TouchEvent` 实测 | ✅ **阶段四百八十五**（v0.4.466 → v0.4.467） |
-> | **M4** | **手势类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndTapGestureEvent` / `GesturePhase`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。**口径更正（2026-12-16 查 airsdk.dev）**：原计划写的 `PressAndHoldGestureEvent` 在 AIR 里**不存在**（实测 HTTP 404），真实类是 `PressAndTapGestureEvent`，另有两个常量类 `GesturePhase` / `TouchEventIntent`（后者已在 M2 落地） | ⏳ 待实施 |
+> | **M4** | **手势类只补类形状**：`GestureEvent` / `TransformGestureEvent` / `PressAndTapGestureEvent` / `GesturePhase`（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。**口径更正（2026-12-16 查 airsdk.dev）**：原计划写的 `PressAndHoldGestureEvent` 在 AIR 里**不存在**（实测 HTTP 404），真实类是 `PressAndTapGestureEvent`，另有两个常量类 `GesturePhase` / `TouchEventIntent`（后者已在 M2 落地） | ✅ **阶段四百八十六**（v0.4.467 → v0.4.468） |
 > | **M5** | **收口**：`docs/zh-cn` / `docs/en` 触摸专题 + README 两份、阶段节、版本号、全量 `node test.ts`、本地提交（**推送需另行批准**） | ⏳ 待实施 |
 >
 > - **范围**：① **native**：`SDL_FINGERDOWN/MOTION/UP` → `TouchEvent` 派发（`touchPointID` / `isPrimaryTouchPoint` / `localX`·`localY` / `stageX`·`stageY` / `sizeX`·`sizeY` / `pressure` / `relatedObject` / 修饰键），复用既有鼠标命中与派发链路（`hitTestPoint` / `as_obj_hit_local`、`ASC_mouse_down`、`as_mouse_owner_stage`、`as_mouse_refresh_target`，`src/emit.ts:24141–24393`）；② **web**：DOM touch → 同一派发入口；③ **能力面**：`Multitouch.maxTouchPoints` / `supportsTouchEvents` / `supportedGestures` 与 `Capabilities.touchscreenType` 改为**按平台真实回答**，不再硬编码 `0.0` / `"none"`；④ **手势三类只补类形状**（与 `TouchEvent` 同站立点：只有用户代码构造），**不派发、不识别**。
@@ -25481,3 +25481,23 @@ touchweb: events=7 / touchweb: OK
 **钉子**：`test/unit/touch.ts` 54 → **63 条**（新增 9 条 web 侧 + 1 条 native 哨兵修复，M1 的三条闩锁钉子随之改写为标志版）。
 
 **没做 / 已知缺口**：`isTouchPointCanceled` 不置位；`mapTouchToMouse` 仍缺席（触摸→鼠标映射未做，故 web 侧靠 `preventDefault` 阻断浏览器合成的鼠标事件）；`TOUCH_OVER/OUT/ROLL_*/TAP`、`startTouchDrag`、proximity 仍未做；AIR 端到端仍未实测；**web 构建没有进自动套件**（套件里没有 emcc），web 臂靠结构钉子 + 上述人工实测。
+
+### 阶段四百八十六：手势事件三类的类形状（触摸立项 M4，v0.4.467 → v0.4.468）✅ 已完成
+
+**为什么**：M1~M3 把触摸输入与能力面接通了，但立项表里 M4 那格是「手势三类零命中」——`GestureEvent` / `TransformGestureEvent` / `PressAndTapGestureEvent` 与常量类 `GesturePhase` 在 `src/symbols.ts` 里**一个都没有**，任何声明或构造它们的代码都编译不过。范围按立项裁决：**只补类形状，不派发、不识别**（与 M1 之前的 `TouchEvent` 同站立点：只有用户代码会构造）。
+
+**口径来源（逐项核对，非凭记忆）**：airsdk.dev 的四份类参考 —— `GestureEvent extends Event`（11 参）、`TransformGestureEvent extends GestureEvent`（17 参）、`PressAndTapGestureEvent extends GestureEvent`（13 参）、`GesturePhase extends Object`（4 常量）。**原计划写的 `PressAndHoldGestureEvent` 在 AIR 里不存在**（实测 HTTP 404），真实类是 `PressAndTapGestureEvent`。
+
+**做了什么**：
+
+① `src/symbols.ts`：四个类入 `classMap` —— 字段 / 只读 getter / 常量 / 构造器参数顺序与默认值逐项照文档（`phase` 默认 `null`、`localX`/`localY` 默认 `0`、`scaleX`/`scaleY` 默认 `1.0`、`rotation`/`offsetX`/`offsetY`/`velocity` 默认 `0`、五个修饰键默认 `false`；两个子类事件的 `superClass` 是 `GestureEvent`）。
+
+② `src/emit.ts`：三对 `_ctor`/`_new` + 只读派生 getter（`stageX`/`stageY`、`tapStageX`/`tapStageY`）+ `updateAfterEvent()` 空操作（与指针/键盘事件同口径：渲染提示，本运行时从帧循环出图）。`phase` 是存进类槽的 GC 字符串，**带写屏障**；子类构造器把基类字段**按序**交给 `GestureEvent_ctor`。
+
+③ 派生 getter 的取值：无派发 ⇒ 没有舞台点可带，沿用 `TouchEvent` 的实测规则（`localX` 为 `NaN` 时回 `NaN`、否则 `0.0`）。**手势事件上未实测**，按已登记差异处理，不冒充 AIR 实测。
+
+④ 示例 `examples/gesture-shapes.as`（29 条断言：常量字面值、构造器默认值、字段读写、继承链、`updateAfterEvent`）；新钉子组 `test/unit/gesture.ts`（**24 条**）。
+
+**钉子要点**：构造器参数**顺序**（换位是错值、不是编译错）、`phase` 写屏障、只读访问器**写必须是编译错**（`cannot assign to read-only property 'stageX' of 'GestureEvent'` / `'tapStageY' of 'PressAndTapGestureEvent'`）、**形状 ≠ 支持**（`ASC_stage_dispatch_touch` 体内不得出现 `Gesture`；`supportsGestureEvents` 恒 `false`、`supportedGestures` 仍 `NULL`）、以及「AIR 里不存在的 `PressAndHoldGestureEvent` 不得被引入源码」。
+
+**没做 / 已知缺口**：`clone()` 的子类返回类型与 `toString()` 的 AIR 文案**未建模**（手势事件的 `toString()` 从未实测过，凭空造一个就是猜 AIR 行为）⇒ 三个类继承 `Event.clone()` / `Event.toString()`；**手势识别与派发仍不做**（立项即「明确不做」）；AIR 端到端仍未实测（本机无触摸屏）。

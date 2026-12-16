@@ -6070,6 +6070,145 @@ export class SymbolTable {
       isFinal: false,
       implements: [],
     });
+
+    // ===== flash.events gesture classes (阶段四百八十六 M4) -- SHAPE ONLY =====
+    // The AIR 2 reference shapes, member by member, with NO dispatch and NO
+    // recognition: nothing in this backend ever creates one of these, exactly like
+    // TouchEvent before M1. They exist so code that declares/constructs them (or
+    // that describeType()s them) compiles and reads back the documented values.
+    //
+    //   GestureEvent extends Event
+    //     ctor(type, bubbles=true, cancelable=false, phase=null, localX=0, localY=0,
+    //          ctrlKey=false, altKey=false, shiftKey=false, commandKey=false,
+    //          controlKey=false)
+    //     own read/write: phase, localX, localY, ctrlKey, altKey, shiftKey,
+    //                     commandKey, controlKey; read-only: stageX, stageY
+    //     const: GESTURE_TWO_FINGER_TAP = "gestureTwoFingerTap"
+    //   TransformGestureEvent extends GestureEvent
+    //     ctor(..., scaleX=1.0, scaleY=1.0, rotation=0, offsetX=0, offsetY=0,
+    //          ctrlKey=false, altKey=false, shiftKey=false, commandKey=false,
+    //          controlKey=false, velocity=0)
+    //     own read/write: scaleX, scaleY, rotation, offsetX, offsetY, velocity
+    //     consts: GESTURE_DIRECTIONAL_TAP / GESTURE_PAN / GESTURE_ROTATE /
+    //             GESTURE_SWIPE / GESTURE_ZOOM
+    //   PressAndTapGestureEvent extends GestureEvent
+    //     ctor(..., tapLocalX=0, tapLocalY=0, ctrlKey, altKey, shiftKey,
+    //          commandKey, controlKey)
+    //     own read/write: tapLocalX, tapLocalY; read-only: tapStageX, tapStageY
+    //     const: GESTURE_PRESS_AND_TAP = "gesturePressAndTap"
+    //   GesturePhase: ALL / BEGIN / END / UPDATE
+    //
+    // NOT modelled (registered in TODO.md): clone() returning the subclass and
+    // toString()'s own shape -- the AIR toString string for a gesture event has
+    // never been measured here, and inventing one would be a guessed AIR behaviour.
+    // The classes therefore inherit Event.clone()/Event.toString().
+    const gef = (owner: string, t: CType): FieldInfo => ({ type: t, init: null, visibility: 'public', owner, isStatic: false, isConst: false });
+    const gec = (owner: string, value: string): FieldInfo => ({ type: { kind: 'string' }, init: { kind: 'Str', value }, visibility: 'public', owner, isStatic: true, isConst: true });
+    const geNum = (name: string, def: number): Param => ({ name, type: 'Number', defaultValue: { kind: 'Num', value: def, isInt: false }, isRest: false });
+    const gePhase = (): Param => ({ name: 'phase', type: 'String', defaultValue: { kind: 'Null' }, isRest: false });
+    const geGetter = (owner: string, name: string): MethodInfo => ({ returnType: { kind: 'number' }, params: [], owner, visibility: 'public', isStatic: false, isFinal: false, isGetter: true, isSetter: false });
+    const geUAE = (owner: string): MethodInfo => ({ returnType: { kind: 'void' }, params: [], owner, visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false });
+    const geType = (): Param => ({ name: 'type', type: 'String', defaultValue: null, isRest: false });
+    const geMods = (): Param[] => [
+      meBool('ctrlKey', false), meBool('altKey', false), meBool('shiftKey', false),
+      meBool('commandKey', false), meBool('controlKey', false),
+    ];
+    this.classMap.set('GestureEvent', {
+      fields: new Map([
+        ['phase', gef('GestureEvent', { kind: 'string' })],
+        ['localX', gef('GestureEvent', { kind: 'number' })],
+        ['localY', gef('GestureEvent', { kind: 'number' })],
+        ['ctrlKey', gef('GestureEvent', { kind: 'bool' })],
+        ['altKey', gef('GestureEvent', { kind: 'bool' })],
+        ['shiftKey', gef('GestureEvent', { kind: 'bool' })],
+        ['commandKey', gef('GestureEvent', { kind: 'bool' })],
+        ['controlKey', gef('GestureEvent', { kind: 'bool' })],
+      ]),
+      methods: new Map([['updateAfterEvent', geUAE('GestureEvent')]]),
+      staticFields: new Map([['GESTURE_TWO_FINGER_TAP', gec('GestureEvent', 'gestureTwoFingerTap')]]),
+      staticMethods: new Map(),
+      getters: new Map([
+        ['stageX', geGetter('GestureEvent', 'stageX')],
+        ['stageY', geGetter('GestureEvent', 'stageY')],
+      ]),
+      setters: new Map(),
+      constructor: { params: [
+        geType(), meBool('bubbles', true), meBool('cancelable', false), gePhase(),
+        geNum('localX', 0), geNum('localY', 0), ...geMods(),
+      ] },
+      superClass: 'Event',
+      isFinal: false,
+      implements: [],
+    });
+    this.classMap.set('TransformGestureEvent', {
+      fields: new Map([
+        ['scaleX', gef('TransformGestureEvent', { kind: 'number' })],
+        ['scaleY', gef('TransformGestureEvent', { kind: 'number' })],
+        ['rotation', gef('TransformGestureEvent', { kind: 'number' })],
+        ['offsetX', gef('TransformGestureEvent', { kind: 'number' })],
+        ['offsetY', gef('TransformGestureEvent', { kind: 'number' })],
+        ['velocity', gef('TransformGestureEvent', { kind: 'number' })],
+      ]),
+      methods: new Map([['updateAfterEvent', geUAE('TransformGestureEvent')]]),
+      staticFields: new Map([
+        ['GESTURE_DIRECTIONAL_TAP', gec('TransformGestureEvent', 'gestureDirectionalTap')],
+        ['GESTURE_PAN', gec('TransformGestureEvent', 'gesturePan')],
+        ['GESTURE_ROTATE', gec('TransformGestureEvent', 'gestureRotate')],
+        ['GESTURE_SWIPE', gec('TransformGestureEvent', 'gestureSwipe')],
+        ['GESTURE_ZOOM', gec('TransformGestureEvent', 'gestureZoom')],
+      ]),
+      staticMethods: new Map(),
+      getters: new Map(),
+      setters: new Map(),
+      constructor: { params: [
+        geType(), meBool('bubbles', true), meBool('cancelable', false), gePhase(),
+        geNum('localX', 0), geNum('localY', 0),
+        geNum('scaleX', 1.0), geNum('scaleY', 1.0), geNum('rotation', 0),
+        geNum('offsetX', 0), geNum('offsetY', 0), ...geMods(), geNum('velocity', 0),
+      ] },
+      superClass: 'GestureEvent',
+      isFinal: false,
+      implements: [],
+    });
+    this.classMap.set('PressAndTapGestureEvent', {
+      fields: new Map([
+        ['tapLocalX', gef('PressAndTapGestureEvent', { kind: 'number' })],
+        ['tapLocalY', gef('PressAndTapGestureEvent', { kind: 'number' })],
+      ]),
+      methods: new Map([['updateAfterEvent', geUAE('PressAndTapGestureEvent')]]),
+      staticFields: new Map([['GESTURE_PRESS_AND_TAP', gec('PressAndTapGestureEvent', 'gesturePressAndTap')]]),
+      staticMethods: new Map(),
+      getters: new Map([
+        ['tapStageX', geGetter('PressAndTapGestureEvent', 'tapStageX')],
+        ['tapStageY', geGetter('PressAndTapGestureEvent', 'tapStageY')],
+      ]),
+      setters: new Map(),
+      constructor: { params: [
+        geType(), meBool('bubbles', true), meBool('cancelable', false), gePhase(),
+        geNum('localX', 0), geNum('localY', 0),
+        geNum('tapLocalX', 0), geNum('tapLocalY', 0), ...geMods(),
+      ] },
+      superClass: 'GestureEvent',
+      isFinal: false,
+      implements: [],
+    });
+    this.classMap.set('GesturePhase', {
+      fields: new Map(),
+      methods: new Map(),
+      staticFields: new Map([
+        ['ALL', gec('GesturePhase', 'all')],
+        ['BEGIN', gec('GesturePhase', 'begin')],
+        ['END', gec('GesturePhase', 'end')],
+        ['UPDATE', gec('GesturePhase', 'update')],
+      ]),
+      staticMethods: new Map(),
+      getters: new Map(),
+      setters: new Map(),
+      constructor: { params: [] },
+      superClass: 'Object',
+      isFinal: false,
+      implements: [],
+    });
     this.classMap.set('KeyboardEvent', {
       fields: new Map([
         ['keyCode', mef({ kind: 'int' }, 'KeyboardEvent')],

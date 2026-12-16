@@ -16601,6 +16601,28 @@ this.line('AS_bake_pend_n = 0;');
     this.line('}');
     this.line('double TouchEvent_get_stageX(void* _this) { TouchEvent* o = (TouchEvent*)_this; if (o->_stageX == o->_stageX) return o->_stageX; double lx = o->localX; return lx != lx ? NAN : 0.0; }');
     this.line('double TouchEvent_get_stageY(void* _this) { TouchEvent* o = (TouchEvent*)_this; if (o->_stageY == o->_stageY) return o->_stageY; double ly = o->localY; return ly != ly ? NAN : 0.0; }');
+    // ---- flash.events gesture classes (阶段四百八十六 M4): SHAPE ONLY ----
+    // Constructible and readable/writable exactly as the AIR reference describes, but
+    // NOTHING here ever dispatches one: this backend recognises no gestures (which is
+    // also why Multitouch.supportedGestures answers null). `phase` is a String field,
+    // so it takes the GC write barrier like every other GC pointer in a class slot.
+    this.line('void GestureEvent_ctor(GestureEvent* o, char* type, bool bubbles, bool cancelable, char* phase, double localX, double localY, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey) { Event_ctor((Event*)o, type, bubbles, cancelable); o->phase = phase; gc_write_barrier((void*)phase); o->localX = localX; o->localY = localY; o->ctrlKey = ctrlKey; o->altKey = altKey; o->shiftKey = shiftKey; o->commandKey = commandKey; o->controlKey = controlKey; }');
+    this.line('GestureEvent* GestureEvent_new(char* type, bool bubbles, bool cancelable, char* phase, double localX, double localY, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey) { GestureEvent* o = (GestureEvent*)gc_alloc(GCT_CLASS, sizeof(GestureEvent)); o->vtable = &GestureEvent_vt; GestureEvent_ctor(o, type, bubbles, cancelable, phase, localX, localY, ctrlKey, altKey, shiftKey, commandKey, controlKey); return o; }');
+    // stageX/stageY are READ-ONLY derived getters (AIR calculates them when localX /
+    // localY is set). Nothing dispatches these events, so there is no stage point to
+    // carry: the getter follows the rule measured on TouchEvent (NaN while localX is
+    // NaN, else 0.0). Unmeasured for gesture events -- registered, not guessed.
+    this.line('double GestureEvent_get_stageX(void* _this) { GestureEvent* o = (GestureEvent*)_this; double lx = o->localX; return lx != lx ? NAN : 0.0; }');
+    this.line('double GestureEvent_get_stageY(void* _this) { GestureEvent* o = (GestureEvent*)_this; double ly = o->localY; return ly != ly ? NAN : 0.0; }');
+    this.line('void GestureEvent_updateAfterEvent(void* _this) { (void)_this; }');
+    this.line('void TransformGestureEvent_ctor(TransformGestureEvent* o, char* type, bool bubbles, bool cancelable, char* phase, double localX, double localY, double scaleX, double scaleY, double rotation, double offsetX, double offsetY, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey, double velocity) { GestureEvent_ctor((GestureEvent*)o, type, bubbles, cancelable, phase, localX, localY, ctrlKey, altKey, shiftKey, commandKey, controlKey); o->scaleX = scaleX; o->scaleY = scaleY; o->rotation = rotation; o->offsetX = offsetX; o->offsetY = offsetY; o->velocity = velocity; }');
+    this.line('TransformGestureEvent* TransformGestureEvent_new(char* type, bool bubbles, bool cancelable, char* phase, double localX, double localY, double scaleX, double scaleY, double rotation, double offsetX, double offsetY, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey, double velocity) { TransformGestureEvent* o = (TransformGestureEvent*)gc_alloc(GCT_CLASS, sizeof(TransformGestureEvent)); o->vtable = &TransformGestureEvent_vt; TransformGestureEvent_ctor(o, type, bubbles, cancelable, phase, localX, localY, scaleX, scaleY, rotation, offsetX, offsetY, ctrlKey, altKey, shiftKey, commandKey, controlKey, velocity); return o; }');
+    this.line('void TransformGestureEvent_updateAfterEvent(void* _this) { (void)_this; }');
+    this.line('void PressAndTapGestureEvent_ctor(PressAndTapGestureEvent* o, char* type, bool bubbles, bool cancelable, char* phase, double localX, double localY, double tapLocalX, double tapLocalY, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey) { GestureEvent_ctor((GestureEvent*)o, type, bubbles, cancelable, phase, localX, localY, ctrlKey, altKey, shiftKey, commandKey, controlKey); o->tapLocalX = tapLocalX; o->tapLocalY = tapLocalY; }');
+    this.line('PressAndTapGestureEvent* PressAndTapGestureEvent_new(char* type, bool bubbles, bool cancelable, char* phase, double localX, double localY, double tapLocalX, double tapLocalY, bool ctrlKey, bool altKey, bool shiftKey, bool commandKey, bool controlKey) { PressAndTapGestureEvent* o = (PressAndTapGestureEvent*)gc_alloc(GCT_CLASS, sizeof(PressAndTapGestureEvent)); o->vtable = &PressAndTapGestureEvent_vt; PressAndTapGestureEvent_ctor(o, type, bubbles, cancelable, phase, localX, localY, tapLocalX, tapLocalY, ctrlKey, altKey, shiftKey, commandKey, controlKey); return o; }');
+    this.line('double PressAndTapGestureEvent_get_tapStageX(void* _this) { PressAndTapGestureEvent* o = (PressAndTapGestureEvent*)_this; double lx = o->tapLocalX; return lx != lx ? NAN : 0.0; }');
+    this.line('double PressAndTapGestureEvent_get_tapStageY(void* _this) { PressAndTapGestureEvent* o = (PressAndTapGestureEvent*)_this; double ly = o->tapLocalY; return ly != ly ? NAN : 0.0; }');
+    this.line('void PressAndTapGestureEvent_updateAfterEvent(void* _this) { (void)_this; }');
     this.line('');
     // flash.events event subclasses (stage 59): TimerEvent/ProgressEvent/ErrorEvent/
     // IOErrorEvent/DataEvent. Pure constant classes + a few fields; each reuses
