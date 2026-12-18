@@ -32,8 +32,13 @@ ActionScript 源码 (.as)
   ┌──────┴───────┐
   │ native        │  cc/clang -O2 -lm            → 原生可执行（Mach-O / ELF / PE）
   │ wasm          │  clang --target=wasm32-wasip1  → WASI .wasm
+  │ ios           │  clang -target arm64-apple-ios[-simulator] → .app（模拟器 / 真机）
   └──────────────┘
 ```
+
+iOS 目标（`--target ios`）产出 `.app`，可选 `--ios-device`（真机开发签名）与 `--ios-window`
+（链接 SDL2 + Skia 的窗口臂，CALayer 出帧、`SDL_FINGER*` 触摸派发）；`--package ipa` 产出
+`Payload/<name>.app` 归档。装配口径与实测见 [`ios.md`](docs/zh-cn/ios.md)。
 
 「生成单个可读 `.c`」是**默认形态**（构建简单、便于阅读），不是禁止链接第三方库的铁律：
 实现图形（skia/cairo/SDL）等重活时，正确做法是把成熟库**链接**进来（`-lskia`），而不是自研光栅化。

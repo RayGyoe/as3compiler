@@ -741,7 +741,11 @@ static int as_open_external(const char* url) {
 // — a compile-time constant string baked into the calling image, which is why the
 // framework exports no symbol for it. So the CFString is built at runtime instead
 // and released straight away: IOPMAssertionCreateWithName keeps what it needs.
-#if defined(__APPLE__) && !defined(__wasi__)
+// iOS is excluded: the iOS SDK does not publish IOKit, and AIR's mobile profile has
+// no NativeApplication.systemIdleMode at all, so the iOS build (ASC_IOS) takes the
+// "no idle-timer backend" branch below and reports the gap once instead of
+// linking symbols that do not exist on the platform.
+#if defined(__APPLE__) && !defined(__wasi__) && !defined(ASC_IOS)
 typedef unsigned int ASC_IOPMAssertionID;
 #define ASC_IOPM_NULL_ASSERTION 0u      // kIOPMNullAssertionID (IOPMLib.h)
 #define ASC_IOPM_LEVEL_ON 255u          // kIOPMAssertionLevelOn (IOPMLib.h)
@@ -758,7 +762,7 @@ static void as_set_idle_mode(int keepAwake) {
 #ifdef _WIN32
     if (keepAwake) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     else SetThreadExecutionState(ES_CONTINUOUS);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && !defined(ASC_IOS)
     static ASC_IOPMAssertionID ASC_idle_assertion = ASC_IOPM_NULL_ASSERTION;
     if (keepAwake) {
         if (ASC_idle_assertion == ASC_IOPM_NULL_ASSERTION) {

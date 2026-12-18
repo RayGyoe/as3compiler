@@ -71,3 +71,4 @@ import './unit/accessibility.ts';
 import './unit/a11y-bridge.ts';
 import './unit/touch.ts';
 import './unit/gesture.ts';
+import './unit/ios.ts';

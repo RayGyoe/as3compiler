@@ -3751,10 +3751,14 @@ function checkTransparentPointer(): string[] {
     /if \(hostcls == NULL\) fprintf\(stderr, "window_glue: SKFrameHostView unavailable, clicks will be lost\\n"\);/.test(code));
 
   // Diagnostics that made the diagnosis possible: the flag is read ONCE, lazily.
-  check('ASC_TRACE_INPUT dumps every SDL event type, reading the env once',
+  // The dump gained one field (阶段四百八十八): the window-event SUBTYPE, because
+  // `type=256` alone could not tell a real close from the SDL_QUIT that SDL's
+  // signal handlers synthesised (measured while diagnosing the iOS window arm).
+  check('ASC_TRACE_INPUT dumps every SDL event type (plus the window-event subtype), reading the env once',
     /static int sk_trace_input = -1;/.test(code)
     && /if \(sk_trace_input < 0\) sk_trace_input = \(getenv\("ASC_TRACE_INPUT"\) != NULL\) \? 1 : 0;/.test(code)
-    && /if \(sk_trace_input\) fprintf\(stderr, "trace-input: type=%d win=%u\\n", \(int\)e\.type, \(unsigned\)e\.window\.windowID\);/.test(code));
+    && /if \(sk_trace_input\) \{\n\s*fprintf\(stderr, "trace-input: type=%d win=%u", \(int\)e\.type, \(unsigned\)e\.window\.windowID\);/.test(code)
+    && /if \(e\.type == SDL_WINDOWEVENT\) fprintf\(stderr, " ev=%d", \(int\)e\.window\.event\);/.test(code));
 
   console.log(`     [transpptr] ${ok} check(s) passed`);
   return bad;

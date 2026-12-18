@@ -20,6 +20,7 @@ import { generateBootstrap, prepareAirApp, airManifest, parseGpuBackend, type Gp
 import { runDoctor, checkForUpdate } from './doctor.ts';
 import { computeReachable, prepareReachFiles, type ReachFile } from './reach.ts';
 import { generateXcodeProject } from './xcode-project.ts';
+import { buildIosSteps, createIosApp, adHocSignIosApp, runOnSimulator, signIosAppForDevice, runOnDevice, pickIosDevice, applyIosWindowedArm, packageIosIpa, IOS_DEFAULT_OPTIONS } from './ios.ts';
 import { createMacApp, adHocSignMacApp, macAppLayout } from './app-bundle.ts';
 import { packageMacDmg } from './release.ts';
 import { prepareWindowsResources, signWindowsExe } from './windows-release.ts';
@@ -68,6 +69,12 @@ function registryBase(): string {
 }
 
 interface Options {
+  /** Build/sign/install for a paired physical iPhone instead of the Simulator. */
+  iosDevice?: boolean;
+  /** iOS: console shim (program exits, output on the console) instead of the UIKit host app. */
+  iosHeadless?: boolean;
+  /** iOS: link the window backend (SDL2 + Skia) and let SDL own the app bootstrap. */
+  iosWindow?: boolean;
   inputs: string[];
   output: string | null;
   run: boolean;
@@ -124,7 +131,7 @@ interface Options {
 // would drift from the parser's if/else chain the first time a flag is added
 // (the `unit: cli/ArgErrors` group reads the chain and reddens if it does).
 const KNOWN_FLAGS: readonly string[] = [
-  '-o', '--run', '--dry', '--cc', '--target', '--package', '--manifest', '--air-app',
+  '-o', '--run', '--dry', '--cc', '--target', '--package', '--manifest', '--air-app', '--ios-device', '--ios-headless', '--ios-window',
   '--main-class', '--all-sources', '--include-third-party', '--extdir', '--as-class-path', '--gpu-backend', '--json', '--fix',
   '--video', '--no-video', '--video-formats', '--video-backend',
   '--check-update', '--verbose', '-v', '--opt', '--debug-info', '--lto', '--pgo', '--pgo-dir',
@@ -194,6 +201,9 @@ function parseArgs(argv: string[], doctorMode = false): Options {
     const a = argv[i];
     if (a === '-o') opts.output = value('-o');
     else if (a === '--run') opts.run = true;
+    else if (a === '--ios-device') opts.iosDevice = true;
+    else if (a === '--ios-headless') opts.iosHeadless = true;
+    else if (a === '--ios-window') opts.iosWindow = true;
     else if (a === '--dry') opts.overrides.dry = true;
     else if (a === '--cc') opts.overrides.cCompiler = value('--cc');
     else if (a === '--target') opts.overrides.target = value('--target') as Target;
@@ -360,7 +370,7 @@ function usage(): string {
     '  --run          run the compiled output after building',
     '  --cc <name>    C compiler to use (default: cc)',
     '  --target <t>   native (default) | wasm (WASI)',
-    '  --package <p>  raw (default) | app | dmg | exe | xcode-project | android-project | web (browser, needs --target wasm)',
+    '  --package <p>  raw (default) | app | dmg | exe | xcode-project | android-project | web (browser, needs --target wasm)\n                 | ipa (needs --target ios --ios-device)',
     '  --manifest <f> build manifest JSON (extra sources / include / link libs)',
     '  --air-app <xml> AIR app descriptor: generate bootstrap + build manifest',
     '  --main-class <n> main class for --air-app (default: infer src/**/Main.as)',
@@ -947,10 +957,15 @@ async function main(): Promise<void> {
   // 校验 target/package 合法性：非法值（如 `--target .wasm` 多带了一个点）必须
   // 立即报错，而不是静默 fallback 到 native——那会产出「编译过但结果错」的产物，
   // 违反 §2.5「禁止静默吞错 / 禁止 fallback 到错误语义」红线。
+  // `--target ios` is the iOS Simulator/device arm (src/ios.ts). Everything up to
+  // codegen is target-agnostic, so the iOS build reuses the NATIVE configuration
+  // and only swaps the compile/link/package steps further down.
+  const iosMode = (cfg.target as string) === 'ios';
+  if (iosMode) cfg.target = 'native';
   const VALID_TARGETS: readonly string[] = ['native', 'wasm'];
-  const VALID_PACKAGES: readonly string[] = ['raw', 'xcode-project', 'android-project', 'web', 'app', 'dmg', 'exe'];
+  const VALID_PACKAGES: readonly string[] = ['raw', 'xcode-project', 'android-project', 'web', 'app', 'dmg', 'exe', 'ipa'];
   if (!VALID_TARGETS.includes(cfg.target)) {
-    throw new Error(`unknown --target '${cfg.target}' (expected: native | wasm; write \`wasm\` without a dot)`);
+    throw new Error(`unknown --target '${cfg.target}' (expected: native | wasm | ios; write \`wasm\` without a dot)`);
   }
   // A feature the backend cannot link must fail here, in the project's own words,
   // not as an unresolved-symbol dump from the linker.
@@ -963,7 +978,7 @@ async function main(): Promise<void> {
   // repeats them from linking the same archive twice.
   Object.assign(cfg, applyFeatureDeps(cfg));
   if (!VALID_PACKAGES.includes(cfg.package)) {
-    throw new Error(`unknown --package '${cfg.package}' (expected: raw | app | dmg | exe | xcode-project | android-project | web)`);
+    throw new Error(`unknown --package '${cfg.package}' (expected: raw | app | dmg | exe | xcode-project | android-project | web | ipa)`);
   }
 
   // Native extensions (阶段一百七十二). Each .ane is resolved to the native library
@@ -1458,6 +1473,54 @@ async function main(): Promise<void> {
     const resources = prepareWindowsResources(cfg, base, cfg.dry);
     cfg.objects.push(resources.objectPath);
   }
+  if (iosMode) {
+    // `--ios-device` switches the same pipeline from the Simulator to a paired
+    // iPhone: different triple/SDK, and a real signature (profile + entitlements +
+    // development identity) instead of the Simulator's ad-hoc one.
+    const iosDevice = opts.iosDevice === true;
+    const iosOpts = { ...IOS_DEFAULT_OPTIONS, device: iosDevice, headless: opts.iosHeadless === true, window: opts.iosWindow === true };
+    // There is no macOS/Windows packaging to fall back on here, and silently
+    // ignoring `--package dmg` would print a successful build of an artifact
+    // that was never produced. Only the bare `.app` and the `.ipa` exist.
+    const iosPkg = cfg.package as string;
+    if (iosPkg !== 'raw' && iosPkg !== 'ipa') {
+      throw new Error(`--package ${iosPkg} is not supported with --target ios (supported: raw, ipa)`);
+    }
+    if (iosPkg === 'ipa' && !iosDevice) {
+      throw new Error('--package ipa needs --ios-device (an .ipa is a device archive; a Simulator .app cannot be installed from one)');
+    }
+    if (iosOpts.headless && iosOpts.window) {
+      throw new Error('--ios-headless and --ios-window are mutually exclusive (a headless build links no window backend)');
+    }
+    if (iosOpts.window) applyIosWindowedArm(cfg, iosOpts);
+    // The binary is linked next to the sources and then moved into the bundle, so
+    // a failed link leaves the artifact where the error message points at it.
+    const iosOut = `${base}.bin`;
+    const iosSteps = buildIosSteps(cfg, cPath, iosOut, iosOpts);
+    if (cfg.dry) {
+      for (const s of iosSteps) console.log(`[4/4] dry-run     ${s.join(' ')}`);
+      console.log(`Generated C kept at: ${cPath}`);
+      return;
+    }
+    for (const s of iosSteps) {
+      console.log(`[4/4] compile     ${s.join(' ')}`);
+      if (!runObjectCacheStep(s)) process.exit(1);
+    }
+    const app = createIosApp(iosOut, base, iosOpts);
+    const device = iosDevice ? pickIosDevice() : undefined;
+    if (device) signIosAppForDevice(app, device);
+    else adHocSignIosApp(app.appPath);
+    console.log(`Build successful: ${app.appPath}`);
+    if (iosPkg === 'ipa') console.log(`IPA: ${packageIosIpa(app, base)}`);
+    console.log(`Generated C kept at: ${cPath}`);
+    if (opts.run) {
+      console.log('--- output ---');
+      const st = device ? runOnDevice(app, device, iosOpts) : runOnSimulator(app, iosOpts);
+      if (st !== 0) process.exit(st);
+    }
+    return;
+  }
+
   const steps = buildCompileSteps(cfg, cPath, outPath);
 
   if (cfg.dry) {

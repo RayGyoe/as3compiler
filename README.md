@@ -34,8 +34,14 @@ ActionScript source (.as)
   ┌──────┴───────┐
   │ native        │  cc/clang -O2 -lm                 → native executable (Mach-O / ELF / PE)
   │ wasm          │  clang --target=wasm32-wasip1     → WASI .wasm
+  │ ios           │  clang -target arm64-apple-ios[-simulator] → .app (Simulator / device)
   └──────────────┘
 ```
+
+The iOS target (`--target ios`) produces a `.app`, with `--ios-device` (development signing
+for a real iPhone) and `--ios-window` (the SDL2 + Skia window arm: CALayer presentation and
+`SDL_FINGER*` touch dispatch) as options; `--package ipa` produces the `Payload/<name>.app`
+archive. Assembly and measurements: [`ios.md`](docs/en/ios.md).
 
 "Generating a single readable `.c`" is the **default form** (simple to build, easy to read), not a law against linking third-party libraries:
 when implementing heavy lifting such as graphics (skia/cairo/SDL), the correct approach is to **link** mature libraries (`-lskia`) rather than hand-rolling rasterization.

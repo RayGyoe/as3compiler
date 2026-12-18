@@ -235,7 +235,7 @@ const SKIP_FILES = new Set(['boot-gui.as', 'entry-ui.as', 'system-exit-status.as
 // manifest nobody exercised had grown a Windows-only D3D backend. It is now
 // compile+link only, with the real manifest, and the assertions are a manual
 // windowed run (source header has the command).
-const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch', 'touch-web']);
+const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch', 'touch-web', 'ios']);
 // The shared AS3 library root (阶段二百五十四). air-native used to VENDOR its
 // third-party sources inside its own source root (examples/air-native/src/com,
 // 352 tracked files), which made a library part of one app and forced this file
@@ -988,6 +988,33 @@ test('example: touch/ (--air-app: compile+link only)', async (t) => {
     '--target', 'native', '-o', scratchOut('touch-app')],
     { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
   console.log('PASS  touch (--air-app)');
+});
+
+// iOS window-arm probe (阶段四百八十八). Compile+link only, on the NATIVE target: what
+// it reports is the stage size, the presented frames and the dispatched touches, all
+// of which need an iOS Simulator or a device. The measured iOS runs and the recipe
+// live in examples/ios/README.md; the iOS build layer itself (triples, entry shim,
+// window arm, signing, --package ipa) is pinned in test/unit/ios.ts.
+test('example: ios/ (--air-app: compile+link only)', async (t) => {
+  const xml = join(dir, 'ios', 'app.xml');
+  const vendorLibs = ['skia', 'sdl2'].map((v) => join(root, 'vendor', v));
+  if (!existsSync(xml) || !vendorLibs.every((p) => existsSync(p))) {
+    console.log('SKIP  ios (--air-app: needs the native Skia/SDL2 vendor libs)');
+    t.skip('needs vendor/skia and vendor/sdl2');
+    return;
+  }
+  // Copied into scratch for the same reason as touch: --air-app regenerates
+  // <filename>.build.json beside the descriptor, and running in place would drop
+  // an untracked build.json into the source tree on every full-suite run.
+  const fx = join(SCRATCH, 'ios-fixture');
+  rmSync(fx, { recursive: true, force: true });
+  mkdirSync(fx, { recursive: true });
+  cpSync(xml, join(fx, 'app.xml'));
+  cpSync(join(dir, 'ios', 'src'), join(fx, 'src'), { recursive: true });
+  await runAsync('node', ['src/index.ts', '--air-app', join(fx, 'app.xml'), '--main-class', 'Main',
+    '--target', 'native', '-o', scratchOut('ios-app')],
+    { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
+  console.log('PASS  ios (--air-app)');
 });
 
 // Web-arm touch probe (阶段四百八十五 M3). Compile+link only, and on the NATIVE target:

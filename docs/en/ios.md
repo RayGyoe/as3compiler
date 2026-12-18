@@ -1,0 +1,122 @@
+# iOS target (`--target ios`)
+
+Hands the generated C to `clang -target arm64-apple-ios[-simulator]`, wraps the result
+in a `.app`, and can install + launch it on an iOS Simulator or a device. The target
+only **translates and assembles**: compiling, linking, signing and installing all go
+through the Xcode toolchain (`clang` / `codesign` / `simctl` / `devicectl`); this
+project ships no iOS runtime of its own.
+
+> Touch input is documented in `docs/en/touch.md`; this file covers the iOS assembly
+> and what was measured.
+
+## 1. Three host shapes
+
+| Shape | Flag | Entry | Behaviour |
+|---|---|---|---|
+| UIKit host (default) | -- | `vendor/ios_entry.mm` | A real app: scene lifecycle + an on-screen text view; the process stays alive |
+| Headless console | `--ios-headless` | `vendor/ios_entry.c` | The program runs and exits; output goes to the console for automated assertions |
+| Window arm | `--ios-window` | `vendor/ios_entry.mm` + `ios_present.mm` | Links SDL2 + Skia (CPU raster), presents through its own CALayer host, dispatches `SDL_FINGER*` touch |
+
+`--ios-headless` and `--ios-window` are mutually exclusive.
+
+## 2. Dependency tree (outside the repo; a missing tree is a loud failure)
+
+The window arm needs per-ABI static libraries at fixed paths under `../build-tools`:
+
+* SDL2: `build-tools/sdl2-ios-sim-build` / `build-tools/sdl2-ios-device-build`
+* Skia: `build-tools/skia-src/out/ios-arm64-sim` / `build-tools/skia-src/out/ios-arm64`
+
+A missing tree **fails the build**; there is no fallback to the host's macOS archives.
+Device and Simulator archives are different ABIs (`platform 2` vs `platform 7`), and
+mixing them only fails at install time.
+
+## 3. Commands
+
+```bash
+# Simulator - window arm (app stays alive, pixels on screen)
+node src/index.ts --air-app examples/ios/app.xml --main-class Main \
+  --target ios --ios-window -o temp/ios-win
+
+# Simulator - headless assertions
+node src/index.ts examples/multitouch-caps.as --target ios --ios-headless -o temp/ios-headless --run
+
+# A paired iPhone (development signing: profile + entitlements + identity)
+node src/index.ts --air-app examples/ios/app.xml --main-class Main \
+  --target ios --ios-device --ios-window -o temp/ios-dev-win
+
+# Device archive (Payload/<name>.app)
+node src/index.ts examples/multitouch-caps.as --target ios --ios-device --ios-headless \
+  --package ipa -o temp/ios-ipa
+```
+
+With `--target ios`, `--package` accepts only `raw` (default) and `ipa`; `ipa` requires
+`--ios-device`. Anything else is an **explicit error** rather than a silent no-op.
+
+## 4. Why SDL's own `main` is not used
+
+Measured: SDL's `main` (`libSDL2main.a`) runs `SDL_main` inside
+`application:didFinishLaunching`; once the frame loop blocks there the app never becomes
+active and the window never becomes key -- Skia pixels and the `CGImage` are correct and
+the screen stays black (trace: `key=0`, an empty `UIApplication.windows`). So:
+
+1. `vendor/ios_entry.mm` owns `main` and the scene host; **`libSDL2main.a` is not linked**;
+2. the program starts from `-sceneDidBecomeActive:` (starting in `willConnectToSession`
+   also leaves the window non-key, because the scene never reaches foreground-active);
+3. the host does **not** `makeKeyAndVisible` its own window (measured: it stole key and
+   covered SDL's window);
+4. `SDL_SetMainReady()` precedes `SDL_Init`, or SDL refuses to initialise;
+5. SDL builds its `UIWindow` with `-initWithFrame:`, which in a scene app is not attached
+   to the active scene; `ios_present.mm` re-parents it onto the foreground-active
+   `UIWindowScene` and then makes it key;
+6. the frame loop owns the main thread, so `ios_present.mm` pumps the run loop once per
+   frame -- otherwise CoreAnimation never commits.
+
+SDL's SIGINT/SIGTERM -> `SDL_QUIT` translation is **explicitly disabled** on iOS
+(`SDL_HINT_NO_SIGNAL_HANDLERS`), not left to an environment variable.
+
+## 5. Presentation path
+
+SDL's UIKit driver has no framebuffer path and its renderer never reaches the screen
+(measured: `SDL_UpdateTexture` and `SDL_RenderCopy` both return 0, screen still black).
+iOS therefore does **not** use the SDL renderer: Skia CPU raster -> copied pixels ->
+premultiplied RGBA `CGImage` -> `CALayer.contents` (top-left gravity, 1:1 pixels). The
+copy is required: CoreAnimation may retain the image while Skia rewrites the same
+surface on the next frame.
+
+## 6. Signing and `.ipa`
+
+* Simulator: ad-hoc signature.
+* Device: reads `~/Library/Developer/Xcode/UserData/Provisioning Profiles` and
+  `~/Library/MobileDevice/Provisioning Profiles`, decodes the profile with `security cms -D`
+  (`plutil`'s JSON conversion rejects `<date>`/`<data>`), and requires an unexpired
+  profile that covers the bundle id, contains the device UDID, and whose certificate has
+  a private key on this machine. The `application-identifier` entitlement takes the
+  **profile's own AppID prefix** (using TeamIdentifier installs as `0xe8008015`).
+* `--package ipa`: stages the signed `.app` as `Payload/<name>.app` and zips it with
+  `zip -r -X -y` (`ditto -c -k` writes the bundle's extended attributes as `._*`
+  AppleDouble entries inside `Payload`). This is the **archive layout** only and stays
+  development-signed; distribution signing (App Store / TestFlight) is out of scope.
+
+## 7. Measured
+
+* Simulator (402x874 window, stage 300x200): `iosprobe: stage 300x200` / `frames ok`;
+  the screenshot shows the white stage and the green rectangle with correct colours
+  (no R/B swap).
+* Touch (`examples/touch`, through the real SDL queue): seven begin/move/end events with
+  correct two-finger primary latching; `Multitouch.maxTouchPoints` truthfully answers `0`
+  (SDL2 has no hardware maximum query).
+* Device (iPhone 17 Pro Max / iOS 27.3): `devicectl` install + `--console` launch,
+  `iosframe: stage 300x200` / `frames ok`, the process stays alive, screen confirmed by eye.
+
+## 8. Known gaps
+
+* **Device pixels and touch**: devicectl has no screenshot channel, so the device picture
+  is confirmed by eye; device touch injection needs XCUITest.
+* **Transparent windows**: iOS has no Cocoa layer-hosting, so a transparent window is
+  not supported (explicitly unavailable, never silently degraded).
+* AppKit menus / native drag are unavailable; window borders are always 0; the backing
+  scale comes from SDL queries.
+* The Simulator dependency archives are still built at minos 27.3 (the device ones are
+  aligned to 16.0), so Simulator builds still emit ld deployment-target warnings.
+* AIR end-to-end is unmeasured (no touchscreen on this machine; `adl` does not dispatch
+  `TouchEvent`).

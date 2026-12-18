@@ -21,7 +21,7 @@ export type Target = 'native' | 'wasm';
 // `app`/`dmg`/`exe` 是一键脚本发布路线，`xcode-project` 保留给 IDE 调试。
 // `web` 是浏览器页面（.wasm + .js 胶水 + index.html），与其他形态同层级，
 // 都只是「如何组织产物」；它要求 target=wasm（emcc 后端）。
-export type Package = 'raw' | 'xcode-project' | 'android-project' | 'web' | 'app' | 'dmg' | 'exe';
+export type Package = 'raw' | 'xcode-project' | 'android-project' | 'web' | 'app' | 'dmg' | 'exe' | 'ipa';
 
 export interface BuildConfig {
   target: Target;
@@ -272,7 +272,7 @@ export function defaultBuildConfig(): BuildConfig {
 // same kebab-case names as TypePHP where they overlap.
 interface ManifestFields {
   target?: 'native' | 'wasm';
-  package?: 'raw' | 'xcode-project' | 'android-project' | 'web' | 'app' | 'dmg' | 'exe';
+  package?: 'raw' | 'xcode-project' | 'android-project' | 'web' | 'app' | 'dmg' | 'exe' | 'ipa';
   'c-compiler'?: string;
   opt?: string;
   'debug-info'?: boolean;

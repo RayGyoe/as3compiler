@@ -1,0 +1,104 @@
+# iOS 目标（`--target ios`）
+
+把生成的 C 交给 `clang -target arm64-apple-ios[-simulator]` 编成 `.app`，可选安装并启动到
+iOS 模拟器或真机。**iOS 目标只做翻译与装配**：编译、链接、签名、安装都走 Xcode 工具链
+（`clang` / `codesign` / `simctl` / `devicectl`），本项目不自带 iOS 运行时。
+
+> 触摸输入的口径见 `docs/zh-cn/touch.md`；本文件只讲 iOS 目标的装配与实测。
+
+## 1. 三种宿主形态
+
+| 形态 | 开关 | 入口 | 行为 |
+|---|---|---|---|
+| UIKit 宿主（默认） | —— | `vendor/ios_entry.mm` | 真实 app：scene 生命周期 + 屏幕文本视图，进程常驻 |
+| 无窗口控制台 | `--ios-headless` | `vendor/ios_entry.c` | 程序跑完即退出，输出回到 console，供自动化断言 |
+| 窗口臂 | `--ios-window` | `vendor/ios_entry.mm` + `ios_present.mm` | 链接 SDL2 + Skia（CPU 光栅），自建 CALayer 出帧，`SDL_FINGER*` 触摸派发 |
+
+`--ios-headless` 与 `--ios-window` 互斥。
+
+## 2. 依赖树（在仓库外，缺失即报错）
+
+窗口臂需要按 ABI 分开的两套静态库，路径固定在 `../build-tools`：
+
+* SDL2：`build-tools/sdl2-ios-sim-build` / `build-tools/sdl2-ios-device-build`
+* Skia：`build-tools/skia-src/out/ios-arm64-sim` / `build-tools/skia-src/out/ios-arm64`
+
+找不到就**报错**，绝不回退到宿主机的 macOS 归档。设备版与模拟器版都是 `platform 2` /
+`platform 7` 的不同 ABI，混用会在安装时才失败。
+
+## 3. 命令
+
+```bash
+# 模拟器 · 窗口臂（app 常驻，像素上屏）
+node src/index.ts --air-app examples/ios/app.xml --main-class Main \
+  --target ios --ios-window -o temp/ios-win
+
+# 模拟器 · 无窗口断言
+node src/index.ts examples/multitouch-caps.as --target ios --ios-headless -o temp/ios-headless --run
+
+# 真机（开发签名：描述文件 + entitlements + 开发身份）
+node src/index.ts --air-app examples/ios/app.xml --main-class Main \
+  --target ios --ios-device --ios-window -o temp/ios-dev-win
+
+# 设备归档（Payload/<name>.app）
+node src/index.ts examples/multitouch-caps.as --target ios --ios-device --ios-headless \
+  --package ipa -o temp/ios-ipa
+```
+
+`--target ios` 的 `--package` 只接受 `raw`（默认）与 `ipa`；`ipa` 必须配 `--ios-device`。
+其余取值**显式报错**，不再被静默忽略。
+
+## 4. 为什么不用 SDL 自带的 `main`
+
+实测：SDL 的 `main`（`libSDL2main.a`）把 `SDL_main` 跑在
+`application:didFinishLaunching` 里，帧循环一阻塞，app 永不 active、窗口永不成为 key
+window —— Skia 像素与 `CGImage` 全对，屏幕全黑（trace：`key=0`、`UIApplication.windows`
+为空）。因此：
+
+1. `vendor/ios_entry.mm` 接管 `main` 与 scene 宿主，**不链接 `libSDL2main.a`**；
+2. 程序从 `-sceneDidBecomeActive:` 启动（`willConnectToSession` 里启动同样拿不到 key
+   window，scene 到不了 foreground-active）；
+3. 宿主自己**不** `makeKeyAndVisible`（实测它会抢走 key 并盖住 SDL 的窗）；
+4. `SDL_SetMainReady()` 先于 `SDL_Init`，否则 SDL 拒绝初始化；
+5. SDL 用 `-initWithFrame:` 建的 `UIWindow` 在 scene 应用里挂不到活动 scene，
+   `ios_present.mm` 把它重挂到 foreground-active `UIWindowScene` 再 `makeKeyAndVisible`；
+6. 帧循环占住主线程，`ios_present.mm` 每帧泵一次 run loop，否则 CoreAnimation 不提交。
+
+iOS 上 SDL 的 SIGINT/SIGTERM → `SDL_QUIT` 翻译**显式关闭**（`SDL_HINT_NO_SIGNAL_HANDLERS`），
+不依赖外部环境变量。
+
+## 5. 出帧路径
+
+SDL 的 UIKit 驱动没有 framebuffer 路径，其 renderer 调用全成功也不上屏（实测
+`SDL_UpdateTexture` / `SDL_RenderCopy` 均返回 0，屏幕仍黑）。iOS 因此**不用 SDL renderer**：
+Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents`（左上对齐、1:1 像素）。
+拷贝是必须的：CoreAnimation 可能持有该图像，而 Skia 下一帧会重写同一块 surface。
+
+## 6. 签名与 `.ipa`
+
+* 模拟器：ad-hoc 签名。
+* 真机：读 `~/Library/Developer/Xcode/UserData/Provisioning Profiles` 与
+  `~/Library/MobileDevice/Provisioning Profiles`，用 `security cms -D` 解出描述文件
+  （`plutil` 的 JSON 转换会拒绝 `<date>`/`<data>`），要求未过期、覆盖 bundle id、含设备
+  UDID、且证书私钥在本机。entitlements 的 `application-identifier` 取**描述文件自己的
+  AppID 前缀**（用 TeamIdentifier 会装成 `0xe8008015`）。
+* `--package ipa`：把签名后的 `.app` 摆成 `Payload/<name>.app` 再用 `zip -r -X -y` 打包
+  （`ditto -c -k` 会把扩展属性写成 `Payload` 里的 `._*` AppleDouble）。这是**归档布局**，
+  仍是开发签名；分发签名（App Store / TestFlight）不在范围内。
+
+## 7. 实测记录
+
+* 模拟器（402×874 窗口，stage 300×200）：`iosprobe: stage 300x200` / `frames ok`；
+  截图为白底 + 绿色矩形，颜色正确（无 R/B 互换）。
+* 触摸（`examples/touch`，真实 SDL 队列）：7 个 begin/move/end 事件，双指 primary 闩锁
+  正确；`Multitouch.maxTouchPoints` 如实答 `0`（SDL2 无硬件上限查询）。
+* 真机（iPhone 17 Pro Max / iOS 27.3）：`devicectl` 安装 + `--console` 启动，
+  `iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕目视确认。
+
+## 8. 已知缺口
+
+* **真机像素与触摸**：devicectl 没有截图通道，真机画面靠目视；真机触摸注入需要 XCUITest。
+* **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
+* AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
+* 模拟器版依赖库仍是 minos 27.3（设备版已对齐 16.0），模拟器构建仍会刷 ld 部署目标警告。
+* AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。

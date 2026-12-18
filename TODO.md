@@ -25517,3 +25517,27 @@ touchweb: events=7 / touchweb: OK
 **验收**：全量 `node test.ts` —— examples 368/368、unit 414/414、exit 0。
 
 **状态**：触摸立项 M1~M5 **全部落地**。仍**不进** `### 遗留待开发`：按 §1.5，欠账要 `adl` 实测，而本机无触摸屏、AIR 端到端未实测；口径按 airsdk.dev 文档 + 既有类形状定标。**推送需另行批准**（M1~M5 五个本地提交均未推送）。
+
+### 阶段四百八十八：iOS 目标（v0.4.469 → v0.4.470）✅ 已完成
+
+**为什么**：目标只有 native / wasm 两条腿，移动端一直空缺；而 iOS 27 的真机要求 UIScene 生命周期、SDL2 2.32.10 又完全没有 scene 支持，光「把 C 编过去」不够，得先把宿主问题解掉。本阶段落地 `--target ios`（模拟器 / 真机）、UIKit 宿主、SDL2 + Skia 窗口臂与 `--package ipa`。
+
+**做了什么**：
+
+① `src/ios.ts`（新增）：`iosSdkPath` / `iosTargetTriple`（`arm64-apple-ios[-simulator]`）/ `iosEntryShim` / `buildIosSteps` / `createIosApp` / `adHocSignIosApp` / `listIosDevices` / `signIosAppForDevice` / `runOnSimulator` / `runOnDevice` / `applyIosWindowedArm` / `packageIosIpa`。`src/index.ts` 接 `--target ios` + `--ios-device` / `--ios-headless` / `--ios-window`；`src/runtime.ts` 让 iOS 不碰 IOKit，并如实回答「无空闲计时器后端」。
+
+② **宿主**：`vendor/ios_entry.mm` 接管 `main` 与 scene（`UIApplicationSceneManifest` + `AscSceneDelegate`）。窗口臂**不链接 `libSDL2main.a`**——实测 SDL 自带 `main` 把 `SDL_main` 跑在 `application:didFinishLaunching` 里，帧循环一阻塞 app 永不 active、窗口永不 key（trace：`key=0`、`UIApplication.windows` 为空，Skia 像素与 `CGImage` 全对而屏幕全黑）。程序从 `-sceneDidBecomeActive:` 启动；宿主自己**不** `makeKeyAndVisible`（它会抢 key 并盖住 SDL 的窗）；`SDL_SetMainReady()` 先于 `SDL_Init`；iOS 显式关掉 SDL 的 SIGINT/SIGTERM → `SDL_QUIT` 翻译。
+
+③ **出帧**：`vendor/ios_present.mm` 把 SDL 用 `-initWithFrame:` 建的 `UIWindow` 重挂到 foreground-active `UIWindowScene` 再 `makeKeyAndVisible`，Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents`，每帧泵一次 run loop 让 CoreAnimation 提交（实测 SDL renderer 调用全成功也不上屏）。`vendor/window_glue.cc` 的 18 个 Cocoa 块改走 `ASC_COCOA`（`__APPLE__ && !ASC_IOS`）。
+
+④ **打包**：`--package ipa` 产出 `Payload/<name>.app`（`zip -r -X -y`；`ditto -c -k` 会把扩展属性写成 `Payload` 里的 `._*`）。`--target ios` 的 `--package` 只接受 `raw` / `ipa`（`ipa` 需 `--ios-device`），其余**显式报错**，不再静默忽略。
+
+⑤ 示例 `examples/ios/`（窗口臂探针：舞台尺寸、帧计数、触摸与能力面；套件只做**编译+链接**，iOS 行为靠实测记录）；新钉子组 `test/unit/ios.ts`（**26 条**）。
+
+**钉子要点**：三元组与 SDK 必须按模拟器/真机分叉；入口 shim 决定谁拥有 `main`；窗口臂**不得**出现 `SDL2main`；`ASC_COCOA` 必须**先定义后使用**（本阶段真的踩到：宏在首次 `#if` 之后才定义，macOS 上 objc 头文件被整块吞掉，native 窗口构建全红——已加顺序钉子）；宿主窗口臂分支**不得** `makeKeyAndVisible`；签名 entitlements 取描述文件自己的 AppID 前缀（用 TeamIdentifier 会装成 `0xe8008015`）；`--package` 组合必须报错而不是被忽略。
+
+**验收**：模拟器首帧上屏（白底 + 绿色矩形，颜色正确）、`examples/touch` 7 个事件经真实 SDL 队列派发；真机（iPhone 17 Pro Max / iOS 27.3）`devicectl` 安装 + `--console` 启动，`iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕目视确认；设备版依赖重编到 minos 16.0 后真机窗口 app **0 条 ld 警告**。全量 `node test.ts` —— examples **369/369**、unit **415/415**、exit 0。
+
+**没做 / 已知缺口**：真机像素靠目视（`devicectl` 无截图通道）、真机触摸注入需 XCUITest；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器版依赖仍是 minos 27.3（模拟器构建仍刷 ld 部署目标警告）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；AIR 端到端仍未实测。
+
+**状态**：本地提交待做；**推送需另行批准**。

@@ -46,13 +46,32 @@ extern "C" void* sk_window_native_handle(int);
 // These two headers are plain C (no Cocoa.h, no .mm), so this file stays C++.
 // They are macOS-only: the NSWindow border shim below is compiled out on other
 // platforms (objc_msgSend/SEL do not exist outside Objective-C).
-#if defined(__APPLE__)
+// iOS is __APPLE__ too, but there is no Cocoa there: SDL reports SDL_SYSWM_UIKIT
+// and `SDL_SysWMinfo` has no `.cocoa` member at all, so every NSWindow-shaped
+// block below would not even compile. ASC_COCOA is the predicate those blocks
+// key off; the iOS answers (UIWindow screen scale, zero window borders, no
+// transparent-window layer host) are written out where they matter.
+#if defined(__APPLE__) && !defined(ASC_IOS)
+#define ASC_COCOA 1
+#else
+#define ASC_COCOA 0
+#endif
+
+#if ASC_COCOA
 #include <objc/message.h>
 #include <objc/runtime.h>
 // CGImage/CGDataProvider for the transparent-window present path (see
 // sk_mac_present_layer below). Plain C header, so this file stays C++.
 #include <CoreGraphics/CoreGraphics.h>
 #include <cstdlib>
+#endif
+
+#if defined(ASC_IOS)
+// iOS presents through its own CALayer host (vendor/ios_present.mm): SDL's UIKit
+// driver has no framebuffer path and its renderer does not reach the screen.
+extern "C" void* sk_ios_present_attach(void* uiwindow);
+extern "C" void sk_ios_present_frame(void* host, const void* pixels, int w, int h, int rowBytes);
+extern "C" void sk_ios_present_detach(void* host);
 #endif
 
 extern "C" {
@@ -193,6 +212,20 @@ static int sk_video_init(void) {
   // 2.0.14) do not define the hint name at all.
 #ifdef SDL_HINT_IME_SHOW_UI
   SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+#endif
+  // SDL refuses to initialize unless SDL's own `main` marked itself ready
+  // ("Application didn't initialize properly, did you include SDL_main.h ...").
+  // On iOS the UIKit host owns `main` -- SDL's bootstrap runs SDL_main inside
+  // application:didFinishLaunching, which measured out as a window that never
+  // becomes key and an app that never activates -- so we declare main ready here.
+  SDL_SetMainReady();
+#ifdef ASC_IOS
+  // SDL translates SIGINT/SIGTERM into SDL_QUIT, which on iOS closed the window
+  // whenever the host (or a test harness) delivered a signal -- measured as the
+  // app quitting after a handful of frames. An iOS app is never terminated by a
+  // console signal, so the handlers are off by default here, explicitly, instead
+  // of depending on an environment variable being set from outside.
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 #endif
   return SDL_Init(SDL_INIT_VIDEO);
 }
@@ -505,6 +538,11 @@ struct WinCtx {
   // builds without SDL_metal.h. Always NULL in a D3D build: that backend owns its
   // swapchain (d3d_glue.cc) and needs no handle stored here.
   void* metal_view;
+#if defined(ASC_IOS)
+  // The CALayer host that presents CPU-raster frames on iOS (vendor/ios_present.mm).
+  // NULL until the first frame; SDL's renderer path is not used there.
+  void* ios_host;
+#endif
   void* surface;
   void* pixels;
   int rowBytes;
@@ -530,7 +568,7 @@ struct WinCtx {
   // Both NULL on every other backend and on a non-transparent window.
   void* vib_eff;
   void* vib_host;
-#if defined(__APPLE__)
+#if ASC_COCOA
   // Set once the GPU transparent platform step has run (sk_mac_apply_gpu_transparent).
   // The CPU path guards on vib_host instead; this one owns no extra view, so it needs
   // its own latch to stay idempotent.
@@ -637,7 +675,7 @@ int sk_window_get_stage_full_size(int* w, int* h) {
     sk_refresh_display_size_cache();
     if (we_inited) SDL_Quit();
   }
-#ifdef __APPLE__
+#if ASC_COCOA
   if (g_main >= 0 && g_wins[g_main].used && g_wins[g_main].win != NULL) {
     int disp = SDL_GetWindowDisplayIndex(g_wins[g_main].win);
     if (disp < 0) disp = 0;
@@ -729,7 +767,7 @@ static Uint32 sk_pixfmt_for_surface(void* surface) {
 // The texture is created once and updated in place each frame instead of being
 // created/destroyed per frame — that per-frame churn was the dominant cost at high
 // Stage.frameRate values.
-#if defined(__APPLE__)
+#if ASC_COCOA
 // Defined with the other transparency glue further down (it needs sk_nsrect).
 static void sk_mac_present_layer(WinCtx* c, void* pixels, int w, int h, int rowBytes);
 #endif
@@ -738,8 +776,15 @@ static void sk_mac_present_layer(WinCtx* c, void* pixels, int w, int h, int rowB
 static void sk_win_present_layered(WinCtx* c, void* pixels, int w, int h, int rowBytes);
 #endif
 
+// ASC_TRACE_PRESENT=1 prints the first few presents: whether there is a texture to
+// draw into, what the Skia surface actually holds, and what SDL answered. It exists
+// because a black window on iOS cannot tell "Skia drew nothing" from "SDL put the
+// frame nowhere".
+static int sk_trace_present = -1;
+
 static void present_frame(WinCtx* c, void* pixels, int w, int h, int rowBytes) {
-#if defined(__APPLE__)
+  if (sk_trace_present < 0) sk_trace_present = (getenv("ASC_TRACE_PRESENT") != NULL) ? 1 : 0;
+#if ASC_COCOA
   // A transparent window does not go through SDL's renderer at all: its backing
   // store is opaque, so the frame is handed to a CALayer instead (rationale in
   // sk_mac_ensure_transparent below).
@@ -750,11 +795,40 @@ static void present_frame(WinCtx* c, void* pixels, int w, int h, int rowBytes) {
   // renderer (whose swapchain is opaque, so alpha-0 pixels would show black).
   if (c->transparent) { sk_win_present_layered(c, pixels, w, h, rowBytes); return; }
 #endif
+#if defined(ASC_IOS)
+  {
+    if (c->ios_host == NULL) {
+      SDL_SysWMinfo info;
+      SDL_VERSION(&info.version);
+      if (SDL_GetWindowWMInfo(c->win, &info) && info.subsystem == SDL_SYSWM_UIKIT) {
+        c->ios_host = sk_ios_present_attach((void*)info.info.uikit.window);
+      }
+    }
+    if (sk_trace_present > 0 && sk_trace_present < 4) {
+      sk_trace_present++;
+      fprintf(stderr, "trace-present: ios host=%p w=%d h=%d rowBytes=%d\n", c->ios_host, w, h, rowBytes);
+    }
+    sk_ios_present_frame(c->ios_host, pixels, w, h, rowBytes);
+    return;
+  }
+#endif
   SDL_Renderer* ren = c->ren;
   SDL_Texture* tex = c->tex;
   int transparent = c->transparent;
+  const int trace_now = (sk_trace_present > 0 && sk_trace_present < 4) ? (sk_trace_present++, 1) : 0;
+  if (trace_now) {
+    if (tex == NULL || ren == NULL || pixels == NULL) {
+      fprintf(stderr, "trace-present: NO TARGET (tex=%p ren=%p pixels=%p pixfmt=%u)\n",
+              (void*)tex, (void*)ren, pixels, (unsigned)c->pixfmt);
+    } else {
+      const unsigned char* p = (const unsigned char*)pixels;
+      const unsigned char* q = (w > 30 && h > 30) ? p + 30 * rowBytes + 30 * 4 : p;
+      fprintf(stderr, "trace-present: w=%d h=%d rowBytes=%d pixfmt=%u px0=%02x%02x%02x%02x px30=%02x%02x%02x%02x\n",
+              w, h, rowBytes, (unsigned)c->pixfmt, p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]);
+    }
+  }
   if (tex == NULL) return;
-  SDL_UpdateTexture(tex, NULL, pixels, rowBytes);
+  const int rc_update = SDL_UpdateTexture(tex, NULL, pixels, rowBytes);
   // A transparent window is cleared to alpha 0. SDL's default draw colour is opaque
   // black, so without this every pixel the display list did not paint would come out
   // black instead of letting the desktop through (measured on adl 51.4.1: those
@@ -768,8 +842,11 @@ static void present_frame(WinCtx* c, void* pixels, int w, int h, int rowBytes) {
   // non-uniformly, once the aspect ratio changes). AIR's NO_SCALE keeps content
   // at a fixed size, so the blit must never scale.
   SDL_Rect dst = { 0, 0, w, h };
-  SDL_RenderCopy(ren, tex, NULL, &dst);
+  const int rc_copy = SDL_RenderCopy(ren, tex, NULL, &dst);
   SDL_RenderPresent(ren);
+  if (trace_now) {
+    fprintf(stderr, "trace-present: update=%d copy=%d err=%s\n", rc_update, rc_copy, SDL_GetError());
+  }
 }
 
 // Defined below, together with its rationale (a window whose size SDL is still
@@ -836,7 +913,7 @@ static int do_resize(WinCtx* c) {
 // CGFloat (double) values, and on arm64 objc_msgSend uses the same calling
 // convention as a plain C function for struct arguments and struct returns, so
 // the ordinary ABI casts below are correct.
-#if defined(__APPLE__)
+#if ASC_COCOA
 typedef struct { double x, y, w, h; } sk_nsrect;
 
 static sk_nsrect sk_ns_msg_frame(void* nswin) {
@@ -997,7 +1074,7 @@ static void sk_measure_borders(WinCtx* c, int decorated) {
   c->b_top = c->b_left = c->b_bottom = c->b_right = 0;
   if (!decorated) return;
   int t = 0, l = 0, b = 0, r = 0;
-#if defined(__APPLE__)
+#if ASC_COCOA
   {
     SDL_SysWMinfo info;
     SDL_VERSION(&info.version);
@@ -1054,7 +1131,7 @@ static void sk_measure_borders(WinCtx* c, int decorated) {
 void sk_frame_insets_new_window(int decorated, int* t, int* l, int* b, int* r) {
   *t = *l = *b = *r = 0;
   if (!decorated) return;
-#if defined(__APPLE__)
+#if ASC_COCOA
   *t = 32;
   return;
 #else
@@ -1354,7 +1431,7 @@ static int sk_mod_mask(SDL_Keymod m) {
   if (m & KMOD_ALT) r |= SK_MOD_ALT;
   if (m & KMOD_SHIFT) r |= SK_MOD_SHIFT;
   if (m & KMOD_CAPS) r |= SK_MOD_CAPS;
-#if defined(__APPLE__)
+#if ASC_COCOA
   if (m & KMOD_GUI) r |= SK_MOD_CMD;
 #else
   if (m & KMOD_CTRL) r |= SK_MOD_CMD;
@@ -1809,6 +1886,10 @@ void sk_window_set_text_input_rect(int id, double x, double y, double w, double 
   SDL_SetTextInputRect(&r);
 }
 
+// Apple-wide, NOT ASC_COCOA: this filter is plain C + SDL (no AppKit), and what it
+// enforces -- AS3's KeyboardEvent cannot see sides, so both Shift keys are keyCode
+// 16 -- is a language-level AIR fact, not a macOS one. Excluding iOS would have
+// silently handed iOS two keyDowns where AIR delivers one.
 #if defined(__APPLE__)
 // The AIR keyCode of a modifier scancode, or 0 when the key is not a modifier.
 //
@@ -2067,7 +2148,13 @@ static void sk_run_loop(void) {
       // reached us as motion only -- SDL routes buttons through the window that
       // holds mouse focus, which mouseEntered is what sets.
       if (sk_trace_input < 0) sk_trace_input = (getenv("ASC_TRACE_INPUT") != NULL) ? 1 : 0;
-      if (sk_trace_input) fprintf(stderr, "trace-input: type=%d win=%u\n", (int)e.type, (unsigned)e.window.windowID);
+      if (sk_trace_input) {
+        fprintf(stderr, "trace-input: type=%d win=%u", (int)e.type, (unsigned)e.window.windowID);
+        // The window-event subtype is what says WHY a window event arrived (CLOSE
+        // is the one that ends the app), and type alone cannot tell them apart.
+        if (e.type == SDL_WINDOWEVENT) fprintf(stderr, " ev=%d", (int)e.window.event);
+        fprintf(stderr, "\n");
+      }
       if (e.type == SDL_QUIT) {
         // SDL posts QUIT only once the LAST window is gone, so this is the same
         // condition sk_any_open() tests; retiring everything keeps the two in
@@ -2260,7 +2347,7 @@ static void sk_run_loop(void) {
         case SDL_KEYDOWN:
         case SDL_KEYUP:
 #if defined(__APPLE__)
-          // MODIFIER COALESCING (macOS only).
+          // MODIFIER COALESCING (Apple platforms).
           //
           // AIR dispatches a modifier by KEYCODE, so the two physical sides of
           // one modifier look like the same key to AS3: LSHIFT and RSHIFT are
@@ -2283,7 +2370,10 @@ static void sk_run_loop(void) {
           // carries no repeat flag at all). Holding a modifier produces no
           // repeats on macOS, hence a repeat of the same (keyCode, direction)
           // cannot be real input. Deliberately NOT done on Windows, which does
-          // auto-repeat modifiers: there the repetition is real input. (The
+          // auto-repeat modifiers: there the repetition is real input. iOS keeps
+          // the filter: the trigger above is macOS-specific, but the collapse it
+          // enforces is AIR's, and an external iOS keyboard reports the two sides
+          // as separate scancodes exactly like SDL does here. (The
           // TODO.md row about Shift being dispatched twice was removed in stage
           // 209, when all of this was re-measured on macOS.)
           {
@@ -2488,7 +2578,7 @@ static void sk_win_apply_style(WinCtx* c) {
 
 // The replacement for SDL's -[SDLView isOpaque]. The signature must match BOOL(id, SEL),
 // and ABI-wise BOOL is a signed char on arm64/x86_64.
-#if defined(__APPLE__)
+#if ASC_COCOA
 static signed char sk_view_is_opaque_no(void* self, SEL _cmd) { (void)self; (void)_cmd; return 0; }
 
 // Clear the two opacity flags a view contributes to compositing: the view's own
@@ -2540,7 +2630,7 @@ static void sk_view_clear_opaque(void* view, int on) {
 // 毛玻璃 look, which is what a floating panel wants. That is a deliberate, documented
 // DIVERGENCE from AIR (adl shows the desktop itself), so it is opt-in and off by
 // default; see docs/zh-cn/compile.md.
-#if defined(__APPLE__)
+#if ASC_COCOA
 #define SK_OBJ(o, s) ((void* (*)(void*, SEL))objc_msgSend)((o), sel_registerName(s))
 #define SK_SET_OBJ(o, s, v) ((void (*)(void*, SEL, void*))objc_msgSend)((o), sel_registerName(s), (v))
 #define SK_SET_BOOL(o, s, v) ((void (*)(void*, SEL, signed char))objc_msgSend)((o), sel_registerName(s), (signed char)((v) ? 1 : 0))
@@ -2931,7 +3021,7 @@ static void sk_win_present_layered(WinCtx* c, void* pixels, int w, int h, int ro
 
 static void sk_window_apply_transparent(SDL_Window* win, int on) {
   if (win == NULL) return;
-#if defined(__APPLE__)
+#if ASC_COCOA
   SDL_SysWMinfo info;
   SDL_VERSION(&info.version);
   if (!SDL_GetWindowWMInfo(win, &info)) return;
@@ -3001,7 +3091,7 @@ static void sk_window_apply_transparent(SDL_Window* win, int on) {
 // alpha 0 and reached here, and the screen still showed black).
 static void sk_renderer_apply_transparent(SDL_Renderer* ren, int on) {
   if (ren == NULL) return;
-#if defined(__APPLE__)
+#if ASC_COCOA
   void* layer = SDL_RenderGetMetalLayer(ren);
   if (layer != NULL) {
     ((void (*)(void*, SEL, signed char))objc_msgSend)(layer, sel_registerName("setOpaque:"), (signed char)(on ? 0 : 1));
@@ -3141,6 +3231,19 @@ static int sk_attach_cpu(WinCtx* c) {
   // swapchain is created on the layered window; present_frame routes straight to
   // sk_win_present_layered and do_resize only rebuilds the AS3 surface.
   if (c->transparent) { c->ren = NULL; c->tex = NULL; return 1; }
+#endif
+#if defined(ASC_IOS)
+  // No SDL renderer on iOS: the UIKit driver has no framebuffer path and the
+  // renderer's present was measured to reach no screen (texture upload and
+  // RenderCopy both succeeded while the window stayed black). present_frame
+  // routes to the CALayer host instead.
+  c->ren = NULL;
+  c->tex = NULL;
+  // An iOS app owns the whole screen, and SDL's UIKit driver only puts a
+  // fullscreen window up as the key window: measured, a plain window stayed
+  // `key=0` (visible, unhidden, contents set -- and still nothing on screen).
+  SDL_SetWindowFullscreen(c->win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+  return 1;
 #endif
   // Prefer the hardware renderer (Metal) — the final blit and present are far
   // cheaper there than in SDL_RENDERER_SOFTWARE, which is the real ceiling at
@@ -3316,7 +3419,7 @@ static int sk_attach_metal(WinCtx* c, int id) {
   }
   c->metal_view = view;
   c->is_gpu = 1;
-#if defined(__APPLE__)
+#if ASC_COCOA
   // A transparent GPU window needs the contentView made layer-hosting; the CPU
   // path's equivalent is unreachable from here (see sk_mac_apply_gpu_transparent).
   // NativeWindow-created windows set `transparent` AFTER creation, so
@@ -3703,9 +3806,14 @@ void* sk_window_native_handle(int id) {
 #if defined(_WIN32)
   if (info.subsystem != SDL_SYSWM_WINDOWS) return NULL;
   return (void*)info.info.win.window;
-#elif defined(__APPLE__)
+#elif ASC_COCOA
   if (info.subsystem != SDL_SYSWM_COCOA) return NULL;
   return (void*)info.info.cocoa.window;
+#elif defined(ASC_IOS)
+  // iOS has no NSWindow; the platform window is a UIWindow, which is what a
+  // native-handle consumer on this platform would be handed.
+  if (info.subsystem != SDL_SYSWM_UIKIT) return NULL;
+  return (void*)info.info.uikit.window;
 #else
   (void)info;
   return NULL;
@@ -3990,7 +4098,7 @@ void sk_window_request_exit(void) {
 typedef struct sk_menu_item_t { int kind; const char* label; int enabled; int checked; const char* key; int mods; int submenu; int tag; } sk_menu_item_t;
 typedef struct sk_menu_t { const char* title; int first; int count; } sk_menu_t;
 
-#if defined(__APPLE__)
+#if ASC_COCOA
 static void (*g_menu_cb)(int) = NULL;
 // Context-menu popup state (阶段二百八十九). popUpMenuPositioningItem: runs a nested
 // tracking loop, so the selection is known when the call returns; this is how the
@@ -4493,6 +4601,10 @@ void sk_window_set_auto_exit(int on) { g_auto_exit = on ? 1 : 0; }
 void sk_window_close(int id) {
   WinCtx* c = sk_slot(id);
   if (c != NULL) c->destroy_pending = 1;
+  // A close that came from the AS3 side (NativeWindow.close / System.exit) and
+  // one the window manager asked for look identical afterwards; the trace says
+  // which one happened.
+  if (sk_trace_input > 0) fprintf(stderr, "trace-input: sk_window_close id=%d\n", id);
 }
 
 int sk_window_is_closed(int id) {
@@ -4724,7 +4836,7 @@ void sk_window_set_transparent(int id, int on) {
   // as black with an empty DWM thumbnail.
   if (c->is_gpu) sk_gpu_set_transparent(id, c->transparent);
 #endif
-#if defined(__APPLE__)
+#if ASC_COCOA
   // A GPU window has no SDL_Renderer, so the line above is a no-op there and the
   // hosting step is the whole platform side. Covers NativeWindowInitOptions, where
   // the flag is written after the window (and its Metal view) already exists.

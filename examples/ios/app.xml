@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<application xmlns="http://ns.adobe.com/air/application/51.0">
+  <id>demo.ios</id>
+  <versionNumber>1.0</versionNumber>
+  <filename>ios</filename>
+  <initialWindow>
+    <content>main.swf</content>
+    <title>ios</title>
+    <systemChrome>none</systemChrome>
+    <visible>true</visible>
+    <x>120</x><y>120</y>
+    <width>300</width><height>200</height>
+    <renderMode>cpu</renderMode>
+  </initialWindow>
+</application>
