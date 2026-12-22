@@ -109,8 +109,18 @@ export function applyIosWindowedArm(cfg: BuildConfig, opts: IosOptions): void {
       throw new Error(`${what} not found at ${p}: build the iOS dependency tree first (it lives outside this repo, under build-tools/)`);
     }
   }
+  // The arm OWNS three translation units, but it must not orphan a define that
+  // index.ts already decided on: ASC_HAVE_TEXT is what turns the text seam from
+  // no-ops into real entry points, so a build that wants text needs
+  // vendor/skia_text_glue.cc on the link line. Clobbering cfg.sources dropped it
+  // while the define stayed, and every iOS window app that draws a glyph failed to
+  // link with undefined _sk_textlayout_* (measured: G52 in asaotui/compiler-gaps.md).
+  const textGlue = cfg.sources.find((s) => basename(s) === 'skia_text_glue.cc');
+  const wantsText = textGlue !== undefined
+    || cfg.defines.some((d) => d === 'ASC_HAVE_TEXT' || d.startsWith('ASC_HAVE_TEXT='));
   cfg.sources = [
     join(repoRoot(), 'vendor', 'skia_glue.cc'),
+    ...(wantsText ? [textGlue ?? join(repoRoot(), 'vendor', 'skia_text_glue.cc')] : []),
     join(repoRoot(), 'vendor', 'window_glue.cc'),
     // iOS presents CPU-raster frames through its own CALayer host (SDL's UIKit
     // driver has no framebuffer path and its renderer does not reach the screen).
@@ -141,10 +151,32 @@ export function applyIosWindowedArm(cfg: BuildConfig, opts: IosOptions): void {
     // one undefined symbol when this set is complete).
     'CoreMotion',
   ];
+  dropIosHostOnlyDefines(cfg);
   if (!cfg.defines.includes('ASC_USE_SKIA=1')) cfg.defines.push('ASC_USE_SKIA=1');
 }
 
 const WINDOW_HINT = ' -- a program that needs the window backend must be built with --ios-window';
+
+/**
+ * Defines whose backend has no iOS tree. They must never reach an iOS compile: the
+ * generated C includes the backend's headers under `#if defined(...)`, so a
+ * leftover define fails the BUILD (`fatal error: 'curl/curl.h' file not found`,
+ * measured) and, once the headers happen to be found, the LINK (`_curl_global_init`
+ * undefined). Dropping the define is what lets the runtime take its honest "no
+ * backend" path instead -- as_http_perform reports AS_JOB_ERR_UNSUPPORTED.
+ *
+ * Nothing here is silent: every drop is reported, and a program that really needs
+ * the backend still fails -- at runtime, with the error the seam defines. An iOS
+ * curl tree would have to exist before this define can stay.
+ */
+function dropIosHostOnlyDefines(cfg: BuildConfig): void {
+  const curl = cfg.defines.filter(
+    (d) => d === 'ASC_HAVE_CURL' || d.startsWith('ASC_HAVE_CURL=') || d.startsWith('CURL_STATICLIB'),
+  );
+  if (curl.length === 0) return;
+  cfg.defines = cfg.defines.filter((d) => !curl.includes(d));
+  console.log(`[ios] no iOS curl tree: dropped ${curl.join(', ')} -- flash.net networking reports "no backend" on iOS`);
+}
 
 /**
  * Sanitize the link set for the two NON-windowed iOS shapes (the console shim and
@@ -162,6 +194,9 @@ const WINDOW_HINT = ' -- a program that needs the window backend must be built w
  * that is the loud failure we want, not a silently smaller binary.
  */
 export function applyIosBaseArm(cfg: BuildConfig, opts: IosOptions): void {
+  // Before anything else, and before the early return below: a build with no Skia
+  // still compiles the generated C, so a leftover ASC_HAVE_CURL fails it the same way.
+  dropIosHostOnlyDefines(cfg);
   const dropped: string[] = [];
   let droppedWindow = false;
   const isFile = (s: string, name: string): boolean => basename(s) === name;

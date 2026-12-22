@@ -25536,10 +25536,12 @@ touchweb: events=7 / touchweb: OK
 
 ⑥ **非窗口形态的链接集清洗**（后续提交 `e65f938`）：`applyIosBaseArm` 成对丢弃 `window_glue.cc` / `ios_present.mm` / SDL2 与宿主预编译对象并报明；需要 Skia 时只链 `build-tools/skia-src/out/ios-arm64[-sim]` 里的归档与固定 iOS frameworks，缺失即报错、绝不回退 macOS 归档；`test/unit/ios.ts` 26 → **33 条**。
 
+⑦ **窗口臂的 define / 翻译单元配平**（后续提交）：`applyIosWindowedArm` 不再无脑覆盖 `cfg.sources` —— 构建要文字时保留/补上 `vendor/skia_text_glue.cc`（否则任何画文字的 iOS 窗口 app 挂在 `ld: symbol(s) not found` 的 `_sk_textlayout_*`）；两个 arm 新增 `dropIosHostOnlyDefines`：丢弃并**报明**没有 iOS 树的后端 define（`ASC_HAVE_CURL` / `CURL_STATICLIB` —— 留着会让生成的 C `#include <curl/curl.h>` 并在编译期死）；`test/unit/ios.ts` 33 → **36 条**。实测：画文字且用到 `URLRequest` 的窗口臂 app 构建并运行（模拟器）。
+
 **钉子要点**：三元组与 SDK 必须按模拟器/真机分叉；入口 shim 决定谁拥有 `main`；窗口臂**不得**出现 `SDL2main`；`ASC_COCOA` 必须**先定义后使用**（本阶段真的踩到：宏在首次 `#if` 之后才定义，macOS 上 objc 头文件被整块吞掉，native 窗口构建全红——已加顺序钉子）；宿主窗口臂分支**不得** `makeKeyAndVisible`；签名 entitlements 取描述文件自己的 AppID 前缀（用 TeamIdentifier 会装成 `0xe8008015`）；`--package` 组合必须报错而不是被忽略。
 
 **验收**：模拟器首帧上屏（白底 + 绿色矩形，颜色正确）、`examples/touch` 7 个事件经真实 SDL 队列派发；真机（iPhone 17 Pro Max / iOS 27.3）`devicectl` 安装 + `--console` 启动，`iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕目视确认；设备版依赖重编到 minos 16.0 后真机窗口 app **0 条 ld 警告**。全量 `node test.ts` —— examples **369/369**、unit **415/415**、exit 0。
 
-**没做 / 已知缺口**：真机像素已可截屏（`devicectl device capture screenshot`，实测 1320×2868）、真机触摸已由 XCUITest 实测（3 单点 + 拖拽 + 两指全部到达、primary 闩锁正确；探针与工程在 `temp/ios-touch/`，机器相关不入库）；能力面查询时机**已修**（`vendor/window_glue.cc` 在 `ASC_IOS` 下按平台答 `supportsTouchEvents=true` / `touchscreenType="finger"` —— SDL 的 UIKit 驱动在窗口创建时才注册触摸设备，按设备列表答会让 init 里的能力判断漏掉触摸；真机实测启动瞬间即答对，touch 钉子 63 → 64）；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器与设备版依赖均已压到 minos 16.0（模拟器须用 `-mios-simulator-version-min`，重编陷阱见 `docs/zh-cn/ios.md` §2）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；AIR 端到端仍未实测。
+**没做 / 已知缺口**：真机像素已可截屏（`devicectl device capture screenshot`，实测 1320×2868）、真机触摸已由 XCUITest 实测（3 单点 + 拖拽 + 两指全部到达、primary 闩锁正确；探针与工程在 `temp/ios-touch/`，机器相关不入库）；能力面查询时机**已修**（`vendor/window_glue.cc` 在 `ASC_IOS` 下按平台答 `supportsTouchEvents=true` / `touchscreenType="finger"` —— SDL 的 UIKit 驱动在窗口创建时才注册触摸设备，按设备列表答会让 init 里的能力判断漏掉触摸；真机实测启动瞬间即答对，touch 钉子 63 → 64）；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器与设备版依赖均已压到 minos 16.0（模拟器须用 `-mios-simulator-version-min`，重编陷阱见 `docs/zh-cn/ios.md` §2）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；**新增遗留**：iOS 窗口臂文字引擎不出字（构建与链接已通，模拟器实测无字形；库侧预编译的同一份 `skia_text_glue.cc` 归档结果相同 ⇒ 非本次链接修复引入）；AIR 端到端仍未实测。
 
 **状态**：本地提交已做（iOS Lottie 钉子与真机实测、非窗口形态链接集清洗、真机触摸实测文档）；**推送需另行批准**。

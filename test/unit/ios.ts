@@ -95,6 +95,23 @@ export function checkIos(): string[] {
   ok(/a program that needs the window backend must be built with --ios-window/.test(ios),
     'dropping the window backend must say what to do instead (--ios-window)');
 
+  // ---- a define must never outlive its translation unit ----
+  // Measured: an iOS windowed build of a program that draws text died on
+  // `ld: symbol(s) not found` (_sk_textlayout_*), because applyIosWindowedArm
+  // replaced cfg.sources while index.ts had already pushed
+  // vendor/skia_text_glue.cc AND ASC_HAVE_TEXT. Same class, other direction: a
+  // program that merely NAMES URLRequest made --air-app add ASC_HAVE_CURL, and
+  // iOS has no curl tree, so the generated C asked for <curl/curl.h> and the
+  // build died at compile time.
+  ok(/const textGlue = cfg\.sources\.find\(\(s\) => basename\(s\) === 'skia_text_glue\.cc'\);/.test(ios)
+    && /const wantsText = textGlue !== undefined\s*\n\s*\|\| cfg\.defines\.some\(\(d\) => d === 'ASC_HAVE_TEXT' \|\| d\.startsWith\('ASC_HAVE_TEXT='\)\);/.test(ios)
+    && /\.\.\.\(wantsText \? \[textGlue \?\? join\(repoRoot\(\), 'vendor', 'skia_text_glue\.cc'\)\] : \[\]\),/.test(ios),
+    'the windowed arm must keep vendor/skia_text_glue.cc whenever the build wants text (source or ASC_HAVE_TEXT), or every text-drawing iOS app fails to link');
+  ok(/function dropIosHostOnlyDefines\(cfg: BuildConfig\): void \{[\s\S]{0,500}d\.startsWith\('ASC_HAVE_CURL='\)[\s\S]{0,400}\[ios\] no iOS curl tree: dropped/.test(ios),
+    'a define whose backend has no iOS tree must be dropped AND reported (ASC_HAVE_CURL made the generated C include <curl/curl.h>)');
+  ok(ios.split('dropIosHostOnlyDefines(cfg);').length - 1 === 2,
+    'both iOS arms must sanitize host-only defines: the windowed arm and the non-windowed shapes compile the same generated C');
+
   // ---- SDL bootstrap ----
   ok(/SDL_SetMainReady\(\);\s*\n#ifdef ASC_IOS/.test(glue),
     'SDL_SetMainReady() must precede SDL_Init (our host owns main)');

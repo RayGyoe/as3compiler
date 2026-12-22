@@ -59,6 +59,17 @@ undefined symbols rather than producing a silently smaller binary. Before the fi
 `vendor/skia/lib/macos-arm64` went straight into an iOS link); headless + a Skia manifest now
 builds and runs.
 
+The windowed arm (`applyIosWindowedArm`) owns three translation units (`skia_glue.cc` /
+`window_glue.cc` / `ios_present.mm`), but a define must never outlive its translation unit:
+when the build wants text (the source list already carries `skia_text_glue.cc`, or the defines
+carry `ASC_HAVE_TEXT`) the arm keeps/inserts `vendor/skia_text_glue.cc` -- otherwise every
+text-drawing iOS window app dies on `ld: symbol(s) not found` (`_sk_textlayout_*`). Both arms
+also sanitize defines whose backend has no iOS tree: `ASC_HAVE_CURL` / `CURL_STATICLIB` are
+dropped WITH a note (`[ios] no iOS curl tree: dropped ...`) -- left in place, the generated C
+includes `<curl/curl.h>` and the build dies at compile time; dropped, `flash.net` takes the
+runtime's honest "no backend" path (`as_http_perform` reports `AS_JOB_ERR_UNSUPPORTED`).
+Measured: a windowed app that draws text and names `URLRequest` now builds and runs.
+
 ## 3. Commands
 
 ```bash
@@ -169,6 +180,11 @@ surface on the next frame.
 * **Touch dispatch is hit-tested**: only a point that lands on a display object dispatches
   `TouchEvent` (same rule as AIR), so a probe whose only shape is a moving box dispatches
   nothing for taps outside that box -- that is not a lost event.
+* **Text does not appear in the windowed arm (not yet scoped)**: the build and the link now
+  succeed (see §2), but on the Simulator a `TextField` draws no glyphs at all (dark background,
+  green 24px `_sans`, `text`/`textColor`/`width`/`height` all set, frames still presented); a
+  precompiled archive of the SAME `skia_text_glue.cc` behaves identically, so this is not caused
+  by the link fix -- the iOS text engine (font resolution / ICU) has a gap of its own.
 * **Transparent windows**: iOS has no Cocoa layer-hosting, so a transparent window is
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing

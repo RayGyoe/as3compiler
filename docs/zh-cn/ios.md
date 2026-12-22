@@ -48,6 +48,16 @@ vendored 头。实测与缺口见 [`lottie.md`](lottie.md) §7.1 / §9。
 挂在 `ld: framework 'ApplicationServices' not found`（清单里的 macOS frameworks 与
 `vendor/skia/lib/macos-arm64` 直接进了 iOS 链接）；现在 headless + Skia 清单可构建并运行。
 
+窗口臂（`applyIosWindowedArm`）自己拥有三个翻译单元（`skia_glue.cc` / `window_glue.cc` /
+`ios_present.mm`），但**不许让 define 活得比它的翻译单元久**：构建要文字（源里已有
+`skia_text_glue.cc`，或 defines 里有 `ASC_HAVE_TEXT`）时保留/补上
+`vendor/skia_text_glue.cc`，否则任何画文字的 iOS 窗口 app 都挂在
+`ld: symbol(s) not found`（`_sk_textlayout_*`）。两个 arm 还会清洗**没有 iOS 树的后端
+define**：`ASC_HAVE_CURL` / `CURL_STATICLIB` 被丢弃并**报明**
+（`[ios] no iOS curl tree: dropped …`）——留着它，生成的 C 会 `#include <curl/curl.h>` 并在
+编译期就死；丢掉后 `flash.net` 走运行时的诚实「无后端」路径（`as_http_perform` 报
+`AS_JOB_ERR_UNSUPPORTED`）。实测：画文字且用到 `URLRequest` 的窗口臂 app 现可构建并运行。
+
 ## 3. 命令
 
 ```bash
@@ -141,6 +151,10 @@ Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents
   `<容器>/Documents` 取回）。
 * **触摸派发按命中测试**：只有落在某个显示对象上的触点才派发 `TouchEvent`（与 AIR 同口径），
   探针若只有一块移动的图形，落在图形外的点击**不派发**——这不是丢事件。
+* **窗口臂文字不出字（未立项）**：构建与链接已通（见 §2），但模拟器实测 `TextField` 不出
+  任何字形（深色底 + 绿色 24px `_sans`，`text`/`textColor`/`width`/`height` 都已设好，帧照常
+  上屏）；换用库侧预编译的**同一份** `skia_text_glue.cc` 归档结果相同，所以不是链接修复引入
+  的，而是 iOS 侧文字引擎（字体解析 / ICU）另有缺口。
 * **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
 * AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
 * AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。
