@@ -26,6 +26,16 @@ iOS 模拟器或真机。**iOS 目标只做翻译与装配**：编译、链接�
 找不到就**报错**，绝不回退到宿主机的 macOS 归档。设备版与模拟器版都是 `platform 2` /
 `platform 7` 的不同 ABI，混用会在安装时才失败。
 
+两套归档的部署目标都已压到 **minos 16.0**，与 `src/ios.ts` 的 `-mios-version-min=16.0`
+对齐；否则 ld 会对每个归档成员刷 "built for newer iOS version"。重编时有两个坑：
+
+* **模拟器必须用 `-mios-simulator-version-min=16.0`**。实测在 `arm64-apple-ios-simulator`
+  三元组下传 `-mios-version-min=16.0`，对象会被打成 `platform 2`（真机 ABI），模拟器
+  链接直接失败；设备版才用 `-mios-version-min=16.0`。
+* **ICU 数据块（`icudtl_dat.S`）走 asm 规则**，只吃 `asmflags` 不吃 `cflags`。`args.gn` 里
+  漏掉 `extra_asmflags` 时，它会是 `libicu.a` / `libskunicode.a` 里唯一残留 27.3 的成员
+  （其余成员都已是 16.0，链接也不一定报警 —— 那个成员没被拉进链接时 ld 是静默的）。
+
 ## 3. 命令
 
 ```bash
@@ -100,5 +110,4 @@ Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents
 * **真机像素与触摸**：devicectl 没有截图通道，真机画面靠目视；真机触摸注入需要 XCUITest。
 * **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
 * AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
-* 模拟器版依赖库仍是 minos 27.3（设备版已对齐 16.0），模拟器构建仍会刷 ld 部署目标警告。
 * AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。

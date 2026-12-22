@@ -30,6 +30,19 @@ A missing tree **fails the build**; there is no fallback to the host's macOS arc
 Device and Simulator archives are different ABIs (`platform 2` vs `platform 7`), and
 mixing them only fails at install time.
 
+Both trees are built at **minos 16.0**, matching `-mios-version-min=16.0` in `src/ios.ts`;
+otherwise ld warns about every archive member ("built for newer iOS version"). Two traps
+when rebuilding:
+
+* **The Simulator needs `-mios-simulator-version-min=16.0`.** Measured with clang: passing
+  `-mios-version-min=16.0` on the `arm64-apple-ios-simulator` triple stamps `platform 2`
+  (the device ABI) into the objects and the Simulator link fails outright. Only the device
+  tree uses `-mios-version-min=16.0`.
+* **The ICU data blob (`icudtl_dat.S`) goes through the asm tool**, which takes `asmflags`
+  rather than `cflags`. With `extra_asmflags` missing from `args.gn` it is the single
+  member of `libicu.a` / `libskunicode.a` left at 27.3 — and ld stays silent about it as
+  long as that member is not pulled into the link.
+
 ## 3. Commands
 
 ```bash
@@ -116,7 +129,5 @@ surface on the next frame.
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing
   scale comes from SDL queries.
-* The Simulator dependency archives are still built at minos 27.3 (the device ones are
-  aligned to 16.0), so Simulator builds still emit ld deployment-target warnings.
 * AIR end-to-end is unmeasured (no touchscreen on this machine; `adl` does not dispatch
   `TouchEvent`).
