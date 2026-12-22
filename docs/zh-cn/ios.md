@@ -74,6 +74,20 @@ define**：`ASC_HAVE_CURL` / `CURL_STATICLIB` 被丢弃并**报明**
 `hidden=1 key=0`）——所以 hidden 不 disqualify，key 也不能单独说了算；早期按「跳过 hidden +
 key 优先」挑，实测答成了 `bounds`。
 
+`Screen.contentsScaleFactor`（AIR 50.0）与 `Screen.mode` / `Screen.modes`（AIR 31.0）在 iOS 上按
+AIR 的**移动端**口径答：缩放因子读 UIKit `UIScreen.scale`（实测 iPhone 16 Pro 模拟器 `scale=3`），
+而 `mode` 与 `modes` **同时**为 `null`、给 `mode` 赋值**无效果**且不抛错（实测
+`mode=null modes=null / setter threw=false`）。两个 getter 共用同一个「后端是否支持显示模式」的
+开关——早期版本只在 `modes` 上设闸门，而 SDL 在 iOS 上仍能答出当前显示模式，于是出现
+`mode=402x874` 配 `modes=null` 的**半空对**，AIR 从不产生这种组合，已修。
+`flash.display.ScreenMode` 只由 `mode` / `modes` 产出（AIR 参考里没有公开构造器，`new ScreenMode()`
+会**响亮报错**，不交回一个四个 int 全是猜的对象）；`flash.events.SoftKeyboardEvent`（AIR 2.6）只有
+形状（三个常量 + 五个**全必填**构造参数 + 读写 `relatedObject` / 只读 `triggerType`），
+`InteractiveObject.needsSoftKeyboard` 可读写（默认 `false`）、`requestSoftKeyboard()` 如实答 `false`
+且**不伪造焦点**——本运行时没有任何后端弹虚拟键盘，故**不派发** `SoftKeyboardEvent`；`clone()` 与
+子类 `toString()` 没有实测依据，刻意沿用 `Event`。**本机没有 AIR SDK，这一面的口径全部读自 AIR
+官方参考，未做 `adl` 实测**（`TODO.md` 已登记）。
+
 ## 3. 命令
 
 ```bash

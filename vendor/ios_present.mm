@@ -235,4 +235,13 @@ int ios_safe_area_insets(double* top, double* left, double* bottom, double* righ
   return 1;
 }
 
+// Screen.contentsScaleFactor (AIR 50.0) on iOS: UIKit's points-to-pixels ratio
+// (3.0 on a 3x device, 2.0 on a 2x one). Read on the main thread like every other
+// UIKit query in this file. Answers 0 when there is no screen, and the caller then
+// falls back to 1.0 rather than inventing a ratio.
+double ios_screen_scale(void) {
+  UIScreen *s = [UIScreen mainScreen];
+  return s != nil ? (double)s.scale : 0.0;
+}
+
 }  // extern "C"

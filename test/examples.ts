@@ -389,6 +389,10 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // 窗口后端（ASC_USE_WINDOW + window_glue）才有真查询；纯 C 构建下 bounds 是零桩。
   // 不开窗、只查询后退出，故可进并发池。
   'screen-bounds.as': ['--manifest', join(dir, 'screen-bounds.build.json')],
+  // screen-mode.as（阶段四百八十八·十一）读 Screen.contentsScaleFactor / mode / modes：只有窗口
+  // 后端才有真实的显示模式枚举（纯 C 构建答 null/1.0，示例对两种形态都断言）。同样不开窗、
+  // 只查询后退出，故可进并发池。
+  'screen-mode.as': ['--manifest', join(dir, 'screen-mode.build.json')],
   // 阶段一百二十八：bakecrisp 断言的**是像素**（`BitmapData.draw` 的 `getPixel32` 墨迹包围盒
   // /边框线宽/`pixdiff`），而纯 C 构建没有光栅后端（draw 是空桩 ⇒ 墨迹 0x0），故必须链 Skia。
   // 与 autobake.as 的区别正在此：那个只 trace、不做像素断言，三种构建下都能「过」。

@@ -1888,8 +1888,25 @@ export class SymbolTable {
         // else reproduces all three. Same null / identity / #1034 contract as
         // DisplayObject.accessibilityProperties.
         ['accessibilityImplementation', iof({ kind: 'object', className: 'AccessibilityImplementation' })],
+        // AIR 2.6 needsSoftKeyboard: whether a VIRTUAL keyboard should be raised
+        // when this object takes focus. Default false. AIR does not support the
+        // property on iOS, and no backend here raises a virtual keyboard at all,
+        // so the flag is stored and read back faithfully while requestSoftKeyboard()
+        // answers false -- AIR's documented answer for a client system that does
+        // not support virtual keyboards.
+        ['needsSoftKeyboard', { type: { kind: 'bool' }, init: { kind: 'Bool', value: false }, visibility: 'public', owner: 'InteractiveObject', isStatic: false, isConst: false }],
       ]),
-      methods: new Map(),
+      methods: new Map([
+        // AIR 2.6 requestSoftKeyboard():Boolean -- "A value of true means that the
+        // soft keyboard request was granted; false means that the soft keyboard was
+        // not raised." A keyboard is not raised when a hardware keyboard is
+        // available or the client system does not support virtual keyboards, and
+        // AIR does not support the method on iOS at all; every backend here is one
+        // of those cases, so it answers false and no softKeyboard* event is ever
+        // dispatched. It also does NOT assign focus, which AIR says calling it
+        // does -- registered as a known difference in TODO.md.
+        ['requestSoftKeyboard', { returnType: { kind: 'bool' }, params: [], owner: 'InteractiveObject', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false }],
+      ]),
       staticFields: new Map(),
       staticMethods: new Map(),
       getters: new Map([
@@ -2164,10 +2181,54 @@ export class SymbolTable {
           // visibleBounds, which is exactly what every non-iOS backend returns.
           ['safeArea', scrg({ kind: 'object', className: 'Rectangle' })],
           ['colorDepth', scrg({ kind: 'int' })],
+          // AIR 50.0 contentsScaleFactor: the screen's scale factor (device pixels
+          // per point) -- 2.0 on a Retina display, 1.5 on a 150% Windows desktop.
+          ['contentsScaleFactor', scrg({ kind: 'number' })],
+          // AIR 31.0 mode / modes. On MOBILE both answer null and setting `mode`
+          // has no effect (AIR reference, verbatim); on desktop `mode` is
+          // read/write but can only be SET in full-screen mode -- setting it
+          // anywhere else throws.
+          ['mode', scrg({ kind: 'object', className: 'ScreenMode' })],
+          ['modes', scrg({ kind: 'array' })],
         ]),
         staticGetters: new Map([
           ['mainScreen', scrgstatic({ kind: 'object', className: 'Screen' })],
           ['screens', scrgstatic({ kind: 'array' })],
+        ]),
+        setters: new Map([
+          // AIR 31.0: read-write on desktop. The reference's rule is "You can only
+          // set screen mode in full-screen mode. Setting it on applications not in
+          // full-screen mode throws an exception." and on mobile "trying to set the
+          // property has no effect" -- emit.ts implements exactly those two arms.
+          ['mode', { returnType: { kind: 'void' }, params: [{ name: 'value', type: 'ScreenMode', defaultValue: null, isRest: false }], owner: 'Screen', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: true }],
+        ]),
+        constructor: { params: [] },
+        superClass: 'Object',
+        isFinal: false,
+        implements: [],
+      });
+    }
+    // ---- flash.display.ScreenMode (AIR 31.0) ----
+    // Four read-only int properties and NO constructor section in the AIR
+    // reference -- unlike Screen and InteractiveObject, whose pages explicitly
+    // document that `new` throws. We do not guess what an implicit constructor
+    // would answer: ScreenMode_new throws and says so (emit.ts), and the only
+    // producer is Screen.mode / Screen.modes. Unmeasured on adl: this machine has
+    // no AIR SDK, so every value here is read off the reference, not off adl.
+    {
+      const smg = (ret: CType): MethodInfo => ({ returnType: ret, params: [], owner: 'ScreenMode', visibility: 'public', isStatic: false, isFinal: false, isGetter: true, isSetter: false });
+      this.classMap.set('ScreenMode', {
+        fields: new Map(),
+        methods: new Map(),
+        staticFields: new Map(),
+        staticMethods: new Map(),
+        getters: new Map([
+          ['width', smg({ kind: 'int' })],
+          ['height', smg({ kind: 'int' })],
+          // "The return value is 0 when a display device does not support refresh
+          // rate" -- the glue passes SDL's 0 straight through for exactly that.
+          ['refreshRate', smg({ kind: 'int' })],
+          ['colorDepth', smg({ kind: 'int' })],
         ]),
         setters: new Map(),
         constructor: { params: [] },
@@ -6211,6 +6272,57 @@ export class SymbolTable {
       setters: new Map(),
       constructor: { params: [] },
       superClass: 'Object',
+      isFinal: false,
+      implements: [],
+    });
+    // ===== flash.events.SoftKeyboardEvent (AIR 2.6) -- SHAPE ONLY =====
+    // The AIR 2.6 reference, member by member:
+    //   ctor(type, bubbles, cancelable, relatedObjectVal, triggerTypeVal) -- ALL FIVE
+    //     are required (the reference lists no defaults), unlike TouchEvent /
+    //     GestureEvent whose later parameters all default.
+    //   own read/write: relatedObject:InteractiveObject
+    //   own read-only:  triggerType:String
+    //   consts: SOFT_KEYBOARD_ACTIVATE   = "softKeyboardActivate"   (bubbles, NOT cancelable)
+    //           SOFT_KEYBOARD_ACTIVATING = "softKeyboardActivating" (bubbles, cancelable)
+    //           SOFT_KEYBOARD_DEACTIVATE = "softKeyboardDeactivate" (bubbles, NOT cancelable)
+    // NOT modelled (registered in TODO.md): clone() returning the subclass and
+    // toString()'s own format -- the reference's format string lists an
+    // `activating=` field that is not a public property, and this machine has no
+    // AIR SDK to measure the real output, so inventing one would be a guessed AIR
+    // behaviour. The class inherits Event.clone()/Event.toString(), exactly like
+    // the gesture classes above.
+    // NO dispatch: nothing here raises a virtual keyboard (AIR does not support the
+    // API on iOS; a desktop has a hardware keyboard), so no backend ever creates
+    // one of these -- the same standing TouchEvent had before M1.
+    const skef = (t: CType): FieldInfo => ({ type: t, init: null, visibility: 'public', owner: 'SoftKeyboardEvent', isStatic: false, isConst: false });
+    const skep = (t: CType): FieldInfo => ({ type: t, init: null, visibility: 'private', owner: 'SoftKeyboardEvent', isStatic: false, isConst: false });
+    const skec = (value: string): FieldInfo => ({ type: { kind: 'string' }, init: { kind: 'Str', value }, visibility: 'public', owner: 'SoftKeyboardEvent', isStatic: true, isConst: true });
+    this.classMap.set('SoftKeyboardEvent', {
+      fields: new Map([
+        ['relatedObject', skef({ kind: 'object', className: 'InteractiveObject' })],
+        // triggerType is [read-only], so the value lives in a private slot and only
+        // the getter exposes it -- a public field would accept a write AIR rejects.
+        ['_triggerType', skep({ kind: 'string' })],
+      ]),
+      methods: new Map(),
+      staticFields: new Map([
+        ['SOFT_KEYBOARD_ACTIVATE', skec('softKeyboardActivate')],
+        ['SOFT_KEYBOARD_ACTIVATING', skec('softKeyboardActivating')],
+        ['SOFT_KEYBOARD_DEACTIVATE', skec('softKeyboardDeactivate')],
+      ]),
+      staticMethods: new Map(),
+      getters: new Map([
+        ['triggerType', { returnType: { kind: 'string' }, params: [], owner: 'SoftKeyboardEvent', visibility: 'public', isStatic: false, isFinal: false, isGetter: true, isSetter: false }],
+      ]),
+      setters: new Map(),
+      constructor: { params: [
+        { name: 'type', type: 'String', defaultValue: null, isRest: false },
+        { name: 'bubbles', type: 'Boolean', defaultValue: null, isRest: false },
+        { name: 'cancelable', type: 'Boolean', defaultValue: null, isRest: false },
+        { name: 'relatedObjectVal', type: 'InteractiveObject', defaultValue: null, isRest: false },
+        { name: 'triggerTypeVal', type: 'String', defaultValue: null, isRest: false },
+      ] },
+      superClass: 'Event',
       isFinal: false,
       implements: [],
     });

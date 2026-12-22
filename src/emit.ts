@@ -2114,7 +2114,7 @@ export class Emitter {
   // the subclass happened to put there. emitStructs therefore emits each of these
   // right after the owning base class's own declared fields (阶段一百四十五).
   private hasBaseClassSlots(cls: string): boolean {
-    if (cls === 'Screen' || cls === 'NativeWindow' || cls === 'Matrix3D' || cls === 'SharedObject' || cls === 'ScreenMouseEvent' || cls === 'RegExp') return true;
+    if (cls === 'Screen' || cls === 'ScreenMode' || cls === 'NativeWindow' || cls === 'Matrix3D' || cls === 'SharedObject' || cls === 'ScreenMouseEvent' || cls === 'RegExp') return true;
     return this.trailingSlotLines(cls).length > 0;
   }
 
@@ -2160,6 +2160,16 @@ export class Emitter {
       // Screen.safeArea (AIR 50.0) is a third cached Rectangle for the same reason:
       // AIR hands back the SAME object on every read of one Screen.
       this.line('void* _safe_area;');
+      return;
+    }
+    if (cls === 'ScreenMode') {
+      // ScreenMode's four members are all getters, so the values live in
+      // C-runtime-only slots. Plain ints: no GC pointer is held, so no props-table
+      // entry is needed (unlike Screen's three cached Rectangles).
+      this.line('int _width;');
+      this.line('int _height;');
+      this.line('int _refresh_rate;');
+      this.line('int _color_depth;');
       return;
     }
     if (cls === 'NativeWindow') {
@@ -14489,6 +14499,9 @@ Icon* NativeApplication_get_icon(void* _this) { (void)_this; return (Icon*)as_do
     // initializer in the symbol table cannot express it -- the hand-cursor switch
     // is already armed and only needs buttonMode.
     this.line('o->useHandCursor = true;');
+    // AIR 2.6 needsSoftKeyboard: a real read/write property, so it starts at AIR's
+    // documented default even though no backend here raises a virtual keyboard.
+    this.line('o->needsSoftKeyboard = false;');
     this.indent--;
     this.line('}');
     this.line('InteractiveObject* InteractiveObject_new(void) {');
@@ -14499,6 +14512,12 @@ Icon* NativeApplication_get_icon(void* _this) { (void)_this; return (Icon*)as_do
     this.line('return o;');
     this.indent--;
     this.line('}');
+    // AIR 2.6 requestSoftKeyboard(): false on every backend -- AIR does not raise a
+    // keyboard when a hardware keyboard is available or the client system does not
+    // support virtual keyboards, and it does not support the method on iOS at all.
+    // Focus is NOT assigned (AIR says calling it focuses the instance): registered
+    // as a known difference in TODO.md rather than faked.
+    this.line('bool InteractiveObject_requestSoftKeyboard(void* _this) { (void)_this; return false; }');
     this.line('');
     // DisplayObjectContainer: child list as an as_array of boxed DisplayObject*.
     // addChild/removeChild keep each child's `parent` link in sync.
@@ -16627,6 +16646,12 @@ this.line('AS_bake_pend_n = 0;');
     this.line('double PressAndTapGestureEvent_get_tapStageX(void* _this) { PressAndTapGestureEvent* o = (PressAndTapGestureEvent*)_this; double lx = o->tapLocalX; return lx != lx ? NAN : 0.0; }');
     this.line('double PressAndTapGestureEvent_get_tapStageY(void* _this) { PressAndTapGestureEvent* o = (PressAndTapGestureEvent*)_this; double ly = o->tapLocalY; return ly != ly ? NAN : 0.0; }');
     this.line('void PressAndTapGestureEvent_updateAfterEvent(void* _this) { (void)_this; }');
+    // flash.events.SoftKeyboardEvent (AIR 2.6): shape only -- nothing dispatches
+    // one, because no backend here raises a virtual keyboard (AIR does not support
+    // the API on iOS, and a desktop has a hardware keyboard).
+    this.line('void SoftKeyboardEvent_ctor(SoftKeyboardEvent* o, char* type, bool bubbles, bool cancelable, InteractiveObject* relatedObjectVal, char* triggerTypeVal) { Event_ctor((Event*)o, type, bubbles, cancelable); o->relatedObject = relatedObjectVal; gc_write_barrier((void*)relatedObjectVal); o->_triggerType = triggerTypeVal; gc_write_barrier((void*)triggerTypeVal); }');
+    this.line('SoftKeyboardEvent* SoftKeyboardEvent_new(char* type, bool bubbles, bool cancelable, InteractiveObject* relatedObjectVal, char* triggerTypeVal) { SoftKeyboardEvent* o = (SoftKeyboardEvent*)gc_alloc(GCT_CLASS, sizeof(SoftKeyboardEvent)); o->vtable = &SoftKeyboardEvent_vt; SoftKeyboardEvent_ctor(o, type, bubbles, cancelable, relatedObjectVal, triggerTypeVal); return o; }');
+    this.line('char* SoftKeyboardEvent_get_triggerType(void* _this) { return ((SoftKeyboardEvent*)_this)->_triggerType; }');
     this.line('');
     // flash.events event subclasses (stage 59): TimerEvent/ProgressEvent/ErrorEvent/
     // IOErrorEvent/DataEvent. Pure constant classes + a few fields; each reuses
@@ -28877,6 +28902,19 @@ void FileStream_writeObject(void* _this, as_value v) {
     // object on every read of one Screen (mutating the value from `s.bounds` is
     // visible on the next `s.bounds`), while the Screen wrapper ITSELF is fresh on
     // every access: `Screen.mainScreen === Screen.mainScreen` is false on adl.
+    // ---- flash.display.ScreenMode (AIR 31.0) ----
+    // Only Screen.mode / Screen.modes produce one. The AIR reference has no
+    // constructor section for the class, so user code cannot build one here:
+    // ScreenMode_new throws and says exactly that rather than handing back an
+    // object whose four read-only ints would be invented values.
+    this.line('static ScreenMode* ScreenMode_mk(int w, int h, int refreshRate, int colorDepth) { ScreenMode* o = (ScreenMode*)gc_alloc(GCT_CLASS, sizeof(ScreenMode)); o->vtable = &ScreenMode_vt; o->_width = w; o->_height = h; o->_refresh_rate = refreshRate; o->_color_depth = colorDepth; return o; }');
+    this.line('void ScreenMode_ctor(ScreenMode* o) { (void)o; }');
+    this.line('ScreenMode* ScreenMode_new(void) { as_throw(Error_new((char*)"[as3-aot] ScreenMode has no public constructor: the AIR reference lists none, and only Screen.mode / Screen.modes produce one.", 0)); return NULL; }');
+    this.line('int ScreenMode_get_width(void* _this) { return ((ScreenMode*)_this)->_width; }');
+    this.line('int ScreenMode_get_height(void* _this) { return ((ScreenMode*)_this)->_height; }');
+    this.line('int ScreenMode_get_refreshRate(void* _this) { return ((ScreenMode*)_this)->_refresh_rate; }');
+    this.line('int ScreenMode_get_colorDepth(void* _this) { return ((ScreenMode*)_this)->_color_depth; }');
+    this.line('');
     this.line('static Screen* Screen_mk(int index) {');
     this.indent++;
     this.line('Screen* o = (Screen*)gc_alloc(GCT_CLASS, sizeof(Screen));');
@@ -28947,6 +28985,55 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('Rectangle* Screen_get_visibleBounds(void* _this) { return (Rectangle*)((Screen*)_this)->_visible_bounds; }');
     this.line('Rectangle* Screen_get_safeArea(void* _this) { return (Rectangle*)((Screen*)_this)->_safe_area; }');
     this.line('int Screen_get_colorDepth(void* _this) { (void)_this; return as_screen_color_depth(); }');
+    // AIR 50.0 contentsScaleFactor: device pixels per point on this display.
+    this.line('double Screen_get_contentsScaleFactor(void* _this) { return as_screen_scale(((Screen*)_this)->_display_index); }');
+    // AIR 31.0 mode / modes. A backend with no display modes (mobile, web, or a
+    // build without the window backend) answers null for BOTH -- which is what the
+    // AIR reference documents for mobile -- never an empty array and never a mode
+    // built from invented numbers.
+    this.line('ScreenMode* Screen_get_mode(void* _this) {');
+    this.indent++;
+    this.line('int index = ((Screen*)_this)->_display_index;');
+    // The SAME switch `modes` reads, and for the same reason: AIR answers null for
+    // BOTH on a platform without display modes. Measured on the iOS Simulator: SDL
+    // happily answers a current display mode there, so gating only on the query
+    // left `mode` non-null next to a null `modes` -- an inconsistent pair that AIR
+    // never produces.
+    this.line('if (!as_screen_mode_supported()) return NULL;');
+    this.line('int w = 0, h = 0, rr = 0, cd = 0;');
+    this.line('if (!as_screen_mode_current(index, &w, &h, &rr, &cd)) return NULL;');
+    this.line('return ScreenMode_mk(w, h, rr, cd);');
+    this.indent--;
+    this.line('}');
+    this.line('void Screen_set_mode(void* _this, ScreenMode* value) {');
+    this.indent++;
+    this.line('(void)_this; (void)value;');
+    // Mobile / no display modes: AIR says "trying to set the property has no
+    // effect" -- so this arm is a silent no-op BY DOCUMENTATION, not a fallback.
+    this.line('if (!as_screen_mode_supported()) return;');
+    // Desktop outside full-screen: AIR throws ("You can only set screen mode in
+    // full-screen mode"). The exact AIR error id is unmeasured (no AIR SDK on this
+    // machine), so the message states the rule and carries no invented id.
+    this.line('if (!as_window_is_fullscreen(as_window_main())) { as_throw(Error_new((char*)"[as3-aot] Screen.mode can only be set in full-screen mode (AIR throws otherwise).", 0)); return; }');
+    // In full-screen we cannot switch the display mode. Loud, never a silent no-op.
+    this.line('as_throw(Error_new((char*)"[as3-aot] not implemented by this build: changing the display mode (Screen.mode) is not supported", 0));');
+    this.indent--;
+    this.line('}');
+    this.line('as_array* Screen_get_modes(void* _this) {');
+    this.indent++;
+    this.line('int index = ((Screen*)_this)->_display_index;');
+    this.line('if (!as_screen_mode_supported()) return NULL;');
+    this.line('as_array* a = as_array_new();');
+    this.line('int n = as_screen_mode_count(index);');
+    this.line('for (int j = 0; j < n; j++) {');
+    this.indent++;
+    this.line('int w = 0, h = 0, rr = 0, cd = 0;');
+    this.line('if (as_screen_mode_at(index, j, &w, &h, &rr, &cd)) as_array_push(a, as_v_obj((void*)ScreenMode_mk(w, h, rr, cd)));');
+    this.indent--;
+    this.line('}');
+    this.line('return a;');
+    this.indent--;
+    this.line('}');
     this.line('');
     this.line('static Matrix* Matrix_mk(double a, double b, double c, double d, double tx, double ty) { Matrix* m = (Matrix*)gc_alloc(GCT_CLASS, sizeof(Matrix)); m->vtable = &Matrix_vt; m->a = a; m->b = b; m->c = c; m->d = d; m->tx = tx; m->ty = ty; return m; }');
     this.line('void Matrix_ctor(Matrix* o, double a, double b, double c, double d, double tx, double ty) { o->a = a; o->b = b; o->c = c; o->d = d; o->tx = tx; o->ty = ty; }');

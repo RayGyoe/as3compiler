@@ -88,6 +88,24 @@ stays hidden under our scene host (measured `hidden=1 key=0`) -- so hidden does 
 and key does not decide alone; the first version skipped hidden windows and preferred key, and
 measured as answering `bounds`.
 
+`Screen.contentsScaleFactor` (AIR 50.0) and `Screen.mode` / `Screen.modes` (AIR 31.0) answer iOS's
+**mobile** contract: the scale comes from UIKit's `UIScreen.scale` (measured `scale=3` on an iPhone
+16 Pro Simulator), while `mode` and `modes` are `null` **together** and assigning `mode` has **no
+effect** and does not throw (measured `mode=null modes=null / setter threw=false`). Both getters
+read the SAME "does this backend support display modes" switch -- the first version gated only
+`modes`, and SDL still answers a current display mode on iOS, which produced the half-null pair
+`mode=402x874` next to `modes=null`; AIR never produces that combination, and it is fixed.
+`flash.display.ScreenMode` is only ever produced by `mode` / `modes` (the AIR reference lists no
+public constructor, so `new ScreenMode()` **fails loudly** rather than handing back an object whose
+four ints are guesses); `flash.events.SoftKeyboardEvent` (AIR 2.6) is shape-only (three constants, a
+constructor with five **all-required** parameters, read/write `relatedObject` and read-only
+`triggerType`), `InteractiveObject.needsSoftKeyboard` is read/write (default `false`), and
+`requestSoftKeyboard()` honestly answers `false` and **does not fake focus** -- no backend in this
+runtime raises a virtual keyboard, so **no `SoftKeyboardEvent` is dispatched**; `clone()` and the
+subclass `toString()` have no measured format and deliberately stay inherited from `Event`.
+**This machine has no AIR SDK, so every value in this paragraph was read off the official AIR
+reference and was NOT measured against `adl`** (recorded in `TODO.md`).
+
 ## 3. Commands
 
 ```bash

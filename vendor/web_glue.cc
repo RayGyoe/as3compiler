@@ -510,6 +510,32 @@ int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
   return sk_screen_usable_bounds(i, x, y, w, h);
 }
 
+// Screen.contentsScaleFactor (AIR 50.0): the page's device pixel ratio -- the same
+// authoritative value the high-DPI probe reads above.
+double sk_screen_scale(int i) {
+  (void)i;
+  double dpr = EM_ASM_DOUBLE({
+    return (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio : 1.0;
+  });
+  return dpr > 0.0 ? dpr : 1.0;
+}
+
+// AIR has no browser runtime and a page cannot enumerate display modes, so the
+// Screen getters answer AIR's "not supported" shape (null mode, null modes,
+// setting has no effect) rather than a mode built out of window.screen.
+int sk_screen_mode_supported(void) { return 0; }
+int sk_screen_mode_current(int i, int* w, int* h, int* refreshRate, int* colorDepth) {
+  (void)i;
+  if (w) *w = 0; if (h) *h = 0; if (refreshRate) *refreshRate = 0; if (colorDepth) *colorDepth = 0;
+  return 0;
+}
+int sk_screen_mode_count(int i) { (void)i; return 0; }
+int sk_screen_mode_at(int i, int j, int* w, int* h, int* refreshRate, int* colorDepth) {
+  (void)i; (void)j;
+  if (w) *w = 0; if (h) *h = 0; if (refreshRate) *refreshRate = 0; if (colorDepth) *colorDepth = 0;
+  return 0;
+}
+
 // Mirror the canvas' CSS box into the stage (fill mode only). Idempotent and cheap:
 // an unchanged box is dropped before it can reach the AS3 side, which matters
 // because the browser fires a resize event for changes we caused ourselves

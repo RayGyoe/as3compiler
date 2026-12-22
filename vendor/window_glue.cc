@@ -474,6 +474,85 @@ int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
 #endif
 }
 
+// ---------- Screen.contentsScaleFactor (AIR 50.0) + Screen.mode / modes (AIR 31.0) ----------
+#if ASC_COCOA
+// NSScreen.backingScaleFactor of the screen whose frame contains a point. Defined
+// further down, next to sk_nsrect (the NSScreen frame type it reads).
+static double sk_nsscreen_scale(double cx, double cy);
+#endif
+
+#if defined(ASC_IOS)
+extern double ios_screen_scale(void);
+#endif
+
+double sk_screen_scale(int i) {
+#if defined(ASC_IOS)
+  (void)i;
+  // UIKit's points-to-pixels ratio, read by ios_present.mm (UIScreen.scale).
+  double s = ios_screen_scale();
+  return s > 0.0 ? s : 1.0;
+#elif ASC_COCOA
+  int x = 0, y = 0, w = 0, h = 0;
+  if (!sk_display_bounds(i, &x, &y, &w, &h)) return 1.0;
+  double s = sk_nsscreen_scale((double)x + (double)w / 2.0, (double)y + (double)h / 2.0);
+  return s > 0.0 ? s : 1.0;
+#elif defined(_WIN32)
+  // AIR's Screen space on Windows is PHYSICAL pixels while SDL's display bounds
+  // are DIP, so their ratio IS the scale Windows lays the display out at (1.5 on
+  // a 150% panel) -- the same number GetDpiForMonitor would report.
+  int px = 0, py = 0, pw = 0, ph = 0;
+  int lx = 0, ly = 0, lw = 0, lh = 0;
+  if (!sk_screen_bounds(i, &px, &py, &pw, &ph)) return 1.0;
+  if (!sk_display_bounds(i, &lx, &ly, &lw, &lh) || lw <= 0) return 1.0;
+  double s = (double)pw / (double)lw;
+  return s > 0.0 ? s : 1.0;
+#else
+  (void)i;
+  return 1.0;
+#endif
+}
+
+// AIR 31.0 mode/modes. iOS answers "unsupported": the AIR reference says a mobile
+// platform returns null for BOTH and that setting `mode` has no effect. Every
+// other backend here can ask SDL for real display modes.
+int sk_screen_mode_supported(void) {
+#if defined(ASC_IOS)
+  return 0;
+#else
+  return 1;
+#endif
+}
+
+static int sk_fill_mode(const SDL_DisplayMode* dm, int* w, int* h, int* refreshRate, int* colorDepth) {
+  if (w) *w = dm->w;
+  if (h) *h = dm->h;
+  // AIR: refreshRate "is 0 when a display device does not support refresh rate",
+  // which is exactly what SDL reports when it cannot tell.
+  if (refreshRate) *refreshRate = (int)dm->refresh_rate;
+  if (colorDepth) *colorDepth = SDL_BITSPERPIXEL(dm->format);
+  return 1;
+}
+
+int sk_screen_mode_current(int i, int* w, int* h, int* refreshRate, int* colorDepth) {
+  ensure_video();
+  SDL_DisplayMode dm;
+  if (SDL_GetCurrentDisplayMode(i, &dm) != 0) return 0;
+  return sk_fill_mode(&dm, w, h, refreshRate, colorDepth);
+}
+
+int sk_screen_mode_count(int i) {
+  ensure_video();
+  int n = SDL_GetNumDisplayModes(i);
+  return n > 0 ? n : 0;
+}
+
+int sk_screen_mode_at(int i, int j, int* w, int* h, int* refreshRate, int* colorDepth) {
+  ensure_video();
+  SDL_DisplayMode dm;
+  if (SDL_GetDisplayMode(i, j, &dm) != 0) return 0;
+  return sk_fill_mode(&dm, w, h, refreshRate, colorDepth);
+}
+
 // Query the refresh rate (Hz) of the display a given window occupies. The
 // per-window form (defined in the registry section below) supersedes an earlier
 // single global `g_win`: with several windows open, each one paces its own frame
@@ -961,6 +1040,32 @@ static sk_nsrect sk_ns_msg_frame(void* nswin) {
 static sk_nsrect sk_ns_msg_content_rect(void* nswin, sk_nsrect frame) {
   sk_nsrect (*fn)(void*, SEL, sk_nsrect) = (sk_nsrect (*)(void*, SEL, sk_nsrect))objc_msgSend;
   return fn(nswin, sel_registerName("contentRectForFrameRect:"), frame);
+}
+
+// Screen.contentsScaleFactor (AIR 50.0): NSScreen.backingScaleFactor of the screen
+// whose frame contains a point. SDL reports display bounds in POINTS on macOS and
+// NSScreen frames are points too, so the match is direct. Answers 0 when nothing
+// matches, and the caller then falls back to 1.0 rather than inventing a ratio.
+static double sk_nsscreen_scale(double cx, double cy) {
+  void* cls = objc_getClass("NSScreen");
+  if (cls == NULL) return 0.0;
+  void* (*screens_fn)(void*, SEL) = (void* (*)(void*, SEL))objc_msgSend;
+  void* arr = screens_fn(cls, sel_registerName("screens"));
+  if (arr == NULL) return 0.0;
+  unsigned long (*count_fn)(void*, SEL) = (unsigned long (*)(void*, SEL))objc_msgSend;
+  unsigned long n = count_fn(arr, sel_registerName("count"));
+  void* (*at_fn)(void*, SEL, unsigned long) = (void* (*)(void*, SEL, unsigned long))objc_msgSend;
+  sk_nsrect (*frame_fn)(void*, SEL) = (sk_nsrect (*)(void*, SEL))objc_msgSend;
+  double (*scale_fn)(void*, SEL) = (double (*)(void*, SEL))objc_msgSend;
+  for (unsigned long k = 0; k < n; k++) {
+    void* scr = at_fn(arr, sel_registerName("objectAtIndex:"), k);
+    if (scr == NULL) continue;
+    sk_nsrect f = frame_fn(scr, sel_registerName("frame"));
+    if (cx >= f.x && cx < f.x + f.w && cy >= f.y && cy < f.y + f.h) {
+      return scale_fn(scr, sel_registerName("backingScaleFactor"));
+    }
+  }
+  return 0.0;
 }
 
 // The backing scale the window's backing store is actually drawn at (1.0 on a

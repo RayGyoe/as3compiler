@@ -12923,6 +12923,15 @@ extern int sk_screen_usable_bounds(int i, int* x, int* y, int* w, int* h);
 // display cut-outs (notch / camera / speaker) and curved edges excluded. Same AIR
 // space as the two rectangles above.
 extern int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h);
+// Screen.contentsScaleFactor (AIR 50.0): device pixels per point on a display.
+// Screen.mode / modes (AIR 31.0): the display's current mode and the modes it
+// supports. A backend with no display modes answers "unsupported", which the
+// Screen getters turn into AIR's documented null (mobile) / no-effect set.
+extern double sk_screen_scale(int i);
+extern int sk_screen_mode_supported(void);
+extern int sk_screen_mode_current(int i, int* w, int* h, int* refreshRate, int* colorDepth);
+extern int sk_screen_mode_count(int i);
+extern int sk_screen_mode_at(int i, int j, int* w, int* h, int* refreshRate, int* colorDepth);
 // Chrome insets of a NEW decorated window, in logical points, measured before the
 // initial window's surface is built (the descriptor's <width>/<height> is the frame).
 extern void sk_frame_insets_new_window(int decorated, int* t, int* l, int* b, int* r);
@@ -13631,6 +13640,53 @@ static inline int as_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
     return 0;
 #endif
 }
+// Screen.contentsScaleFactor (AIR 50.0). Without a backend the answer is 1.0 --
+// one device pixel per point, which is what a build with no display reports.
+static inline double as_screen_scale(int i) {
+#ifdef ASC_USE_WINDOW
+    double s = sk_screen_scale(i);
+    return s > 0.0 ? s : 1.0;
+#else
+    (void)i;
+    return 1.0;
+#endif
+}
+// Screen.mode / modes (AIR 31.0). The supported flag is the single switch the
+// Screen getters read: 0 means AIR's mobile answer (mode null, modes null,
+// setting mode has no effect), 1 means the desktop one.
+static inline int as_screen_mode_supported(void) {
+#ifdef ASC_USE_WINDOW
+    return sk_screen_mode_supported();
+#else
+    return 0;
+#endif
+}
+static inline int as_screen_mode_current(int i, int* w, int* h, int* refreshRate, int* colorDepth) {
+#ifdef ASC_USE_WINDOW
+    return sk_screen_mode_current(i, w, h, refreshRate, colorDepth);
+#else
+    (void)i;
+    if (w) *w = 0; if (h) *h = 0; if (refreshRate) *refreshRate = 0; if (colorDepth) *colorDepth = 0;
+    return 0;
+#endif
+}
+static inline int as_screen_mode_count(int i) {
+#ifdef ASC_USE_WINDOW
+    return sk_screen_mode_count(i);
+#else
+    (void)i;
+    return 0;
+#endif
+}
+static inline int as_screen_mode_at(int i, int j, int* w, int* h, int* refreshRate, int* colorDepth) {
+#ifdef ASC_USE_WINDOW
+    return sk_screen_mode_at(i, j, w, h, refreshRate, colorDepth);
+#else
+    (void)i; (void)j;
+    if (w) *w = 0; if (h) *h = 0; if (refreshRate) *refreshRate = 0; if (colorDepth) *colorDepth = 0;
+    return 0;
+#endif
+}
 // Usable rectangle in the window-placement LOGICAL space (SDL points/DIP) — the
 // space as_window_set_bounds is written in. Screen.visibleBounds is AIR-space
 // (physical on Windows) and must NOT feed window geometry directly; resizeToScreen
@@ -13886,6 +13942,11 @@ static inline int as_screen_count(void) { return 1; }
 static inline int as_screen_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_screen_usable_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_screen_safe_area(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
+static inline double as_screen_scale(int i) { (void)i; return 1.0; }
+static inline int as_screen_mode_supported(void) { return 0; }
+static inline int as_screen_mode_current(int i, int* w, int* h, int* refreshRate, int* colorDepth) { (void)i; if (w) *w = 0; if (h) *h = 0; if (refreshRate) *refreshRate = 0; if (colorDepth) *colorDepth = 0; return 0; }
+static inline int as_screen_mode_count(int i) { (void)i; return 0; }
+static inline int as_screen_mode_at(int i, int j, int* w, int* h, int* refreshRate, int* colorDepth) { (void)i; (void)j; if (w) *w = 0; if (h) *h = 0; if (refreshRate) *refreshRate = 0; if (colorDepth) *colorDepth = 0; return 0; }
 static inline int as_display_usable_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_display_resize_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_screen_color_depth(void) { return 32; }
