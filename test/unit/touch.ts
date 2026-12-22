@@ -137,10 +137,12 @@ export function checkTouch(): string[] {
     'maxTouchPoints must ask the OS where an OS answer exists (Windows SM_MAXIMUMTOUCHES)');
   ok(/if \(SDL_GetNumTouchDevices\(\) <= 0\) return 0;\s*static int warned = 0;/.test(glue),
     'where SDL2 cannot measure a maximum the answer must be 0 plus a one-time note, not a guess');
-  ok(/int sk_touch_supports\(void\) \{ return SDL_GetNumTouchDevices\(\) > 0 \? 1 : 0; \}/.test(glue),
-    'supportsTouchEvents must mean "this environment can deliver touch"');
+  ok(/int sk_touch_supports\(void\) \{\s*#if defined\(ASC_IOS\)\s*return 1;\s*#else\s*return SDL_GetNumTouchDevices\(\) > 0 \? 1 : 0;/.test(glue),
+    'supportsTouchEvents must mean "this environment can deliver touch"; iOS answers from the platform, because SDL registers its touch device only once the window exists');
   ok(/if \(SDL_GetTouchDeviceType\(SDL_GetTouchDevice\(i\)\) == SDL_TOUCH_DEVICE_DIRECT\) return "finger";/.test(glue),
     'only a DIRECT device is a touchscreen; a trackpad (INDIRECT_*) must answer "none"');
+  ok(/const char\* sk_touch_type\(void\) \{\s*#if defined\(ASC_IOS\)\s*return "finger";/.test(glue),
+    'iOS must answer touchscreenType "finger" from the platform: the device list is empty until the SDL window exists, so an init-time query used to answer "none" on a touchscreen phone');
 
   // ---- the web arm must define the SAME seam (M1 shipped without it: wasm-ld
   //      reported `undefined symbol: sk_touch_set_cb / sk_touch_inject`) ----

@@ -2101,18 +2101,42 @@ int sk_touch_max_points(void) {
 // Whether this environment can deliver touch input at all: one SDL touch device is
 // enough. (Measured on macOS arm64: SDL_GetNumTouchDevices() == 0, so a Mac answers
 // false -- no Mac has a touchscreen and SDL2 does not expose the trackpad as one.)
-int sk_touch_supports(void) { return SDL_GetNumTouchDevices() > 0 ? 1 : 0; }
+//
+// iOS answers from the PLATFORM, not from SDL's device list: SDL's UIKit driver
+// registers its direct touch device from SDL_uikitview's init, which runs when the
+// SDL window is created -- AFTER the program has started. Answering from the device
+// list therefore told a program that read the capability face in its init "no touch"
+// on a touchscreen phone (measured on an iPhone 17 Pro Max: false / "none" at start,
+// true / "finger" from frame 5). An iOS window app always presents to a touchscreen,
+// and SDL registers the device on the first touch anyway (SDL_AddTouch in
+// -touchesBegan:), so the platform answer is the one that holds for the whole run.
+// This translation unit is compiled into the iOS WINDOW arm only -- the non-window
+// shapes drop window_glue.cc altogether (applyIosBaseArm) -- so a headless build
+// still answers "no touch", which for it is the truth.
+int sk_touch_supports(void) {
+#if defined(ASC_IOS)
+  return 1;
+#else
+  return SDL_GetNumTouchDevices() > 0 ? 1 : 0;
+#endif
+}
 
 // Capabilities.touchscreenType. Only a DIRECT device (a touch screen with
 // window-relative coordinates) is a touchscreen; SDL_TOUCH_DEVICE_INDIRECT_* is a
 // trackpad and answers "none". SDL2 carries no stylus/eraser information, so
-// AIR's "stylus" is never reported -- answering it would be a guess.
+// AIR's "stylus" is never reported -- answering it would be a guess. iOS answers
+// "finger" from the platform for the reason given above; SDL2 cannot tell a stylus
+// from a finger there either, so "stylus" stays unreported.
 const char* sk_touch_type(void) {
+#if defined(ASC_IOS)
+  return "finger";
+#else
   int n = SDL_GetNumTouchDevices();
   for (int i = 0; i < n; i++) {
     if (SDL_GetTouchDeviceType(SDL_GetTouchDevice(i)) == SDL_TOUCH_DEVICE_DIRECT) return "finger";
   }
   return "none";
+#endif
 }
 
 static void sk_run_loop(void) {

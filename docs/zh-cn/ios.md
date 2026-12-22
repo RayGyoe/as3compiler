@@ -127,12 +127,14 @@ Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents
   * 两指点击：两个 finger id，**先落下者 `isPrimaryTouchPoint=true`、后落下者 `false`**，
     抬起时各自归位；
   * `pressure` 恒 0（`SDL_TouchFingerEvent` 不带压力）。
+* 能力面（真机）：`vendor/window_glue.cc` 在 `ASC_IOS` 下**按平台答**
+  `supportsTouchEvents = true` / `touchscreenType = "finger"` —— SDL 的 UIKit 驱动在窗口
+  创建时才注册触摸设备，按设备列表答会让 init 里的能力判断漏掉触摸（修复前真机启动瞬间答
+  `false` / `"none"`、第 5 帧起才答对；修复后启动瞬间即答对）。`maxTouchPoints` 仍如实答
+  `0`；无窗口形态不含 `window_glue.cc`，仍答「无触摸」。
 
 ## 8. 已知缺口
 
-* **能力面查询时机（遗留）**：程序启动瞬间 SDL 窗口尚未创建，`Multitouch.supportsTouchEvents`
-  答 `false`、`Capabilities.touchscreenType` 答 `"none"`；窗口建好后（第 5 帧实测）才答
-  `true` / `"finger"`。在 init 里按能力面分支的程序会漏掉触摸 —— AIR 按硬件答，这是缺口。
 * **XCUITest 必须自己 `launch()`**：对 `devicectl device process launch` 已起的进程用
   `activate()`，XCTest 取不到无障碍主窗口（`Error getting main window kAXErrorServerNotFound`）；
   由 runner `launch()` 之后才可驱动（代价是 `--console` 流随旧进程结束，证据改从

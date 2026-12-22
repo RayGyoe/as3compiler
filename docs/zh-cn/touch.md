@@ -81,10 +81,10 @@ SDL_FINGERDOWN / SDL_FINGERMOTION / SDL_FINGERUP          （vendor/window_glue.
 |---|---|---|
 | `Multitouch.inputMode` 默认值 | AIR 文档写的是 `gesture`（不是 `none`） | `default=gesture` |
 | `maxTouchPoints` | `int`；Windows 取 `SM_MAXIMUMTOUCHES`、浏览器取 `navigator.maxTouchPoints`、**SDL2 量不出硬件上限时答 `0` 并一次性报明**（绝不猜数） | `0` |
-| `supportsTouchEvents` | 环境能否送出触摸（有触摸设备即 `true`） | `false` |
+| `supportsTouchEvents` | 环境能否送出触摸（有触摸设备即 `true`）；**iOS 窗口臂按平台答 `true`**（SDL 的 UIKit 驱动在窗口创建时才注册触摸设备，按设备列表答会让 init 里的能力判断漏掉触摸；真机实测启动瞬间即答 `true`） | `false` |
 | `supportsGestureEvents` | 恒 `false`（AIR 文档说 macOS 恒 `true` ⇒ **刻意的已登记差异**：能力标志报 `true` 会把 `if` 变成静默空操作） | `false` |
 | `supportedGestures` | 无手势环境按 AIR 文档答 `null` | `null` |
-| `Capabilities.touchscreenType` | 只有 `SDL_TOUCH_DEVICE_DIRECT` 答 `"finger"`，轨迹板（`INDIRECT_*`）答 `"none"`；SDL2 区分不了笔与指，**永不报 `"stylus"`** | `"none"` |
+| `Capabilities.touchscreenType` | 只有 `SDL_TOUCH_DEVICE_DIRECT` 答 `"finger"`，轨迹板（`INDIRECT_*`）答 `"none"`；SDL2 区分不了笔与指，**永不报 `"stylus"`**；**iOS 窗口臂按平台答 `"finger"`**（同上） | `"none"` |
 | `new Multitouch()` | 类不可实例化 ⇒ 抛 `Error #2012` | 抛 `#2012` |
 | `Multitouch.mapTouchToMouse` | **刻意缺席**：映射未实现前不提供该属性 —— 报一个兑现不了的标志比不报更糟 | 不存在 |
 | `flash.events.TouchEventIntent` | `ERASER="eraser"` / `PEN="pen"` / `UNKNOWN="unknown"`（`final` 常量类） | — |

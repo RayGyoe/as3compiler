@@ -88,10 +88,10 @@ An application must set `Multitouch.inputMode = MultitouchInputMode.TOUCH_POINT`
 |---|---|---|
 | `Multitouch.inputMode` default | AIR documents `gesture` (not `none`) | `default=gesture` |
 | `maxTouchPoints` | `int`; `SM_MAXIMUMTOUCHES` on Windows, `navigator.maxTouchPoints` in a browser, and **`0` plus a one-time note when SDL2 cannot measure a hardware maximum** (never a guessed number) | `0` |
-| `supportsTouchEvents` | whether the environment can deliver touch (true when a touch device exists) | `false` |
+| `supportsTouchEvents` | whether the environment can deliver touch (true when a touch device exists); **the iOS window arm answers `true` from the platform** (SDL's UIKit driver registers its touch device only when the window is created, so a device-list answer made an init-time capability check miss touch; measured on device: `true` from program start) | `false` |
 | `supportsGestureEvents` | always `false` (AIR documents `true` on macOS ⇒ a **deliberate, registered difference**: a capability flag reporting `true` turns `if` into a silent no-op) | `false` |
 | `supportedGestures` | `null`, AIR's documented value for an environment with no gestures | `null` |
-| `Capabilities.touchscreenType` | only `SDL_TOUCH_DEVICE_DIRECT` answers `"finger"`; trackpads (`INDIRECT_*`) answer `"none"`; SDL2 cannot tell pen from finger, so `"stylus"` is **never** reported | `"none"` |
+| `Capabilities.touchscreenType` | only `SDL_TOUCH_DEVICE_DIRECT` answers `"finger"`; trackpads (`INDIRECT_*`) answer `"none"`; SDL2 cannot tell pen from finger, so `"stylus"` is **never** reported; **the iOS window arm answers `"finger"` from the platform** (same reason) | `"none"` |
 | `new Multitouch()` | the class is not instantiable ⇒ throws `Error #2012` | throws `#2012` |
 | `Multitouch.mapTouchToMouse` | **deliberately absent**: the property is not provided until the mapping exists — a flag that cannot be honoured is worse than no flag | does not exist |
 | `flash.events.TouchEventIntent` | `ERASER="eraser"` / `PEN="pen"` / `UNKNOWN="unknown"` (`final` constant class) | — |

@@ -151,14 +151,16 @@ surface on the next frame.
   * two-finger tap: two finger ids, the one that lands first reports
     `isPrimaryTouchPoint=true` and the second `false`, and each end reports its own;
   * `pressure` is always 0 (`SDL_TouchFingerEvent` carries none).
+* Capability face (device): under `ASC_IOS`, `vendor/window_glue.cc` answers
+  `supportsTouchEvents = true` / `touchscreenType = "finger"` **from the platform** --
+  SDL's UIKit driver registers its touch device only when the window is created, so a
+  device-list answer made an init-time capability check miss touch (before the fix the
+  device answered `false` / `"none"` at start and only became correct from frame 5; after
+  it, the answer is right from program start). `maxTouchPoints` still truthfully answers
+  `0`; the non-window shapes do not contain `window_glue.cc` and still answer "no touch".
 
 ## 8. Known gaps
 
-* **Capability query timing (outstanding)**: at program start the SDL window does not exist
-  yet, so `Multitouch.supportsTouchEvents` answers `false` and `Capabilities.touchscreenType`
-  answers `"none"`; once the window exists (measured at frame 5) they answer `true` /
-  `"finger"`. A program that branches on the capability face in its init therefore misses
-  touch -- AIR answers from the hardware, so this is a gap of ours.
 * **XCUITest has to `launch()` the app itself**: `activate()` on a process started by
   `devicectl device process launch` cannot find the accessibility main window
   (`Error getting main window kAXErrorServerNotFound`); only a runner `launch()` can drive
