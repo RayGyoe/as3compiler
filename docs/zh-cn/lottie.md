@@ -336,7 +336,9 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
   （`build-tools/skia-src`），`modules/skottie/**` 直接可达，**不需要** macOS/web 那 6 个
   vendored 头。实测：模拟器与真机窗口臂均 `RESULT passed=36 failed=0`、exit 0（真机为
   iPhone 17 Pro Max / iOS 27.3）；文字层两端都是 `count=263 bbox=60,139,83,99`，与 macOS
-  CoreText **逐字相同**（iOS 同为 CoreText + Arial，±6 容差带无需放宽）。
+  CoreText **逐字相同**（iOS 同为 CoreText + Arial，±6 容差带无需放宽）。无窗口形态同样可用：
+  `--ios-headless` 配这份清单在模拟器上跑出同样的 36/36（链接集由 `applyIosBaseArm` 清洗，
+  只链 iOS Skia 树）。
 
 ### 7.2 web 的字体前提
 
@@ -393,7 +395,6 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `kDisableTopLevelClipping` | **不开**，与上游默认一致 |
 | 跨线程回调 | 不适用（无回调面） |
 | Windows 实机 | **未实机**：代码两端同构、web 已浏览器验收，Windows native 待 CI/实机 |
-| iOS 无窗口 + native 清单 | **失败**（既有缺口，与 Lottie 无关）：`--ios-headless` 不重写链接集，沿用清单里的 macOS frameworks ⇒ `ld: framework 'ApplicationServices' not found`；窗口臂由 `applyIosWindowedArm` 整体重写，不受影响 |
 
 ---
 

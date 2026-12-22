@@ -370,7 +370,9 @@ Prerequisite: `font-urls` pointing at an injectable TTF (§7.2).
   macOS/web builds need are **not** required here. Measured: both the Simulator and the device window
   arm report `RESULT passed=36 failed=0` with exit 0 (device: iPhone 17 Pro Max / iOS 27.3), and the
   text layer's `count=263 bbox=60,139,83,99` is **byte-identical** to macOS CoreText on both (iOS is
-  CoreText + Arial too, so the ±6 band needs no widening).
+  CoreText + Arial too, so the ±6 band needs no widening). The headless shape works as well:
+  `--ios-headless` with this manifest reports the same 36/36 on the Simulator (`applyIosBaseArm`
+  sanitizes the link set down to the iOS Skia tree).
 
 ### 7.2 The web font prerequisite
 
@@ -430,7 +432,6 @@ prose and the pins would both tell the user that a now-valid name is rejected.
 | `kDisableTopLevelClipping` | **not set**, matching upstream's default |
 | Cross-thread callbacks | not applicable (no callback surface) |
 | Windows real hardware | **not verified on hardware**: the code is isomorphic on both ends and web was verified in a browser; Windows native awaits CI/hardware |
-| iOS headless + a native manifest | **fails** (a pre-existing gap, unrelated to Lottie): `--ios-headless` does not rewrite the link set, so the manifest's macOS frameworks are used ⇒ `ld: framework 'ApplicationServices' not found`; the window arm rewrites everything through `applyIosWindowedArm` and is unaffected |
 
 ---
 

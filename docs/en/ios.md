@@ -49,6 +49,16 @@ window arm enumerates the `.a` files in the out directory, so `libskottie.a` / `
 Skia source tree, so `modules/skottie/**` resolves directly and the 6 vendored headers the
 macOS/web builds need are not required. Measurements and gaps: [`lottie.md`](lottie.md) §7.1 / §9.
 
+The two non-windowed shapes (`--ios-headless` and the default UIKit text host) get their link
+set sanitized by `applyIosBaseArm`: only the iOS Skia tree is linked, and only when the config
+actually asks for Skia; the window backend (`window_glue.cc` / `SDL2`) and prebuilt objects are
+dropped WITH a note. A program that really needed something dropped still fails at link with
+undefined symbols rather than producing a silently smaller binary. Before the fix,
+`--manifest examples/lottie.build.json --target ios --ios-headless` died on
+`ld: framework 'ApplicationServices' not found` (the manifest's macOS frameworks and
+`vendor/skia/lib/macos-arm64` went straight into an iOS link); headless + a Skia manifest now
+builds and runs.
+
 ## 3. Commands
 
 ```bash
@@ -135,9 +145,5 @@ surface on the next frame.
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing
   scale comes from SDL queries.
-* **Headless + a native manifest**: `--ios-headless` does not rewrite the link set, so the
-  manifest's macOS frameworks are used and a native `--manifest` dies on
-  `ld: framework 'ApplicationServices' not found`; the window arm (`--ios-window`) rewrites
-  everything through `applyIosWindowedArm` and is unaffected.
 * AIR end-to-end is unmeasured (no touchscreen on this machine; `adl` does not dispatch
   `TouchEvent`).

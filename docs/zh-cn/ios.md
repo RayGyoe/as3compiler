@@ -41,6 +41,13 @@ iOS 模拟器或真机。**iOS 目标只做翻译与装配**：编译、链接�
 iOS 的 include 根是 Skia 源码树，`modules/skottie/**` 直接可达，不需要 macOS/web 那 6 个
 vendored 头。实测与缺口见 [`lottie.md`](lottie.md) §7.1 / §9。
 
+非窗口形态（`--ios-headless` 与默认 UIKit 文本宿主）的链接集由 `applyIosBaseArm` 统一清洗：
+只链 iOS Skia 树，且仅当配置真的要 Skia；窗口后端（`window_glue.cc` / `SDL2`）与预编译对象
+一律丢弃并**报明**。丢弃后若程序确实需要，会在链接期以未定义符号响亮失败，而不是产出一个
+静默变小的二进制。修好前 `--manifest examples/lottie.build.json --target ios --ios-headless`
+挂在 `ld: framework 'ApplicationServices' not found`（清单里的 macOS frameworks 与
+`vendor/skia/lib/macos-arm64` 直接进了 iOS 链接）；现在 headless + Skia 清单可构建并运行。
+
 ## 3. 命令
 
 ```bash
@@ -115,7 +122,4 @@ Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents
 * **真机像素与触摸**：devicectl 没有截图通道，真机画面靠目视；真机触摸注入需要 XCUITest。
 * **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
 * AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
-* **无窗口 + native 清单**：`--ios-headless` 不重写链接集，沿用清单里的 macOS frameworks，
-  带 `--manifest` 的 native 清单会挂在 `ld: framework 'ApplicationServices' not found`；
-  窗口臂（`--ios-window`）由 `applyIosWindowedArm` 整体重写，不受影响。
 * AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。

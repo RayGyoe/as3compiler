@@ -25538,6 +25538,6 @@ touchweb: events=7 / touchweb: OK
 
 **验收**：模拟器首帧上屏（白底 + 绿色矩形，颜色正确）、`examples/touch` 7 个事件经真实 SDL 队列派发；真机（iPhone 17 Pro Max / iOS 27.3）`devicectl` 安装 + `--console` 启动，`iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕目视确认；设备版依赖重编到 minos 16.0 后真机窗口 app **0 条 ld 警告**。全量 `node test.ts` —— examples **369/369**、unit **415/415**、exit 0。
 
-**没做 / 已知缺口**：真机像素靠目视（`devicectl` 无截图通道）、真机触摸注入需 XCUITest；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器与设备版依赖均已压到 minos 16.0（模拟器须用 `-mios-simulator-version-min`，重编陷阱见 `docs/zh-cn/ios.md` §2）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；`--ios-headless` 不重写链接集，带 native 清单会挂在 `ApplicationServices not found`（窗口臂不受影响）；AIR 端到端仍未实测。
+**没做 / 已知缺口**：真机像素靠目视（`devicectl` 无截图通道）、真机触摸注入需 XCUITest；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器与设备版依赖均已压到 minos 16.0（模拟器须用 `-mios-simulator-version-min`，重编陷阱见 `docs/zh-cn/ios.md` §2）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；AIR 端到端仍未实测。
 
 **状态**：本地提交待做；**推送需另行批准**。

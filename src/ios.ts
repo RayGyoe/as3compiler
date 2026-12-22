@@ -9,10 +9,11 @@
 // different platform triple, a different sysroot and a different framework set,
 // so it gets its own small module rather than another branch in that function.
 //
-// What this module deliberately does NOT do yet: link the window backend (SDL2 +
-// Skia) or the GPU path. The minimal closed loop is a headless program whose
-// trace output is read back through `simctl launch --console`; the windowed arm
-// needs the Cocoa blocks in `vendor/window_glue.cc` guarded for iOS first.
+// Three shapes: the console shim (`--ios-headless`, output asserted through
+// `simctl`/`devicectl --console`), the UIKit text host (default) and the windowed
+// arm (`--ios-window`, SDL2 + Skia CPU raster presented through a CALayer host).
+// The two non-windowed shapes get their link set sanitized by `applyIosBaseArm`,
+// so a desktop manifest can never leak macOS frameworks into an iOS link.
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -42,8 +43,9 @@ export interface IosOptions {
    */
   headless?: boolean;
   /**
-   * true = link the window backend (SDL2 + Skia, CPU raster) and hand the app
-   * bootstrap to SDL's own UIKit `main`. Mutually exclusive with `headless`.
+   * true = link the window backend (SDL2 + Skia, CPU raster) and present frames
+   * through `vendor/ios_present.mm`; the bootstrap stays our own scene host (SDL's
+   * UIKit `main` never activates the app). Mutually exclusive with `headless`.
    */
   window?: boolean;
 }
@@ -140,6 +142,95 @@ export function applyIosWindowedArm(cfg: BuildConfig, opts: IosOptions): void {
     'CoreMotion',
   ];
   if (!cfg.defines.includes('ASC_USE_SKIA=1')) cfg.defines.push('ASC_USE_SKIA=1');
+}
+
+const WINDOW_HINT = ' -- a program that needs the window backend must be built with --ios-window';
+
+/**
+ * Sanitize the link set for the two NON-windowed iOS shapes (the console shim and
+ * the UIKit text host). Neither has a window backend, and neither may inherit a
+ * desktop-shaped link set: `--manifest examples/lottie.build.json --target ios
+ * --ios-headless` used to die on `ld: framework 'ApplicationServices' not found`,
+ * because the manifest's macOS frameworks and `vendor/skia/lib/macos-arm64` went
+ * straight into an iOS link.
+ *
+ * What such a build may link is exactly one library surface: the iOS Skia tree
+ * (CPU raster), and only when the config actually asks for Skia. Everything the
+ * config asked for that cannot exist on iOS is dropped WITH a note -- never
+ * silently, and never by substituting the host's macOS archives. A program that
+ * really needed a dropped library still fails, at link, with undefined symbols:
+ * that is the loud failure we want, not a silently smaller binary.
+ */
+export function applyIosBaseArm(cfg: BuildConfig, opts: IosOptions): void {
+  const dropped: string[] = [];
+  let droppedWindow = false;
+  const isFile = (s: string, name: string): boolean => basename(s) === name;
+
+  // A console/text build runs no UIApplication, so SDL can never create a window:
+  // the window glue and SDL2 go together or not at all.
+  const windowSources = cfg.sources.filter((s) => isFile(s, 'window_glue.cc') || isFile(s, 'ios_present.mm'));
+  const sdlLibs = cfg.linkLibs.filter((l) => l === 'SDL2' || l === 'SDL2main');
+  if (windowSources.length > 0 || sdlLibs.length > 0) {
+    droppedWindow = true;
+    dropped.push(...windowSources.map((s) => basename(s)), ...sdlLibs.map((l) => `-l${l}`));
+    cfg.sources = cfg.sources.filter((s) => !windowSources.includes(s));
+    cfg.linkLibs = cfg.linkLibs.filter((l) => !sdlLibs.includes(l));
+  }
+  // Prebuilt objects are host-specific: an iOS link cannot consume a macOS .o.
+  if (cfg.objects.length > 0) {
+    dropped.push(...cfg.objects.map((o) => basename(o)));
+    cfg.objects = [];
+  }
+
+  const wantsSkia = cfg.sources.some((s) => isFile(s, 'skia_glue.cc'))
+    || cfg.defines.includes('ASC_USE_SKIA=1')
+    || cfg.linkLibs.some((l) => l === 'skia' || l === 'skparagraph' || l === 'skunicode' || l === 'skottie');
+  if (!wantsSkia) {
+    dropped.push(...cfg.linkLibs.map((l) => `-l${l}`), ...cfg.linkPaths.map((p) => `-L ${p}`),
+      ...cfg.frameworks.map((f) => `-framework ${f}`));
+    cfg.linkLibs = [];
+    cfg.linkPaths = [];
+    cfg.frameworks = [];
+    if (dropped.length > 0) {
+      console.log(`[ios] this shape links no host libraries; dropped ${dropped.join(', ')}${droppedWindow ? WINDOW_HINT : ''}`);
+    }
+    return;
+  }
+
+  const bt = resolve(repoRoot(), '..', 'build-tools');
+  const skiaOut = join(bt, 'skia-src', 'out', opts.device ? 'ios-arm64' : 'ios-arm64-sim');
+  if (!existsSync(skiaOut)) {
+    throw new Error(`Skia iOS output not found at ${skiaOut}: build the iOS dependency tree first (it lives outside this repo, under build-tools/)`);
+  }
+  const stems = readdirSync(skiaOut)
+    .filter((f) => f.endsWith('.a'))
+    .map((f) => f.replace(/^lib/, '').replace(/\.a$/, ''));
+  // Skia's Apple paths: CoreText for the font manager, ImageIO for the codecs, and
+  // Metal/MetalKit because the glue can reach the Ganesh Metal backend even when the
+  // frame is CPU-raster. Nothing SDL-shaped: there is no window here.
+  const iosFrameworks = ['CoreGraphics', 'CoreText', 'ImageIO', 'Metal', 'MetalKit'];
+  // Report only what really stops reaching the link: buildIosSteps re-adds the
+  // system libs (m/z/iconv) and CoreFoundation/Foundation, and the frameworks the
+  // iOS set above still provides are not "dropped" in any sense a reader cares about.
+  const keptFrameworks = new Set([...iosFrameworks, 'CoreFoundation', 'Foundation']);
+  const sysLibs = ['m', 'z', 'iconv'];
+  dropped.push(
+    ...cfg.linkLibs.filter((l) => !stems.includes(l) && !sysLibs.includes(l)).map((l) => `-l${l}`),
+    ...cfg.linkPaths.map((p) => `-L ${p}`),
+    ...cfg.frameworks.filter((f) => !keptFrameworks.has(f)).map((f) => `-framework ${f}`),
+    ...cfg.includePaths.map((p) => `-I ${p}`),
+  );
+  if (!cfg.sources.some((s) => isFile(s, 'skia_glue.cc'))) {
+    cfg.sources = [...cfg.sources, join(repoRoot(), 'vendor', 'skia_glue.cc')];
+  }
+  cfg.includePaths = [join(bt, 'skia-src'), join(repoRoot(), 'vendor')];
+  cfg.linkPaths = [skiaOut];
+  cfg.linkLibs = stems;
+  cfg.frameworks = iosFrameworks;
+  if (!cfg.defines.includes('ASC_USE_SKIA=1')) cfg.defines.push('ASC_USE_SKIA=1');
+  if (dropped.length > 0) {
+    console.log(`[ios] linking the iOS Skia tree at ${skiaOut}; dropped ${dropped.join(', ')}${droppedWindow ? WINDOW_HINT : ''}`);
+  }
 }
 
 /** Compile (+ link) steps for the iOS target, mirroring the native step list. */

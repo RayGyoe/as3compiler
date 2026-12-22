@@ -73,6 +73,28 @@ export function checkIos(): string[] {
   ok(/throw new Error\(`\$\{what\} not found at \$\{p\}: build the iOS dependency tree first/.test(ios),
     'a missing dependency tree must fail loudly, never fall back to the host archives');
 
+  // ---- the non-windowed shapes must not inherit a desktop link set ----
+  // Measured: `--manifest examples/lottie.build.json --target ios --ios-headless` died on
+  // `ld: framework 'ApplicationServices' not found`, because the manifest's macOS
+  // frameworks and `vendor/skia/lib/macos-arm64` went straight into an iOS link.
+  ok(/else applyIosBaseArm\(cfg, iosOpts\);/.test(index),
+    'the non-windowed iOS shapes must go through applyIosBaseArm (a native manifest used to leak macOS frameworks)');
+  ok(/const windowSources = cfg\.sources\.filter\(\(s\) => isFile\(s, 'window_glue\.cc'\) \|\| isFile\(s, 'ios_present\.mm'\)\);/.test(ios)
+    && /const sdlLibs = cfg\.linkLibs\.filter\(\(l\) => l === 'SDL2' \|\| l === 'SDL2main'\);/.test(ios),
+    'a console/text build has no window backend: the window glue and SDL2 must be dropped together');
+  ok(/dropped\.push\(\.\.\.cfg\.objects\.map\(\(o\) => basename\(o\)\)\);\s*\n\s*cfg\.objects = \[\];/.test(ios),
+    'prebuilt objects are host-specific: an iOS link must not consume a macOS .o');
+  ok(/cfg\.linkPaths = \[skiaOut\];/.test(ios) && /cfg\.linkLibs = stems;/.test(ios)
+    && /const iosFrameworks = \['CoreGraphics', 'CoreText', 'ImageIO', 'Metal', 'MetalKit'\];/.test(ios),
+    'the Skia branch must link the iOS tree (out-dir archives + an iOS framework set), never vendor/skia/lib/<host>');
+  ok(/Skia iOS output not found at \$\{skiaOut\}: build the iOS dependency tree first/.test(ios),
+    'a missing iOS Skia tree must fail loudly, never fall back to the host archives');
+  ok(/\[ios\] linking the iOS Skia tree at \$\{skiaOut\}; dropped/.test(ios)
+    && /\[ios\] this shape links no host libraries; dropped/.test(ios),
+    'whatever is dropped must be reported, never silently');
+  ok(/a program that needs the window backend must be built with --ios-window/.test(ios),
+    'dropping the window backend must say what to do instead (--ios-window)');
+
   // ---- SDL bootstrap ----
   ok(/SDL_SetMainReady\(\);\s*\n#ifdef ASC_IOS/.test(glue),
     'SDL_SetMainReady() must precede SDL_Init (our host owns main)');

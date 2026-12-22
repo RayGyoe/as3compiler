@@ -20,7 +20,7 @@ import { generateBootstrap, prepareAirApp, airManifest, parseGpuBackend, type Gp
 import { runDoctor, checkForUpdate } from './doctor.ts';
 import { computeReachable, prepareReachFiles, type ReachFile } from './reach.ts';
 import { generateXcodeProject } from './xcode-project.ts';
-import { buildIosSteps, createIosApp, adHocSignIosApp, runOnSimulator, signIosAppForDevice, runOnDevice, pickIosDevice, applyIosWindowedArm, packageIosIpa, IOS_DEFAULT_OPTIONS } from './ios.ts';
+import { buildIosSteps, createIosApp, adHocSignIosApp, runOnSimulator, signIosAppForDevice, runOnDevice, pickIosDevice, applyIosWindowedArm, applyIosBaseArm, packageIosIpa, IOS_DEFAULT_OPTIONS } from './ios.ts';
 import { createMacApp, adHocSignMacApp, macAppLayout } from './app-bundle.ts';
 import { packageMacDmg } from './release.ts';
 import { prepareWindowsResources, signWindowsExe } from './windows-release.ts';
@@ -1493,6 +1493,10 @@ async function main(): Promise<void> {
       throw new Error('--ios-headless and --ios-window are mutually exclusive (a headless build links no window backend)');
     }
     if (iosOpts.window) applyIosWindowedArm(cfg, iosOpts);
+    // The two non-windowed shapes must not inherit a desktop link set: a native
+    // manifest's macOS frameworks used to reach the iOS link and fail on
+    // `framework 'ApplicationServices' not found`.
+    else applyIosBaseArm(cfg, iosOpts);
     // The binary is linked next to the sources and then moved into the bundle, so
     // a failed link leaves the artifact where the error message points at it.
     const iosOut = `${base}.bin`;
