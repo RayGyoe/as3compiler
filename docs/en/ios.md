@@ -95,16 +95,36 @@ effect** and does not throw (measured `mode=null modes=null / setter threw=false
 read the SAME "does this backend support display modes" switch -- the first version gated only
 `modes`, and SDL still answers a current display mode on iOS, which produced the half-null pair
 `mode=402x874` next to `modes=null`; AIR never produces that combination, and it is fixed.
-`flash.display.ScreenMode` is only ever produced by `mode` / `modes` (the AIR reference lists no
-public constructor, so `new ScreenMode()` **fails loudly** rather than handing back an object whose
-four ints are guesses); `flash.events.SoftKeyboardEvent` (AIR 2.6) is shape-only (three constants, a
-constructor with five **all-required** parameters, read/write `relatedObject` and read-only
-`triggerType`), `InteractiveObject.needsSoftKeyboard` is read/write (default `false`), and
-`requestSoftKeyboard()` honestly answers `false` and **does not fake focus** -- no backend in this
-runtime raises a virtual keyboard, so **no `SoftKeyboardEvent` is dispatched**; `clone()` and the
-subclass `toString()` have no measured format and deliberately stay inherited from `Event`.
-**This machine has no AIR SDK, so every value in this paragraph was read off the official AIR
-reference and was NOT measured against `adl`** (recorded in `TODO.md`).
+`flash.display.ScreenMode` is only ever produced by `mode` / `modes`; `new ScreenMode()`
+**compiles** and throws AIR's own `ArgumentError #2012` (message exactly `Error #2012`) at run time,
+while any argument is a **compile-time** error in both mxmlc and here.
+`flash.events.SoftKeyboardEvent` (AIR 2.6) has the shape (three constants, a constructor with five
+**all-required** parameters, read/write `relatedObject` and read-only `triggerType`) **and** AIR's
+own `toString()` / `clone()` (the clone is a `SoftKeyboardEvent` that keeps the `relatedObject`
+identity and `triggerType`); `InteractiveObject.needsSoftKeyboard` is read/write (default `false`),
+and `requestSoftKeyboard()` honestly answers `false` and **does not fake focus** -- no backend in
+this runtime raises a virtual keyboard, so **no `SoftKeyboardEvent` is dispatched**.
+
+**This surface is now MEASURED against the AIR SDK 51.4.1 installed on this machine** (probes in
+`temp/g54-air/`, 2026-12-22; the earlier "this machine has no AIR SDK" note was wrong). Measuring it
+found and fixed seven divergences from AIR: (1) on a notched display `safeArea` is NOT
+`visibleBounds` -- AIR moves BOTH the left and the top edge in by `NSScreen.safeAreaInsets.top` and
+leaves right/bottom alone (a display without a cut-out still answers `visibleBounds`), while the
+desktop arm used to alias `visibleBounds` unconditionally; (2) `ms.mode === ms.mode` is **true** in
+AIR (it used to be rebuilt per read); (3) `getQualifiedClassName(mode)` is
+`flash.display::ScreenMode` (it used to be the bare `ScreenMode`); (4) assigning `mode` neither
+throws nor takes effect in AIR -- outside full-screen AND in full-screen (the reference's "throws
+outside full-screen" wording did not hold here, and §2.4 makes adl the authority), while it used to
+throw an `Error`; (5) `new ScreenMode()` is `ArgumentError #2012` with the message `Error #2012`
+(it used to be an `Error` with an invented text); (6) `SoftKeyboardEvent.toString()` has its own
+shape (it used to inherit `Event`'s); (7) `clone()` returns a `SoftKeyboardEvent` carrying both own
+fields (it used to return an `Event`). **One item is still reference-only**: the mobile rule that
+`mode` / `modes` are `null` together -- desktop `adl -profile mobileDevice` still reports the host
+screens, so it cannot be measured that way. **Backend difference, recorded honestly**: `modes` comes
+from SDL's enumeration (88 entries on this machine, including the current mode) while AIR
+enumerates 60 and does NOT include the current mode; desktop `ScreenMode.width/height` are SDL's
+numbers (points on macOS). The macOS `safeArea` rule was measured only for the
+`safeAreaInsets.top`-only combination; other inset combinations are unmeasured.
 
 ## 3. Commands
 

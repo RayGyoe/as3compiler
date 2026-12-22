@@ -68,8 +68,11 @@ define**：`ASC_HAVE_CURL` / `CURL_STATICLIB` 被丢弃并**报明**
 `Screen.safeArea`（AIR 50.0）在 iOS 窗口臂答**真实**的 UIKit `safeAreaInsets`：由
 `vendor/ios_present.mm` 的 `ios_safe_area_insets` 读出，再按窗口尺寸与 SDL 显示矩形的比例
 换算进 `Screen` 自己的空间（实测 iPhone 16 Pro 模拟器：`bounds=0,0,402,874` →
-`safeArea=0,62,402,778`，即灵动岛 62pt + home indicator 34pt）。其余平台没有刘海，按 AIR
-文档答 `visibleBounds`。窗口按**面积优先**挑，再看 scene 活动态、最后才看 key：glue 自己
+`safeArea=0,62,402,778`，即灵动岛 62pt + home indicator 34pt）。**macOS 窗口臂也读平台真值**：
+`NSScreen.safeAreaInsets`（adl 51.4.1 实测：有刘海的屏上 AIR 把 `visibleBounds` 的**左、上**两条边
+各内缩 `safeAreaInsets.top`、右/下不动；无刘海的屏仍等于 `visibleBounds`）——所以桌面**不能**一律
+答 `visibleBounds`（那是早先的实现，已改）。web 等没有切边查询的后端仍答 `visibleBounds`。窗口按
+**面积优先**挑，再看 scene 活动态、最后才看 key：glue 自己
 那个测边框用的临时窗口可能是 key window，而 SDL 的窗口在 scene host 下一直是 hidden（实测
 `hidden=1 key=0`）——所以 hidden 不 disqualify，key 也不能单独说了算；早期按「跳过 hidden +
 key 优先」挑，实测答成了 `bounds`。
@@ -80,13 +83,28 @@ AIR 的**移动端**口径答：缩放因子读 UIKit `UIScreen.scale`（实测 
 `mode=null modes=null / setter threw=false`）。两个 getter 共用同一个「后端是否支持显示模式」的
 开关——早期版本只在 `modes` 上设闸门，而 SDL 在 iOS 上仍能答出当前显示模式，于是出现
 `mode=402x874` 配 `modes=null` 的**半空对**，AIR 从不产生这种组合，已修。
-`flash.display.ScreenMode` 只由 `mode` / `modes` 产出（AIR 参考里没有公开构造器，`new ScreenMode()`
-会**响亮报错**，不交回一个四个 int 全是猜的对象）；`flash.events.SoftKeyboardEvent`（AIR 2.6）只有
-形状（三个常量 + 五个**全必填**构造参数 + 读写 `relatedObject` / 只读 `triggerType`），
+`flash.display.ScreenMode` 只由 `mode` / `modes` 产出可用实例；`new ScreenMode()` **编译通过**、
+运行期抛 AIR 自己的 `ArgumentError #2012`（文案恰为 `Error #2012`），带参构造在 mxmlc 与我们这里
+都是**编译期**错。`flash.events.SoftKeyboardEvent`（AIR 2.6）有形状（三个常量 + 五个**全必填**构造
+参数 + 读写 `relatedObject` / 只读 `triggerType`）**和** AIR 自己的 `toString()` / `clone()`
+（`clone()` 返回 `SoftKeyboardEvent`，保留 `relatedObject` 的身份与 `triggerType`）；
 `InteractiveObject.needsSoftKeyboard` 可读写（默认 `false`）、`requestSoftKeyboard()` 如实答 `false`
-且**不伪造焦点**——本运行时没有任何后端弹虚拟键盘，故**不派发** `SoftKeyboardEvent`；`clone()` 与
-子类 `toString()` 没有实测依据，刻意沿用 `Event`。**本机没有 AIR SDK，这一面的口径全部读自 AIR
-官方参考，未做 `adl` 实测**（`TODO.md` 已登记）。
+且**不伪造焦点**——本运行时没有任何后端弹虚拟键盘，故**不派发** `SoftKeyboardEvent`。
+
+**这一面已用本机的 AIR SDK 51.4.1 实测**（探针 `temp/g54-air/`，2026-12-22；早先「本机没有 AIR
+SDK、只读官方参考」的说明**已作废**）。实测同时抓出并修掉 7 处与 AIR 不符的地方：① 刘海屏上
+`safeArea` 不等于 `visibleBounds`（AIR 把**左、上**两条边各内缩 `NSScreen.safeAreaInsets.top`，
+右/下不动；无刘海屏仍等于 `visibleBounds`）——原先桌面一律答 `visibleBounds`；② `ms.mode === ms.mode`
+在 AIR 为 **true**（原先每次读都新建）；③ `getQualifiedClassName(mode)` 是
+`flash.display::ScreenMode`（原先是裸 `ScreenMode`）；④ 设 `mode` 在 AIR **不抛也不生效**（非全屏与
+全屏都一样；参考文档写的「非全屏抛异常」在本机不成立，§2.4 以 adl 为准）——原先抛 `Error`；
+⑤ `new ScreenMode()` 是 `ArgumentError #2012` / 文案 `Error #2012`（原先是 `Error` + 自造文案）；
+⑥ `SoftKeyboardEvent.toString()` 有自己的形状（原先继承 `Event`）；⑦ `clone()` 返回
+`SoftKeyboardEvent` 并保留两个自有字段（原先返回 `Event`）。**仍属参考口径的一条**：移动端
+`mode` / `modes` 同时为 `null`——桌面 adl 的 `-profile mobileDevice` 仍报宿主屏幕，无法这样实测。
+**后端口径差异（如实记录）**：`modes` 来自 SDL 枚举（本机 88 条、含当前模式），AIR 自己枚举 60 条且
+**不含**当前模式；桌面 `ScreenMode.width/height` 是 SDL 口径（macOS 为点）。macOS 的
+`safeArea` 只在 `safeAreaInsets.top` 非零这一种组合上实测过，其它 inset 组合未测。
 
 ## 3. 命令
 

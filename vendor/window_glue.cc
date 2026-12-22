@@ -437,15 +437,24 @@ int sk_screen_usable_bounds(int i, int* x, int* y, int* w, int* h) {
 }
 #endif
 
-// Screen.safeArea (AIR 50.0). A desktop display has rectangular corners and no
-// cut-out, and AIR documents that such a screen's safeArea IS its visibleBounds —
-// so every backend here but iOS aliases the usable rectangle. iOS is the one place
-// the two differ: the UIKit window carries safeAreaInsets (notch / Dynamic Island
-// / home indicator), read by ios_present.mm. Those insets arrive in UIKit POINTS
+// Screen.safeArea (AIR 50.0). MEASURED on adl 51.4.1 (temp/g54-air/air-out2.txt):
+// a display WITH a cut-out does NOT answer its visibleBounds -- on the notched
+// built-in panel AIR answered bounds=(0,0,1800,1169), visibleBounds=(49,39,1751,1130)
+// and safeArea=(87,77,1713,1092), i.e. BOTH the left and the top edge moved in by
+// NSScreen.safeAreaInsets.top (38) while the right and bottom edges stayed where
+// visibleBounds had them. A display with no cut-out answers visibleBounds unchanged
+// (external 2560x1440 measured: safeArea == visibleBounds). So the old "desktop
+// aliases visibleBounds" rule was wrong on exactly the machines that have a notch.
+// iOS reads UIKit's own insets through ios_present.mm; those arrive in UIKit POINTS
 // while sk_screen_bounds answers the display in SDL's own space, so they are
 // scaled by the ratio between the two rather than subtracted blindly.
 #if defined(ASC_IOS)
 extern int ios_safe_area_insets(double* top, double* left, double* bottom, double* right, double* winW, double* winH);
+#endif
+#if ASC_COCOA
+// NSScreen.safeAreaInsets.top of the screen whose frame contains a point. Defined
+// further down, next to sk_nsrect (the NSScreen frame type it reads).
+static double sk_nsscreen_safe_top(double cx, double cy);
 #endif
 int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
 #if defined(ASC_IOS)
@@ -468,6 +477,29 @@ int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
   if (y) *y = ny;
   if (w) *w = nw;
   if (h) *h = nh;
+  return 1;
+#elif ASC_COCOA
+  int ux = 0, uy = 0, uw = 0, uh = 0;
+  if (!sk_screen_usable_bounds(i, &ux, &uy, &uw, &uh)) return 0;
+  int bx = 0, by = 0, bw = 0, bh = 0;
+  if (!sk_display_bounds(i, &bx, &by, &bw, &bh)) return sk_screen_usable_bounds(i, x, y, w, h);
+  // AIR's measured rule: the cut-out inset moves the LEFT and the TOP edge in and
+  // leaves the right/bottom edges alone. A screen whose NSScreen cannot be matched
+  // (or a runtime without safeAreaInsets) answers 0 here, i.e. no cut-out.
+  double top = sk_nsscreen_safe_top((double)bx + (double)bw / 2.0, (double)by + (double)bh / 2.0);
+  int inset = (int)(top + 0.5);
+  if (inset > 0) {
+    ux += inset;
+    uy += inset;
+    uw -= inset;
+    uh -= inset;
+    if (uw < 0) uw = 0;
+    if (uh < 0) uh = 0;
+  }
+  if (x) *x = ux;
+  if (y) *y = uy;
+  if (w) *w = uw;
+  if (h) *h = uh;
   return 1;
 #else
   return sk_screen_usable_bounds(i, x, y, w, h);
@@ -1031,6 +1063,8 @@ static int do_resize(WinCtx* c) {
 // the ordinary ABI casts below are correct.
 #if ASC_COCOA
 typedef struct { double x, y, w, h; } sk_nsrect;
+// NSEdgeInsets as objc_msgSend hands it back: {top, left, bottom, right} in points.
+typedef struct { double top, left, bottom, right; } sk_nsinsets;
 
 static sk_nsrect sk_ns_msg_frame(void* nswin) {
   sk_nsrect (*fn)(void*, SEL) = (sk_nsrect (*)(void*, SEL))objc_msgSend;
@@ -1063,6 +1097,39 @@ static double sk_nsscreen_scale(double cx, double cy) {
     sk_nsrect f = frame_fn(scr, sel_registerName("frame"));
     if (cx >= f.x && cx < f.x + f.w && cy >= f.y && cy < f.y + f.h) {
       return scale_fn(scr, sel_registerName("backingScaleFactor"));
+    }
+  }
+  return 0.0;
+}
+
+// Screen.safeArea (AIR 50.0) on macOS: NSScreen.safeAreaInsets.top of the screen
+// whose frame contains a point. MEASURED on adl 51.4.1: that single inset is what
+// AIR moves BOTH the left and the top edge of visibleBounds in by (see
+// sk_screen_safe_area), and a display without a cut-out answers 0 -- which then
+// leaves safeArea equal to visibleBounds, exactly as adl reports for such a screen.
+// `safeAreaInsets` is macOS 12+, so the selector is probed before it is called;
+// a runtime that does not answer it has no cut-out to report.
+static double sk_nsscreen_safe_top(double cx, double cy) {
+  void* cls = objc_getClass("NSScreen");
+  if (cls == NULL) return 0.0;
+  void* (*screens_fn)(void*, SEL) = (void* (*)(void*, SEL))objc_msgSend;
+  void* arr = screens_fn(cls, sel_registerName("screens"));
+  if (arr == NULL) return 0.0;
+  unsigned long (*count_fn)(void*, SEL) = (unsigned long (*)(void*, SEL))objc_msgSend;
+  unsigned long n = count_fn(arr, sel_registerName("count"));
+  void* (*at_fn)(void*, SEL, unsigned long) = (void* (*)(void*, SEL, unsigned long))objc_msgSend;
+  sk_nsrect (*frame_fn)(void*, SEL) = (sk_nsrect (*)(void*, SEL))objc_msgSend;
+  for (unsigned long k = 0; k < n; k++) {
+    void* scr = at_fn(arr, sel_registerName("objectAtIndex:"), k);
+    if (scr == NULL) continue;
+    sk_nsrect f = frame_fn(scr, sel_registerName("frame"));
+    if (cx >= f.x && cx < f.x + f.w && cy >= f.y && cy < f.y + f.h) {
+      SEL ins_sel = sel_registerName("safeAreaInsets");
+      bool (*resp_fn)(void*, SEL, SEL) = (bool (*)(void*, SEL, SEL))objc_msgSend;
+      if (!resp_fn(scr, sel_registerName("respondsToSelector:"), ins_sel)) return 0.0;
+      sk_nsinsets (*ins_fn)(void*, SEL) = (sk_nsinsets (*)(void*, SEL))objc_msgSend;
+      sk_nsinsets ins = ins_fn(scr, ins_sel);
+      return ins.top > 0.0 ? ins.top : 0.0;
     }
   }
   return 0.0;

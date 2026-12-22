@@ -24,9 +24,10 @@ import { registerGroup, root, dir, EXAMPLE_TIMEOUT_MS, readNorm, stripComments, 
 // quantities on one display, (3) getScreensForRectangle matches against bounds
 // (not visibleBounds) with half-open overlap, so a zero-area or merely
 // edge-touching rectangle matches nothing, and (4) the class is not
-// constructible (Error #2012). Each assertion below pins one of those, on the
-// generated C rather than on emitter source text — the allocating getter and a
-// cached-one look nearly identical in the emitter.
+// constructible (adl 51.4.1: ArgumentError #2012, message exactly "Error #2012").
+// Each assertion below pins one of those, on the generated C rather than on
+// emitter source text — the allocating getter and a cached-one look nearly
+// identical in the emitter.
 function checkScreen(): string[] {
   let ok = 0;
   const bad: string[] = [];
@@ -84,9 +85,10 @@ function checkScreen(): string[] {
   check('getScreensForRectangle filters the displays through that predicate',
     /Screen_getScreensForRectangle_static\(Rectangle\* rect\)[\s\S]*?Screen_bounds_hit\(i, rect->x, rect->y, rect->width, rect->height\)/.test(c));
 
-  // (4) Not constructible. AIR: Error #2012 with this exact wording.
-  check('new Screen() throws AIR\'s Error #2012',
-    c.includes('as_throw(Error_new((char*)"Error #2012: Screen$ class cannot be instantiated.", 2012));'));
+  // (4) Not constructible. adl 51.4.1 MEASURED: ArgumentError, errorID 2012, and
+  // the message is exactly "Error #2012" (no "$ class cannot be instantiated" tail).
+  check('new Screen() throws AIR\'s ArgumentError #2012',
+    c.includes('as_throw(ArgumentError_new((char*)"Error #2012", 2012));'));
   check('colorDepth is the desktop 32bpp value',
     c.includes('int Screen_get_colorDepth(void* _this) { (void)_this; return as_screen_color_depth(); }')
     && preamble.includes('static inline int as_screen_color_depth(void) { return 32; }'));
@@ -104,9 +106,24 @@ function checkScreen(): string[] {
   const iosPresent = readFileSync(join(root, 'vendor', 'ios_present.mm'), 'utf8');
   check('every window/web backend answers sk_screen_safe_area',
     winGlue.includes('int sk_screen_safe_area(') && webGlue.includes('int sk_screen_safe_area('));
-  check('a display with rectangular corners answers its visibleBounds',
+  check('a backend with no cut-out query answers its visibleBounds',
     webGlue.includes('return sk_screen_usable_bounds(i, x, y, w, h);')
     && /#else\s*\n\s*return sk_screen_usable_bounds\(i, x, y, w, h\);\s*\n#endif/.test(winGlue));
+  // adl 51.4.1 MEASURED on a notched built-in panel: safeArea is NOT visibleBounds --
+  // AIR moves BOTH the left and the top edge in by NSScreen.safeAreaInsets.top and
+  // leaves the right/bottom edges alone (bounds 0,0,1800,1169 / visibleBounds
+  // 49,39,1751,1130 / safeArea 87,77,1713,1092). A display without a cut-out answers
+  // visibleBounds unchanged (external 2560x1440 measured), which the 0 inset gives.
+  check('macOS reads NSScreen.safeAreaInsets and insets the left and top edges',
+    winGlue.includes('static double sk_nsscreen_safe_top(double cx, double cy)')
+    && winGlue.includes('sel_registerName("safeAreaInsets")')
+    && winGlue.includes('respondsToSelector:')
+    && /ux \+= inset;[\s\S]{0,120}uy \+= inset;[\s\S]{0,120}uw -= inset;[\s\S]{0,120}uh -= inset;/.test(winGlue));
+  check('the safe-area helper is defined after sk_nsrect and forward-declared before use',
+    winGlue.indexOf('typedef struct { double x, y, w, h; } sk_nsrect;') > 0
+    && winGlue.indexOf('static double sk_nsscreen_safe_top(double cx, double cy) {')
+      > winGlue.indexOf('typedef struct { double x, y, w, h; } sk_nsrect;')
+    && winGlue.indexOf('static double sk_nsscreen_safe_top(double cx, double cy);') > 0);
   check('iOS reads UIKit safeAreaInsets and scales them into the display space',
     winGlue.includes('extern int ios_safe_area_insets(')
     && iosPresent.includes('int ios_safe_area_insets(')
@@ -283,12 +300,13 @@ function checkNativeWindow(): string[] {
   )).c;
   const scrSlots = slots(scrC, 'Screen');
   const ssubSlots = slots(scrC, 'ssub');
-  // Screen's C-runtime-only slots are the display index plus ONE cached Rectangle
-  // per rectangle it answers: bounds, visibleBounds, and safeArea (AIR 50.0). The
-  // count is pinned because the subclass layout below depends on it.
+  // Screen's C-runtime-only slots are the display index, ONE cached Rectangle per
+  // rectangle it answers (bounds, visibleBounds, safeArea) and the cached `mode`
+  // (adl: ms.mode === ms.mode is true). The count is pinned because the subclass
+  // layout below depends on it.
   check('a field-less base (Screen) still contributes its slots before the subclass\'s',
-    scrSlots.length === 4 && scrSlots.every((l, i) => ssubSlots[i] === l)
-    && ssubSlots.indexOf('int fa;') === 4);
+    scrSlots.length === 5 && scrSlots.every((l, i) => ssubSlots[i] === l)
+    && ssubSlots.indexOf('int fa;') === 5);
   check('x/y/width/height are queries into the window table, not stored fields',
     body('static double NativeWindow_get_x(void* _this) {').includes('NativeWindow_coord(((NativeWindow*)_this)->_win, 0)')
     && body('static double NativeWindow_get_height(void* _this) {').includes('NativeWindow_coord(((NativeWindow*)_this)->_win, 3)'));

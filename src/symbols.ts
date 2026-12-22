@@ -2185,9 +2185,13 @@ export class SymbolTable {
           // per point) -- 2.0 on a Retina display, 1.5 on a 150% Windows desktop.
           ['contentsScaleFactor', scrg({ kind: 'number' })],
           // AIR 31.0 mode / modes. On MOBILE both answer null and setting `mode`
-          // has no effect (AIR reference, verbatim); on desktop `mode` is
-          // read/write but can only be SET in full-screen mode -- setting it
-          // anywhere else throws.
+          // has no effect (AIR reference, verbatim). On DESKTOP `mode` is
+          // read/write and -- MEASURED on adl 51.4.1 -- setting it NEITHER throws
+          // NOR changes anything, in normal AND in full-screen state (the mode
+          // reads back unchanged both times); the reference's "throws outside
+          // full-screen" wording did not hold on this host, and §2.4 makes adl the
+          // authority. `mode` is also the SAME object on every read of one Screen
+          // (`ms.mode === ms.mode` is true, measured), so emit.ts caches it.
           ['mode', scrg({ kind: 'object', className: 'ScreenMode' })],
           ['modes', scrg({ kind: 'array' })],
         ]),
@@ -2196,10 +2200,10 @@ export class SymbolTable {
           ['screens', scrgstatic({ kind: 'array' })],
         ]),
         setters: new Map([
-          // AIR 31.0: read-write on desktop. The reference's rule is "You can only
-          // set screen mode in full-screen mode. Setting it on applications not in
-          // full-screen mode throws an exception." and on mobile "trying to set the
-          // property has no effect" -- emit.ts implements exactly those two arms.
+          // AIR 31.0: read-write on desktop, and the assignment is a measured no-op
+          // (no throw, mode unchanged) on adl 51.4.1 -- see the `mode` getter note.
+          // emit.ts therefore reports once on stderr and leaves the mode alone
+          // instead of throwing, which would diverge from AIR.
           ['mode', { returnType: { kind: 'void' }, params: [{ name: 'value', type: 'ScreenMode', defaultValue: null, isRest: false }], owner: 'Screen', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: true }],
         ]),
         constructor: { params: [] },
@@ -2209,12 +2213,13 @@ export class SymbolTable {
       });
     }
     // ---- flash.display.ScreenMode (AIR 31.0) ----
-    // Four read-only int properties and NO constructor section in the AIR
-    // reference -- unlike Screen and InteractiveObject, whose pages explicitly
-    // document that `new` throws. We do not guess what an implicit constructor
-    // would answer: ScreenMode_new throws and says so (emit.ts), and the only
-    // producer is Screen.mode / Screen.modes. Unmeasured on adl: this machine has
-    // no AIR SDK, so every value here is read off the reference, not off adl.
+    // Four read-only int properties. The constructor is MEASURED on adl 51.4.1
+    // (temp/g54-air): `new ScreenMode()` COMPILES (mxmlc accepts a zero-argument
+    // call) and throws at run time -- ArgumentError, errorID 2012, message exactly
+    // "Error #2012"; any argument makes mxmlc reject the call ("参数的数量不正确。
+    // 要求不超过 0 个"), which our own codegen already does ("too many arguments
+    // (expected 0, got N)"). So the class keeps a zero-parameter constructor whose
+    // runtime body throws AIR's #2012 -- see ScreenMode_new in emit.ts.
     {
       const smg = (ret: CType): MethodInfo => ({ returnType: ret, params: [], owner: 'ScreenMode', visibility: 'public', isStatic: false, isFinal: false, isGetter: true, isSetter: false });
       this.classMap.set('ScreenMode', {
@@ -6285,12 +6290,19 @@ export class SymbolTable {
     //   consts: SOFT_KEYBOARD_ACTIVATE   = "softKeyboardActivate"   (bubbles, NOT cancelable)
     //           SOFT_KEYBOARD_ACTIVATING = "softKeyboardActivating" (bubbles, cancelable)
     //           SOFT_KEYBOARD_DEACTIVATE = "softKeyboardDeactivate" (bubbles, NOT cancelable)
-    // NOT modelled (registered in TODO.md): clone() returning the subclass and
-    // toString()'s own format -- the reference's format string lists an
-    // `activating=` field that is not a public property, and this machine has no
-    // AIR SDK to measure the real output, so inventing one would be a guessed AIR
-    // behaviour. The class inherits Event.clone()/Event.toString(), exactly like
-    // the gesture classes above.
+    // clone() / toString() are now MEASURED (adl 51.4.1, temp/g54-air/air-out3.txt):
+    //   clone()    -> a SoftKeyboardEvent carrying type/bubbles/cancelable, the
+    //                 relatedObject IDENTITY and triggerType (toString() of the
+    //                 clone is byte-identical to the source's);
+    //   toString() -> `[SoftKeyboardEvent type="softKeyboardActivating" bubbles=false
+    //                  cancelable=true relatedObject=[object Sprite]
+    //                  triggerType="contentTriggered"]`, with a null relatedObject /
+    //                 triggerType printed as the bare word `null` (triggerType is
+    //                 quoted when it is a string).
+    // The reference's format string lists an `activating=` field that is NOT a
+    // public property; adl prints no such field, so it is not invented here.
+    // Passing a non-InteractiveObject through a `*` is TypeError #1034 in adl
+    // (measured), which is what the typed parameter already gives us.
     // NO dispatch: nothing here raises a virtual keyboard (AIR does not support the
     // API on iOS; a desktop has a hardware keyboard), so no backend ever creates
     // one of these -- the same standing TouchEvent had before M1.
@@ -6304,7 +6316,13 @@ export class SymbolTable {
         // the getter exposes it -- a public field would accept a write AIR rejects.
         ['_triggerType', skep({ kind: 'string' })],
       ]),
-      methods: new Map(),
+      methods: new Map([
+        // clone() hands back a SoftKeyboardEvent (NOT an Event) and carries the
+        // constructor-level state over -- measured on adl 51.4.1.
+        ['clone', { returnType: { kind: 'object', className: 'SoftKeyboardEvent' }, params: [], owner: 'SoftKeyboardEvent', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false }],
+        // toString(): AIR's own shape (measured on adl 51.4.1), see the note above.
+        ['toString', { returnType: { kind: 'string' }, params: [], owner: 'SoftKeyboardEvent', visibility: 'public', isStatic: false, isFinal: false, isGetter: false, isSetter: false }],
+      ]),
       staticFields: new Map([
         ['SOFT_KEYBOARD_ACTIVATE', skec('softKeyboardActivate')],
         ['SOFT_KEYBOARD_ACTIVATING', skec('softKeyboardActivating')],
@@ -9489,6 +9507,10 @@ export class SymbolTable {
       PNGEncoderOptions: 'flash.display::PNGEncoderOptions',
       NativeWindowInitOptions: 'flash.display::NativeWindowInitOptions',
       Screen: 'flash.display::Screen', NativeMenu: 'flash.display::NativeMenu',
+      // Measured on adl 51.4.1: getQualifiedClassName(Screen.mainScreen.mode) is
+      // "flash.display::ScreenMode" (temp/g54-air/air-desktop.txt). Without this
+      // entry the vtable's fqn slot fell back to the bare C name.
+      ScreenMode: 'flash.display::ScreenMode',
       NativeMenuItem: 'flash.display::NativeMenuItem',
       NativeWindowDisplayState: 'flash.display::NativeWindowDisplayState',
       NativeWindowType: 'flash.display::NativeWindowType',
@@ -9533,6 +9555,9 @@ export class SymbolTable {
       HTTPStatusEvent: 'flash.events::HTTPStatusEvent', ContextMenuEvent: 'flash.events::ContextMenuEvent',
       TouchEvent: 'flash.events::TouchEvent', AsyncErrorEvent: 'flash.events::AsyncErrorEvent',
       ScreenMouseEvent: 'flash.events::ScreenMouseEvent',
+      // Measured on adl 51.4.1: getQualifiedClassName(new SoftKeyboardEvent(...))
+      // and of its clone() are both "flash.events::SoftKeyboardEvent".
+      SoftKeyboardEvent: 'flash.events::SoftKeyboardEvent',
       OutputProgressEvent: 'flash.events::OutputProgressEvent',
       StatusEvent: 'flash.events::StatusEvent',
       // flash.external — the ANE bridge's AS3 face (a shell in this build).

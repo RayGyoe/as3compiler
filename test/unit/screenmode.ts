@@ -1,8 +1,9 @@
 // Unit checks: the AIR screen-mode + soft-keyboard surface (阶段四百八十八·十一).
 //
-// Every value pinned here was read off the AIR reference, NOT off adl: this machine
-// has no AIR SDK, so `adl` could not be run (TODO.md records that). What CAN be
-// pinned from source is the wiring that a wrong edit would silently pass:
+// Every value pinned here was MEASURED on adl 51.4.1 (probes in temp/g54-air/,
+// 2026-12-22; this machine does have an AIR SDK -- the old "no AIR SDK on this
+// machine" note was wrong). What is pinned from source is the wiring that a wrong
+// edit would silently pass:
 //
 //   * ScreenMode's four members are getters over C-runtime-only int slots -- drop
 //     `hasBaseClassSlots('ScreenMode')` and the struct has no slots at all, which
@@ -10,18 +11,22 @@
 //   * Screen.mode / modes answer NULL together when display modes are unsupported
 //     (AIR's mobile rule) -- an empty array or an invented mode would pass a
 //     "non-null" reading and silently diverge from AIR;
-//   * Screen.mode's setter has THREE arms in a fixed order (unsupported => no
-//     effect, not full-screen => throw, full-screen => loud "not implemented");
-//     reordering them turns AIR's documented no-effect into a thrown error;
+//   * Screen.mode's setter must NOT throw (adl: no throw outside full-screen, and
+//     no effect in full-screen either) -- the reference's "throws" wording did not
+//     hold on this host, so a throwing arm is a measured divergence;
+//   * `mode` is cached per Screen (adl: `ms.mode === ms.mode` is true) while a null
+//     answer is NOT cached;
 //   * SoftKeyboardEvent's constructor takes FIVE REQUIRED parameters in AIR's
 //     order -- giving any of them a default would accept a call AIR rejects;
 //   * `triggerType` is read-only, so its storage must stay a private slot behind a
 //     getter (a public field would accept a write AIR rejects);
+//   * SoftKeyboardEvent has its OWN clone() and toString() (both adl-measured) --
+//     inheriting Event's pair returned a plain Event and dropped both fields;
 //   * requestSoftKeyboard() answers false and assigns NO focus (AIR says calling it
 //     focuses the instance; we do not fake that -- registered in TODO.md);
-//   * the NSScreen helper must be DEFINED after `sk_nsrect` (it reads that type) --
-//     a forward declaration keeps the earlier block compiling, and this pin is the
-//     one that catches the order being broken again.
+//   * the NSScreen helpers must be DEFINED after `sk_nsrect` (they read that type)
+//     -- a forward declaration keeps the earlier block compiling, and these pins
+//     are the ones that catch the order being broken again.
 //
 //   node --test --test-name-pattern='screenmode/' test/unit/*.ts
 
@@ -62,8 +67,8 @@ export function checkScreenMode(): string[] {
     && /int ScreenMode_get_width\(void\* _this\) \{ return \(\(ScreenMode\*\)_this\)->_width; \}/.test(emit)
     && /int ScreenMode_get_refreshRate\(void\* _this\) \{ return \(\(ScreenMode\*\)_this\)->_refresh_rate; \}/.test(emit),
     'ScreenMode is built by a runtime factory and its getters read the slots');
-  ok(/ScreenMode\* ScreenMode_new\(void\) \{ as_throw\(Error_new\(\(char\*\)"\[as3-aot\] ScreenMode has no public constructor/.test(emit),
-    'new ScreenMode() must fail loudly rather than hand back an object with invented ints');
+  ok(/ScreenMode\* ScreenMode_new\(void\) \{ as_throw\(ArgumentError_new\(\(char\*\)"Error #2012", 2012\)\); return NULL; \}/.test(emit),
+    'new ScreenMode() throws AIR\'s ArgumentError #2012 with the adl-measured message "Error #2012"');
 
   // ---- Screen.contentsScaleFactor / mode / modes ----
   ok(/\['contentsScaleFactor', scrg\(\{ kind: 'number' \}\)\]/.test(symbols)
@@ -78,29 +83,33 @@ export function checkScreenMode(): string[] {
   // Measured on the iOS Simulator: SDL happily answers a current display mode there,
   // so BOTH getters must gate on the same support switch or the pair comes back
   // half-null (`mode=402x874` next to `modes=null`), which AIR never produces.
-  const modeBody = emit.slice(emit.indexOf('ScreenMode* Screen_get_mode(void* _this) {'), emit.indexOf('ScreenMode* Screen_get_mode(void* _this) {') + 700);
+  const modeBody = emit.slice(emit.indexOf('ScreenMode* Screen_get_mode(void* _this) {'), emit.indexOf('ScreenMode* Screen_get_mode(void* _this) {') + 1600);
   ok(/as_screen_mode_supported\(\)\) return NULL;/.test(modeBody)
     && /as_screen_mode_current\(index, &w, &h, &rr, &cd\)\) return NULL;/.test(modeBody),
     'Screen.mode gates on the same support switch as modes, then on the query itself');
+  ok(/if \(s->_mode != NULL\) return \(ScreenMode\*\)s->_mode;/.test(modeBody)
+    && /s->_mode = \(void\*\)ScreenMode_mk\(w, h, rr, cd\);/.test(modeBody)
+    && /gc_write_barrier\(s->_mode\);/.test(modeBody),
+    'mode is cached per Screen (adl: ms.mode === ms.mode is true) while a null answer is not cached');
   ok(/as_array\* Screen_get_modes\(void\* _this\) \{[\s\S]{0,200}if \(!as_screen_mode_supported\(\)\) return NULL;/.test(emit),
     'Screen.modes answers NULL -- never an empty array -- when display modes are unsupported');
-  // The three setter arms, in order: unsupported => no effect; not full-screen =>
-  // throw; full-screen => loud "not implemented" (never a silent no-op).
+  // adl 51.4.1 MEASURED: setting Screen.mode neither throws nor changes anything,
+  // outside full-screen AND in full-screen (the mode reads back unchanged both
+  // times). So there is no full-screen arm and no throw -- but it still reports
+  // once, because an ignored assignment must not be silent.
   const setter = emit.slice(emit.indexOf('void Screen_set_mode(void* _this, ScreenMode* value) {'), emit.indexOf('void Screen_set_mode(void* _this, ScreenMode* value) {') + 1200);
-  const iUnsupported = setter.indexOf('if (!as_screen_mode_supported()) return;');
-  const iFullscreen = setter.indexOf('if (!as_window_is_fullscreen(as_window_main()))');
-  const iNotImpl = setter.indexOf('not implemented by this build: changing the display mode');
-  ok(iUnsupported > 0 && iFullscreen > iUnsupported && iNotImpl > iFullscreen,
-    'Screen.mode setter: unsupported => no effect, then not-full-screen => throw, then full-screen => loud "not implemented"');
-  ok(/Screen\.mode can only be set in full-screen mode \(AIR throws otherwise\)\./.test(setter),
-    'the not-full-screen arm must state AIR\'s rule (no invented error id)');
+  ok(!/as_throw/.test(setter) && !/as_window_is_fullscreen/.test(setter),
+    'Screen.mode setter must NOT throw and must not gate on full-screen (adl-measured)');
+  ok(/static int as_screen_mode_reported = 0;/.test(setter)
+    && /not implemented by this build: changing the display mode/.test(setter),
+    'the ignored assignment still reports once on stderr -- AIR-compatible, never silent');
 
   // ---- flash.events.SoftKeyboardEvent (AIR 2.6) ----
   ok(/\['SOFT_KEYBOARD_ACTIVATE', skec\('softKeyboardActivate'\)\]/.test(symbols)
     && /\['SOFT_KEYBOARD_ACTIVATING', skec\('softKeyboardActivating'\)\]/.test(symbols)
     && /\['SOFT_KEYBOARD_DEACTIVATE', skec\('softKeyboardDeactivate'\)\]/.test(symbols),
     'SoftKeyboardEvent carries the three AIR constants with their exact type strings');
-  const skBlock = symbols.slice(symbols.indexOf("this.classMap.set('SoftKeyboardEvent', {"), symbols.indexOf("this.classMap.set('SoftKeyboardEvent', {") + 1800);
+  const skBlock = symbols.slice(symbols.indexOf("this.classMap.set('SoftKeyboardEvent', {"), symbols.indexOf("this.classMap.set('SoftKeyboardEvent', {") + 2400);
   // AIR lists all five constructor parameters with NO default.
   const ctorAt = skBlock.indexOf('constructor: { params: [');
   const ctor = skBlock.slice(ctorAt, skBlock.indexOf('] },', ctorAt));
@@ -120,8 +129,15 @@ export function checkScreenMode(): string[] {
     'the emitted constructor forwards the base Event fields and stores both own values');
   ok(/SoftKeyboardEvent_ctor\([\s\S]{0,400}gc_write_barrier\(\(void\*\)relatedObjectVal\);[\s\S]{0,200}gc_write_barrier\(\(void\*\)triggerTypeVal\);/.test(emit),
     'both GC values a SoftKeyboardEvent holds need a write barrier in the constructor');
-  ok(!/SoftKeyboardEvent_clone|SoftKeyboardEvent_toString/.test(emit),
-    'clone()/toString() stay inherited from Event -- the AIR toString format is unmeasured, so it must not be invented');
+  ok(/SoftKeyboardEvent\* SoftKeyboardEvent_clone\(void\* _this\) \{[\s\S]{0,400}SoftKeyboardEvent_new\(e->_type, e->_bubbles, e->_cancelable, e->relatedObject, e->_triggerType\)/.test(emit)
+    && /char\* SoftKeyboardEvent_toString\(void\* _this\) \{[\s\S]{0,400}\[SoftKeyboardEvent type=/.test(emit),
+    'clone() returns a SoftKeyboardEvent carrying both own fields, and toString() has AIR\'s own shape (both adl-measured)');
+  ok(/\['clone', \{ returnType: \{ kind: 'object', className: 'SoftKeyboardEvent' \}/.test(skBlock)
+    && /\['toString', \{ returnType: \{ kind: 'string' \}/.test(skBlock),
+    'clone()/toString() are declared on SoftKeyboardEvent itself, not inherited from Event');
+  ok(/ScreenMode: 'flash\.display::ScreenMode'/.test(symbols)
+    && /SoftKeyboardEvent: 'flash\.events::SoftKeyboardEvent'/.test(symbols),
+    'both classes carry their adl-measured fully-qualified name (getQualifiedClassName)');
 
   // ---- InteractiveObject.needsSoftKeyboard / requestSoftKeyboard() ----
   ok(/\['needsSoftKeyboard', \{ type: \{ kind: 'bool' \}, init: \{ kind: 'Bool', value: false \}, visibility: 'public', owner: 'InteractiveObject'/.test(symbols),
@@ -178,8 +194,10 @@ export function checkScreenMode(): string[] {
     && /requestSoftKeyboard\(\) == false/.test(example),
     'the example covers the constants and the requestSoftKeyboard answer');
   ok(/if \(m == null\) \{[\s\S]{0,400}check\(modes == null/.test(example)
-    && /AIR throws when mode is set outside full-screen/.test(example),
-    'the example asserts BOTH shapes (null pair, and the full-screen rule) so it passes with and without a window backend');
+    && /setting mode never throws/.test(example),
+    'the example asserts BOTH shapes (null pair, and the adl-measured no-throw setter) so it passes with and without a window backend');
+  ok(/toString\(\) has AIR's own shape/.test(example) && /clone\(\) returns a SoftKeyboardEvent/.test(example),
+    'the example pins the measured toString()/clone() behaviour, not just the class shape');
   ok(/'screen-mode\.as': \['--manifest', join\(dir, 'screen-mode\.build\.json'\)\]/.test(examples),
     'the example must be built with its window-backend manifest, or the SDL path never runs');
 

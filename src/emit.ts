@@ -2160,6 +2160,10 @@ export class Emitter {
       // Screen.safeArea (AIR 50.0) is a third cached Rectangle for the same reason:
       // AIR hands back the SAME object on every read of one Screen.
       this.line('void* _safe_area;');
+      // AIR 31.0 mode is cached too, measured on adl 51.4.1 (temp/g54-air/air-out4.txt):
+      // `ms.mode === ms.mode` is TRUE within one Screen, while `ms.modes` is a FRESH
+      // Array on every read (its elements stay identical inside one Array).
+      this.line('void* _mode;');
       return;
     }
     if (cls === 'ScreenMode') {
@@ -5854,6 +5858,7 @@ export class Emitter {
         this.line(`{ "_bounds", 6, offsetof(Screen, _bounds), NULL, NULL, 1 },`);
         this.line(`{ "_visible_bounds", 6, offsetof(Screen, _visible_bounds), NULL, NULL, 1 },`);
         this.line(`{ "_safe_area", 6, offsetof(Screen, _safe_area), NULL, NULL, 1 },`);
+        this.line(`{ "_mode", 6, offsetof(Screen, _mode), NULL, NULL, 1 },`);
       }
       // RegExp's source and flag characters are GC strings in C-runtime-only
       // slots (the read-only surface is getter-only accessors, so nothing else
@@ -16652,6 +16657,42 @@ this.line('AS_bake_pend_n = 0;');
     this.line('void SoftKeyboardEvent_ctor(SoftKeyboardEvent* o, char* type, bool bubbles, bool cancelable, InteractiveObject* relatedObjectVal, char* triggerTypeVal) { Event_ctor((Event*)o, type, bubbles, cancelable); o->relatedObject = relatedObjectVal; gc_write_barrier((void*)relatedObjectVal); o->_triggerType = triggerTypeVal; gc_write_barrier((void*)triggerTypeVal); }');
     this.line('SoftKeyboardEvent* SoftKeyboardEvent_new(char* type, bool bubbles, bool cancelable, InteractiveObject* relatedObjectVal, char* triggerTypeVal) { SoftKeyboardEvent* o = (SoftKeyboardEvent*)gc_alloc(GCT_CLASS, sizeof(SoftKeyboardEvent)); o->vtable = &SoftKeyboardEvent_vt; SoftKeyboardEvent_ctor(o, type, bubbles, cancelable, relatedObjectVal, triggerTypeVal); return o; }');
     this.line('char* SoftKeyboardEvent_get_triggerType(void* _this) { return ((SoftKeyboardEvent*)_this)->_triggerType; }');
+    // clone() hands back a SoftKeyboardEvent carrying the constructor-level state
+    // -- MEASURED on adl 51.4.1: type/bubbles/cancelable, the relatedObject
+    // IDENTITY and triggerType all survive, and the clone's toString() is identical
+    // to the source's. Inheriting Event.clone() (which returns a plain Event and
+    // drops both fields) was a measured divergence.
+    this.line('SoftKeyboardEvent* SoftKeyboardEvent_clone(void* _this) {');
+    this.indent++;
+    this.line('SoftKeyboardEvent* e = (SoftKeyboardEvent*)_this;');
+    this.line('SoftKeyboardEvent* c = SoftKeyboardEvent_new(e->_type, e->_bubbles, e->_cancelable, e->relatedObject, e->_triggerType);');
+    this.line('c->_target = e->_target;');
+    this.line('return c;');
+    this.indent--;
+    this.line('}');
+    // toString(): AIR's own shape, MEASURED on adl 51.4.1 --
+    // `[SoftKeyboardEvent type="softKeyboardActivating" bubbles=false
+    //  cancelable=true relatedObject=[object Sprite] triggerType="contentTriggered"]`
+    // A null relatedObject / triggerType prints as the bare word `null`; a string
+    // triggerType is quoted; relatedObject renders through the object's own
+    // toString (a Sprite therefore prints `[object Sprite]`).
+    this.line('char* SoftKeyboardEvent_toString(void* _this) {');
+    this.indent++;
+    this.line('SoftKeyboardEvent* e = (SoftKeyboardEvent*)_this;');
+    this.line('char* s = as_str_concat((char*)"[SoftKeyboardEvent type=\\"", e->_type != NULL ? e->_type : (char*)"null");');
+    this.line('s = as_str_concat(s, (char*)"\\" bubbles=");');
+    this.line('s = as_str_concat(s, e->_bubbles ? (char*)"true" : (char*)"false");');
+    this.line('s = as_str_concat(s, (char*)" cancelable=");');
+    this.line('s = as_str_concat(s, e->_cancelable ? (char*)"true" : (char*)"false");');
+    this.line('s = as_str_concat(s, (char*)" relatedObject=");');
+    this.line('s = as_str_concat(s, as_obj_to_str((void*)e->relatedObject));');
+    this.line('s = as_str_concat(s, (char*)" triggerType=");');
+    this.line('if (e->_triggerType != NULL) { s = as_str_concat(s, (char*)"\\""); s = as_str_concat(s, e->_triggerType); s = as_str_concat(s, (char*)"\\""); }');
+    this.line('else s = as_str_concat(s, (char*)"null");');
+    this.line('s = as_str_concat(s, (char*)"]");');
+    this.line('return s;');
+    this.indent--;
+    this.line('}');
     this.line('');
     // flash.events event subclasses (stage 59): TimerEvent/ProgressEvent/ErrorEvent/
     // IOErrorEvent/DataEvent. Pure constant classes + a few fields; each reuses
@@ -28903,13 +28944,15 @@ void FileStream_writeObject(void* _this, as_value v) {
     // visible on the next `s.bounds`), while the Screen wrapper ITSELF is fresh on
     // every access: `Screen.mainScreen === Screen.mainScreen` is false on adl.
     // ---- flash.display.ScreenMode (AIR 31.0) ----
-    // Only Screen.mode / Screen.modes produce one. The AIR reference has no
-    // constructor section for the class, so user code cannot build one here:
-    // ScreenMode_new throws and says exactly that rather than handing back an
-    // object whose four read-only ints would be invented values.
+    // Only Screen.mode / Screen.modes produce a usable one. MEASURED on adl 51.4.1:
+    // `new ScreenMode()` compiles and throws ArgumentError #2012 with the message
+    // exactly "Error #2012" (no suffix); any argument is a COMPILE error in mxmlc,
+    // which our codegen already mirrors ("too many arguments (expected 0, got N)").
+    // So the runtime body throws AIR's own error rather than handing back an object
+    // whose four read-only ints would be invented values.
     this.line('static ScreenMode* ScreenMode_mk(int w, int h, int refreshRate, int colorDepth) { ScreenMode* o = (ScreenMode*)gc_alloc(GCT_CLASS, sizeof(ScreenMode)); o->vtable = &ScreenMode_vt; o->_width = w; o->_height = h; o->_refresh_rate = refreshRate; o->_color_depth = colorDepth; return o; }');
     this.line('void ScreenMode_ctor(ScreenMode* o) { (void)o; }');
-    this.line('ScreenMode* ScreenMode_new(void) { as_throw(Error_new((char*)"[as3-aot] ScreenMode has no public constructor: the AIR reference lists none, and only Screen.mode / Screen.modes produce one.", 0)); return NULL; }');
+    this.line('ScreenMode* ScreenMode_new(void) { as_throw(ArgumentError_new((char*)"Error #2012", 2012)); return NULL; }');
     this.line('int ScreenMode_get_width(void* _this) { return ((ScreenMode*)_this)->_width; }');
     this.line('int ScreenMode_get_height(void* _this) { return ((ScreenMode*)_this)->_height; }');
     this.line('int ScreenMode_get_refreshRate(void* _this) { return ((ScreenMode*)_this)->_refresh_rate; }');
@@ -28920,7 +28963,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('Screen* o = (Screen*)gc_alloc(GCT_CLASS, sizeof(Screen));');
     this.line('o->vtable = &Screen_vt;');
     this.line('o->_display_index = index;');
-    this.line('o->_bounds = NULL; o->_visible_bounds = NULL; o->_safe_area = NULL;');
+    this.line('o->_bounds = NULL; o->_visible_bounds = NULL; o->_safe_area = NULL; o->_mode = NULL;');
     this.line('int x = 0, y = 0, w = 0, h = 0;');
     this.line('as_screen_bounds(index, &x, &y, &w, &h);');
     this.line('o->_bounds = (void*)Rectangle_mk((double)x, (double)y, (double)w, (double)h);');
@@ -28937,8 +28980,10 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent--;
     this.line('}');
     this.line('void Screen_ctor(Screen* o) { (void)o; }');
-    // AIR: `new Screen()` is Error #2012 — the class has no public constructor.
-    this.line('Screen* Screen_new(void) { as_throw(Error_new((char*)"Error #2012: Screen$ class cannot be instantiated.", 2012)); return NULL; }');
+    // AIR: `new Screen()` throws -- MEASURED on adl 51.4.1: ArgumentError, errorID
+    // 2012, message exactly "Error #2012" (the "$ class cannot be instantiated"
+    // suffix this used to carry is NOT what adl prints).
+    this.line('Screen* Screen_new(void) { as_throw(ArgumentError_new((char*)"Error #2012", 2012)); return NULL; }');
     this.line('Screen* Screen_get_mainScreen_static(void* _this) { (void)_this; return Screen_mk(0); }');
     this.line('as_array* Screen_get_screens_static(void* _this) {');
     this.indent++;
@@ -28993,7 +29038,13 @@ void FileStream_writeObject(void* _this, as_value v) {
     // built from invented numbers.
     this.line('ScreenMode* Screen_get_mode(void* _this) {');
     this.indent++;
-    this.line('int index = ((Screen*)_this)->_display_index;');
+    this.line('Screen* s = (Screen*)_this;');
+    // AIR hands back the SAME ScreenMode on every read of one Screen (measured on
+    // adl 51.4.1: `ms.mode === ms.mode` is true), so it is cached per Screen like
+    // the three Rectangles. A null answer is NOT cached: an unsupported backend
+    // must keep answering null rather than freezing the first answer.
+    this.line('if (s->_mode != NULL) return (ScreenMode*)s->_mode;');
+    this.line('int index = s->_display_index;');
     // The SAME switch `modes` reads, and for the same reason: AIR answers null for
     // BOTH on a platform without display modes. Measured on the iOS Simulator: SDL
     // happily answers a current display mode there, so gating only on the query
@@ -29002,21 +29053,26 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('if (!as_screen_mode_supported()) return NULL;');
     this.line('int w = 0, h = 0, rr = 0, cd = 0;');
     this.line('if (!as_screen_mode_current(index, &w, &h, &rr, &cd)) return NULL;');
-    this.line('return ScreenMode_mk(w, h, rr, cd);');
+    this.line('s->_mode = (void*)ScreenMode_mk(w, h, rr, cd);');
+    this.line('gc_write_barrier(s->_mode);');
+    this.line('return (ScreenMode*)s->_mode;');
     this.indent--;
     this.line('}');
     this.line('void Screen_set_mode(void* _this, ScreenMode* value) {');
     this.indent++;
     this.line('(void)_this; (void)value;');
-    // Mobile / no display modes: AIR says "trying to set the property has no
-    // effect" -- so this arm is a silent no-op BY DOCUMENTATION, not a fallback.
-    this.line('if (!as_screen_mode_supported()) return;');
-    // Desktop outside full-screen: AIR throws ("You can only set screen mode in
-    // full-screen mode"). The exact AIR error id is unmeasured (no AIR SDK on this
-    // machine), so the message states the rule and carries no invented id.
-    this.line('if (!as_window_is_fullscreen(as_window_main())) { as_throw(Error_new((char*)"[as3-aot] Screen.mode can only be set in full-screen mode (AIR throws otherwise).", 0)); return; }');
-    // In full-screen we cannot switch the display mode. Loud, never a silent no-op.
-    this.line('as_throw(Error_new((char*)"[as3-aot] not implemented by this build: changing the display mode (Screen.mode) is not supported", 0));');
+    // MEASURED on adl 51.4.1 (temp/g54-air/air-out2.txt): setting Screen.mode
+    // neither throws nor changes anything -- outside full-screen AND in full-screen
+    // the mode reads back unchanged. The reference's "throws outside full-screen"
+    // wording did not hold on this host, and §2.4 makes adl the authority, so this
+    // must NOT throw. It still must not be silent, so it reports once on stderr.
+    this.line('static int as_screen_mode_reported = 0;');
+    this.line('if (!as_screen_mode_reported) {');
+    this.indent++;
+    this.line('as_screen_mode_reported = 1;');
+    this.line('fprintf(stderr, "[as3-aot] not implemented by this build: changing the display mode (Screen.mode) -- the assignment is ignored, exactly as adl 51.4.1 leaves the mode unchanged\\n");');
+    this.indent--;
+    this.line('}');
     this.indent--;
     this.line('}');
     this.line('as_array* Screen_get_modes(void* _this) {');

@@ -39,9 +39,12 @@ check(Screen.getScreensForRectangle(new Rectangle(b.right + 100, b.bottom + 100,
 
 // Screen.safeArea (AIR 50.0): the rectangle in which content is guaranteed
 // visible -- display cut-outs (notch / camera / speaker) and curved edges
-// excluded. On a display with rectangular corners and no cut-out AIR documents it
-// as equal to visibleBounds, which is every host this example runs on (the iOS
-// window arm is the one backend where the two differ).
+// excluded. It is NOT always visibleBounds: adl 51.4.1 on a notched built-in
+// panel answered visibleBounds=(49,39,1751,1130) but safeArea=(87,77,1713,1092),
+// i.e. the left and top edges move in by NSScreen.safeAreaInsets.top while the
+// right/bottom edges stay; a display with no cut-out answers visibleBounds
+// unchanged (external 2560x1440 measured). The iOS window arm reads UIKit's own
+// insets. The assertions below therefore only require containment.
 var sa:Rectangle = ms.safeArea;
 check(sa.width > 0 && sa.height > 0, "safeArea non-empty");
 check(sa.x >= b.x && sa.y >= b.y, "safeArea origin inside bounds");
