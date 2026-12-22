@@ -115,4 +115,34 @@ function loopShare():String {
 }
 check(loopShare() == "3L2|3L2|3L2|", "var hoisting: closures share one cell holding the final value (log=" + log + ")");
 
+// ------------------------------- 9) depth-3 cells (the middle body owns one)
+// Three levels, each closure capturing a local of the body above it, and the MIDDLE
+// body owning a cell only the innermost one needs. Before the fix this did not even
+// compile: a descendant's cell pointer was threaded UP past the body that owns it, so
+// the outer closure referenced a `cellN` local that is only declared in the middle
+// body (`Codegen error: undefined variable 'cellN'`).
+var deep:String = "";
+function deep3():void {
+    var a:String = "a0";
+    var f1:Function = function():void {
+        var b:String = "b0";
+        var f2:Function = function():void {
+            var c:String = "c0";
+            var f3:Function = function():void {
+                deep += a + b + c + ";";
+                b = "b1";
+                c = "c1";
+            };
+            f3();
+            deep += "c=" + c + ";";
+        };
+        f2();
+        deep += "b=" + b + ";";
+    };
+    f1();
+}
+deep3();
+check(deep == "a0b0c0;c=c1;b=b1;",
+      "depth-3 cells: every level shares one slot (saw " + deep + ")");
+
 trace("closure-ref-regression OK");

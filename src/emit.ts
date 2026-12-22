@@ -8983,6 +8983,15 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
       }
       return null;
     };
+    // Is `anc` a STRICT ancestor body of `body`? Cell pointers are threaded from an
+    // owning body DOWN to the closures that need them, so only bodies BELOW the owner
+    // may carry the pointer -- see Pass B.
+    const isStrictAncestorBody = (anc: Stmt[], body: Stmt[]): boolean => {
+      for (let b = this.fnBodyParent.get(body) ?? null; b !== null; b = this.fnBodyParent.get(b) ?? null) {
+        if (b === anc) return true;
+      }
+      return false;
+    };
 
     // Pass A — create a cell per function body whose typed locals are captured by a
     // closure created directly in that body. Locals captured only by a deeper
@@ -9029,7 +9038,16 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
         needed.add(cellBody);
       }
       for (const kid of this.fnBodyKids.get(fn.body.body) ?? []) {
-        for (const b of neededByFn.get(kid) ?? []) needed.add(b);
+        for (const b of neededByFn.get(kid) ?? []) {
+          // A descendant's cell is threaded down ONLY through the bodies BETWEEN its
+          // owner and that descendant. A body ABOVE the owner has no such local --
+          // `cellN` is declared in the OWNING body -- so handing it the pointer made
+          // the emit pass reference an undeclared variable: three levels of nesting
+          // where the innermost closure captures a local of the middle one failed
+          // with `undefined variable 'cellN'` (measured on ui-demo/ios-touch-demo's
+          // controls tour).
+          if (isStrictAncestorBody(b, fn.body.body)) needed.add(b);
+        }
       }
       neededByFn.set(fn.name, needed);
       const own = this.fnBodyCells.get(fn.body.body);
