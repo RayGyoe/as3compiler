@@ -12886,6 +12886,10 @@ extern int sk_window_show(void* surface, int w, int h, int pw, int ph, const cha
                           void* (*on_resize)(int, int, int, int, int, double),
                           void (*on_close)(int));
 extern double sk_window_probe_scale(int w, int h, int highdpi, int* pw, int* ph);
+// The stage size an app's INITIAL window must be laid out for: on iOS the screen's size
+// in points (AIR's stage on iOS IS the screen), and 0 -- leaving the caller's own pair
+// alone -- everywhere else, and when no screen can be read.
+extern int sk_window_stage_size(int* w, int* h);
 extern int sk_window_get_display_size(int* w, int* h);
 // Stage.fullScreenWidth/fullScreenHeight only: AIR's "usable area" of the
 // display the main window is on (macOS) / the whole display (Windows, measured).
@@ -13071,6 +13075,21 @@ static inline double as_window_device_scale(int w, int h, int* pw, int* ph) {
 #endif
 #else
     (void)w; (void)h; if (pw) *pw = w; if (ph) *ph = h; return 1.0;
+#endif
+}
+// The stage size an app's initial window must use. Desktop and web keep the descriptor's
+// own <width>/<height> -- that is what answering 0 means, and it is why the pair is never
+// touched off iOS. On iOS AIR's stage IS the screen, so a 402x874 descriptor running on a
+// 440x956 phone must lay out for 440x956: otherwise the frame is pinned to the top-left
+// corner and the right/bottom of the screen stays black (G57). The descriptor pair stays
+// the DESIGN size and the fallback for when no screen can be read -- see Stage_showWindow.
+// Without the window backend there is no stage to size, so the pair is left alone.
+static inline int as_window_initial_stage_size(int* w, int* h) {
+#ifdef ASC_USE_WINDOW
+    return sk_window_stage_size(w, h);
+#else
+    (void)w; (void)h;
+    return 0;
 #endif
 }
 // Register the multi-touch callback (one per process; it carries the window id) and
@@ -13951,6 +13970,11 @@ static inline int as_display_usable_bounds(int i, int* x, int* y, int* w, int* h
 static inline int as_display_resize_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_screen_color_depth(void) { return 32; }
 static inline double as_window_device_scale(int w, int h, int* pw, int* ph) { if (pw) *pw = w; if (ph) *ph = h; (void)w; (void)h; return 1.0; }
+// The pure-C face of the iOS stage-size query: no window and no screen, so the caller
+// keeps the descriptor pair -- which is what answering 0 means. Without this stub the
+// generated Stage_showWindow does not compile in a pure-C build (measured: every
+// non-Skia example failed with "call to undeclared function").
+static inline int as_window_initial_stage_size(int* w, int* h) { (void)w; (void)h; return 0; }
 static inline double as_window_display_refresh(int win) { (void)win; return 0.0; }
 // No window backend: no event pump, so no touch can arrive and nothing can be injected.
 static inline void as_touch_set_cb(void (*cb)(int, int, double, double, double, int, int, const char*)) { (void)cb; }

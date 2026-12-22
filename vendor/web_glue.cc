@@ -444,6 +444,18 @@ int sk_window_get_stage_full_size(int* w, int* h) {
   return sk_window_get_display_size(w, h);
 }
 
+// The iOS rule "the stage IS the screen" (G57) has no web analogue: the page's
+// canvas is sized by the descriptor / the HTML, not by the display, so this
+// answers 0 and the caller keeps the pair it was given. The symbol must exist
+// all the same — the generated C calls it under ASC_USE_WINDOW on every target,
+// and a native-only definition links clean here and fails at wasm-ld time (the
+// seam-parity pin in test/unit/platform.ts exists for exactly that).
+int sk_window_stage_size(int* w, int* h) {
+  (void)w;
+  (void)h;
+  return 0;
+}
+
 // The browser exposes no physical display refresh rate, so return 0 and let the
 // frame pacer derive it itself: main_loop measures the rAF callback interval and
 // paces in whole vsync ticks (see the pacer comment there). Returning a rate

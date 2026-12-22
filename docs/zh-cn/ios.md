@@ -186,9 +186,18 @@ bounds 就是宿主视图的尺寸 —— 写进去什么，窗口就长多大�
 平均中间像素 1.49（模拟器 1.64）、峰值 229、触摸往返 1.0、tour PASS 11 checks。不声明仍是 AIR 的
 standard 口径（1x），清晰度差别是设计使然。
 
-**high 下舞台小于屏幕的设备不再留黑边。** high 下帧是**窗口尺寸**的，窗口臂按 `pw / w` 把描述符
-舞台缩放铺满它（真机 402×874 的舞台按 3.28 铺满 440×956 的窗口），因此 high 下看不到 G57 的
-右/下黑边；standard 口径下帧仍是舞台尺寸，黑边照旧（见 G57）。
+**舞台尺寸取屏幕，不取描述符（G57）。** 初始窗口的逻辑尺寸在 iOS 上改取 `UIScreen.bounds`
+（点、当前接口方向）：`ios_present.mm` 的 `ios_screen_bounds` 读它，`window_glue.cc` 的
+`sk_window_stage_size` **只在 `ASC_IOS` 下**改写这一对，其余平台与取不到屏幕时一律答 0、**不动
+调用者的数**（描述符宽高仍是 design 尺寸与兜底）。web 胶水同样提供这个符号并答 0（canvas 才是
+那里的舞台），纯 C 运行时亦然 —— 生成的 `Stage_showWindow` 无条件调用它，少一个桩就是全量
+examples 编译不过（实测）。
+
+实测 iPhone 17 Pro Max（屏幕 440×956）跑 402×874 的描述符：修前帧按 402×874 钉在左上角，
+x≥402 pt / y≥874 pt 起全黑；修后 `stage 440x956` = 屏幕，standard 与 high 两种口径的截屏右/下
+边缘采样均为 **0/40 黑**，触摸往返 1.0。**舞台坐标系仍由 `scaleMode` 决定**：noScale 的舞台就是
+屏幕（1:1），showAll 仍是描述符 design 尺寸、内容按 `min(lw/dw, lh/dh)` 铺满 —— 两种都不再有
+黑边。
 
 ## 6. 签名与 `.ipa`
 
@@ -221,6 +230,9 @@ standard 口径（1x），清晰度差别是设计使然。
   * 两指点击：两个 finger id，**先落下者 `isPrimaryTouchPoint=true`、后落下者 `false`**，
     抬起时各自归位；
   * `pressure` 恒 0（`SDL_TouchFingerEvent` 不带压力）。
+* 舞台尺寸（真机 + 模拟器，`ui-demo/ios-touch-demo`）：402×874 的描述符在 iPhone 17 Pro Max
+  （屏幕 440×956）上修后报 `stage 440x956`，模拟器报 `stage 402x874`（屏幕同尺寸）；两种分辨率
+  口径的 tour 均 PASS，截屏右/下边缘采样 0/40 黑（修前 standard 口径 x≥402 pt / y≥874 pt 全黑）。
 * 能力面（真机）：`vendor/window_glue.cc` 在 `ASC_IOS` 下**按平台答**
   `supportsTouchEvents = true` / `touchscreenType = "finger"` —— SDL 的 UIKit 驱动在窗口
   创建时才注册触摸设备，按设备列表答会让 init 里的能力判断漏掉触摸（修复前真机启动瞬间答
@@ -235,10 +247,8 @@ standard 口径（1x），清晰度差别是设计使然。
   `<容器>/Documents` 取回）。
 * **触摸派发按命中测试**：只有落在某个显示对象上的触点才派发 `TouchEvent`（与 AIR 同口径），
   探针若只有一块移动的图形，落在图形外的点击**不派发**——这不是丢事件。
-* **舞台尺寸取描述符而非屏幕**：iOS 窗口臂的 `stage.stageWidth/Height` 仍是描述符里的宽高
-  （实测 440×956），而设备屏幕是 402×874 —— AIR 在 iOS 上舞台就是屏幕。上屏几何修好（§5）
-  之后，超出屏幕的部分按 AIR 口径在右/下边缘裁掉（左上角 1:1 对齐），但**舞台尺寸本身**与
-  AIR 的差异仍在（未立项）。
+* ~~**舞台尺寸取描述符而非屏幕**~~：**已修（§5 末段）** —— 初始窗口的逻辑尺寸在 iOS 上取
+  `UIScreen.bounds`，`noScale` 的舞台即屏幕；`showAll` 仍保留描述符 design 尺寸（AIR 口径）。
 * **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
 * AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
 * AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。

@@ -259,6 +259,40 @@ double sk_window_probe_scale(int w, int h, int highdpi, int* pw, int* ph) {
   return (w > 0) ? (double)dw / (double)w : 1.0;
 }
 
+#if defined(ASC_IOS)
+// The screen's size in UIKit points (vendor/ios_present.mm).
+extern int ios_screen_bounds(double* w, double* h);
+#endif
+
+// The stage size an app's INITIAL window must be laid out for.
+//
+// Everywhere but iOS this is the caller's own w x h -- AIR's descriptor
+// <width>/<height> -- so the pair is left untouched and this answers 0. On iOS AIR's
+// stage IS the screen: a 402x874 descriptor on a 440x956 phone used to rasterize a
+// 402x874 frame, pin it to the top-left corner and leave the right 38pt and the bottom
+// 82pt black (G57; measured in ui-demo/ios-touch-demo's device screenshot). The window
+// SDL creates there is full-screen whatever size it is asked for, so the only thing
+// that was wrong was the STAGE the frame is built for.
+//
+// The caller keeps the descriptor pair as the DESIGN size (showAll scales against it)
+// and as the fallback for when no screen can be read -- see Stage_showWindow.
+int sk_window_stage_size(int* w, int* h) {
+#if defined(ASC_IOS)
+  double sw = 0.0, sh = 0.0;
+  if (!ios_screen_bounds(&sw, &sh)) return 0;
+  int iw = (int)(sw + 0.5);
+  int ih = (int)(sh + 0.5);
+  if (iw <= 0 || ih <= 0) return 0;
+  if (w) *w = iw;
+  if (h) *h = ih;
+  return 1;
+#else
+  (void)w;
+  (void)h;
+  return 0;
+#endif
+}
+
 // Screen size for Stage.fullScreenWidth/Height and
 // Capabilities.screenResolutionX/Y, in **logical** units (AIR calls them DIP).
 //

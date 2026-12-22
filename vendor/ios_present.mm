@@ -278,4 +278,25 @@ double ios_screen_scale(void) {
   return s != nil ? (double)s.scale : 0.0;
 }
 
+// The screen's size in UIKit POINTS, in the current interface orientation.
+//
+// This is what an iOS stage is sized from: AIR's stage on iOS IS the screen, so a
+// descriptor that says 402x874 on a 440x956 phone must still lay out for 440x956
+// (measured before this existed: the frame was pinned to the top-left corner and the
+// right 38pt plus the bottom 82pt stayed black -- G57). The descriptor's own
+// <width>/<height> are only the fallback for when no screen can be read.
+//
+// Read on the main thread like every other UIKit query in this file. Answers 0 when
+// there is no screen (or it reports an empty size), and the caller then keeps the
+// descriptor size rather than inventing one.
+int ios_screen_bounds(double* w, double* h) {
+  UIScreen *s = [UIScreen mainScreen];
+  if (s == nil) return 0;
+  CGSize size = s.bounds.size;
+  if (size.width <= 0 || size.height <= 0) return 0;
+  if (w) *w = (double)size.width;
+  if (h) *h = (double)size.height;
+  return 1;
+}
+
 }  // extern "C"

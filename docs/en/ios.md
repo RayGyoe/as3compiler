@@ -223,10 +223,21 @@ average 1.49 intermediate pixels (1.64 on the Simulator), peak 229, touch round 
 PASS 11 checks. Omitting it is still AIR's standard (1x) behaviour; the sharpness difference is by
 design.
 
-**Under `high`, a device whose stage is smaller than its screen no longer shows the black bars.**
-The frame is window-sized under `high` and the window arm scales the descriptor stage to fill it
-(a 402x874 stage at 3.28 across a 440x956 window on the device), so G57's right/bottom bars are
-gone; in the standard case the frame is still stage-sized and the bars remain (see G57).
+**The stage takes its size from the SCREEN, not from the descriptor (G57).** An initial window's
+logical size on iOS is `UIScreen.bounds` (points, current interface orientation): `ios_screen_bounds`
+in `ios_present.mm` reads it and `sk_window_stage_size` in `window_glue.cc` rewrites the pair
+**under `ASC_IOS` only** -- every other platform, and iOS when no screen can be read, answers 0 and
+leaves the caller's pair untouched (the descriptor's width/height stay the DESIGN size and the
+fallback). The web glue provides the same symbol and answers 0 (the canvas is the stage there), and
+so does the pure-C runtime: the generated `Stage_showWindow` calls it unconditionally, so a missing
+stub breaks every non-Skia example (measured).
+
+Measured on an iPhone 17 Pro Max (440x956 screen) running a 402x874 descriptor: before, the frame
+was pinned to the top-left corner at 402x874 and everything from x=402pt / y=874pt on was black;
+after, `stage 440x956` equals the screen, and BOTH resolution modes screenshot with **0/40 black**
+samples along the right and bottom edges, touch round trip 1.0. **The stage's coordinate space is
+still the `scaleMode`'s business**: a noScale stage IS the screen (1:1), a showAll stage keeps the
+descriptor design size and scales its content by `min(lw/dw, lh/dh)` -- neither shows bars any more.
 
 ## 6. Signing and `.ipa`
 
@@ -285,11 +296,9 @@ gone; in the standard case the frame is still stage-sized and the bars remain (s
 * **Touch dispatch is hit-tested**: only a point that lands on a display object dispatches
   `TouchEvent` (same rule as AIR), so a probe whose only shape is a moving box dispatches
   nothing for taps outside that box -- that is not a lost event.
-* **The stage takes its size from the descriptor, not from the screen**: the iOS windowed arm
-  still reports the descriptor's width/height for `stage.stageWidth/Height` (measured 440x956)
-  while the device screen is 402x874 -- on iOS, AIR's stage IS the screen. With the present
-  geometry fixed (§5) an oversized stage clips at the right/bottom edge (AIR's behaviour,
-  top-left 1:1), but the **stage size itself** still differs from AIR (not yet scoped).
+* ~~**The stage takes its size from the descriptor, not from the screen**~~: **fixed (end of §5)**
+  -- an initial window's logical size on iOS is `UIScreen.bounds`, so a noScale stage IS the screen;
+  a showAll stage still keeps the descriptor design size (AIR's behaviour).
 * **Transparent windows**: iOS has no Cocoa layer-hosting, so a transparent window is
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing

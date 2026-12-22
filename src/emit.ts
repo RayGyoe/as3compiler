@@ -36154,6 +36154,19 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('#endif');
     this.line('st->stage_w = (int)width; st->stage_h = (int)height;');
     this.line('#endif');
+    // iOS: AIR's stage IS the screen, so an initial window must be laid out for the
+    // screen's size in points rather than the descriptor's <width>/<height>. Measured
+    // before this: a 402x874 descriptor on a 440x956 phone rasterized a 402x874 frame,
+    // pinned it to the top-left corner, and left the right 38pt and the bottom 82pt black
+    // (G57). The helper answers 0 off iOS -- and when no screen can be read -- so desktop
+    // and web keep the descriptor pair untouched.
+    //
+    // The pair above stays the DESIGN size (showAll scales against it) and the fallback;
+    // only the client/stage size follows the screen, and the stage size itself is derived
+    // from w->lw/w->lh by ASC_window_apply_stage_size exactly as a resize does -- so a
+    // noScale stage answers the screen and a showAll stage still answers the descriptor.
+    this.line('int ios_sw = 0, ios_sh = 0;');
+    this.line('if (as_window_initial_stage_size(&ios_sw, &ios_sh)) { width = ios_sw; height = ios_sh; }');
     this.line('w->lw = (int)width; w->lh = (int)height;');
     this.line('w->pw = (int)width; w->ph = (int)height;');
     this.line('int fullscreen = (st->display_state != NULL && (strcmp(st->display_state, "fullScreen") == 0 || strcmp(st->display_state, "fullScreenInteractive") == 0)) ? 1 : 0;');

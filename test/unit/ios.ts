@@ -46,6 +46,8 @@ export function checkIos(): string[] {
   const glue = readNorm(join(root, 'vendor', 'window_glue.cc'));
   const entry = readNorm(join(root, 'vendor', 'ios_entry.mm'));
   const present = readNorm(join(root, 'vendor', 'ios_present.mm'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
 
   // ---- target selection ----
   ok(/return opts\.device \? 'arm64-apple-ios' : 'arm64-apple-ios-simulator';/.test(ios),
@@ -207,6 +209,29 @@ export function checkIos(): string[] {
   ok(/host->sub\.masksToBounds = NO;/.test(present) && /root\.layer\.masksToBounds = NO;/.test(present)
     && !/\.masksToBounds = YES/.test(present),
     'the presenter must not clip: masksToBounds = YES with an oversized frame cropped the TOP of the stage');
+
+  // ---- stage size: AIR's iOS stage IS the screen (G57) ----
+  // Measured on an iPhone 17 Pro Max (screen 440x956pt) running a 402x874 descriptor:
+  // the frame was pinned to the top-left corner and everything from x=402pt / y=874pt
+  // on was black. SDL's window there is full-screen whatever size it is asked for, so
+  // the only wrong number was the STAGE the frame is built for.
+  ok(/int ios_screen_bounds\(double\* w, double\* h\) \{[\s\S]{0,300}UIScreen \*s = \[UIScreen mainScreen\];[\s\S]{0,200}CGSize size = s\.bounds\.size;[\s\S]{0,200}if \(size\.width <= 0 \|\| size\.height <= 0\) return 0;/.test(present),
+    'the screen size comes from UIScreen.bounds in POINTS, and an empty/absent screen answers 0 (the descriptor then stays the fallback)');
+  ok(/int sk_window_stage_size\(int\* w, int\* h\) \{[\s\S]{0,120}#if defined\(ASC_IOS\)[\s\S]{0,300}if \(!ios_screen_bounds\(&sw, &sh\)\) return 0;[\s\S]{0,300}#else[\s\S]{0,120}\(void\)w;[\s\S]{0,40}\(void\)h;[\s\S]{0,40}return 0;/.test(glue),
+    'the glue answers the screen size on iOS only, and answers 0 WITHOUT touching the pair everywhere else');
+  ok(/extern int sk_window_stage_size\(int\* w, int\* h\);/.test(runtime)
+    && /static inline int as_window_initial_stage_size\(int\* w, int\* h\) \{\s*#ifdef ASC_USE_WINDOW\s*return sk_window_stage_size\(w, h\);\s*#else\s*\(void\)w; \(void\)h;\s*return 0;\s*#endif/.test(runtime),
+    'the runtime helper is a no-op without the window backend (an offscreen build has no stage to size)');
+  // Stage_showWindow calls it unconditionally, so the PURE-C block (ASC_USE_SKIA
+  // undefined) needs its own stub: measured, without it every non-Skia example failed
+  // to compile with "call to undeclared function 'as_window_initial_stage_size'".
+  ok(/static inline int as_window_initial_stage_size\(int\* w, int\* h\) \{ \(void\)w; \(void\)h; return 0; \}/.test(runtime),
+    'the pure-C runtime answers 0 for the stage-size query too -- the generated call is unconditional, so a missing stub breaks every non-Skia build');
+  ok(/w->design_w = \(int\)width; w->design_h = \(int\)height;[\s\S]{0,4000}if \(as_window_initial_stage_size\(&ios_sw, &ios_sh\)\) \{ width = ios_sw; height = ios_sh; \}[\s\S]{0,200}w->lw = \(int\)width; w->lh = \(int\)height;/.test(emit),
+    'the initial window takes the screen size AFTER design_w/h is recorded from the descriptor and BEFORE the client/stage size is derived');
+  ok(!/as_window_initial_stage_size\(&ios_sw, &ios_sh\)\) \{[^}]*design_w/.test(emit)
+    && !/as_window_initial_stage_size\(&ios_sw, &ios_sh\)\) \{[^}]*stage_w/.test(emit),
+    'the override must change neither the design size nor stage_w directly -- a showAll stage still answers the descriptor and a noScale one is re-derived from w->lw/lh by ASC_window_apply_stage_size');
 
   // ---- device signing ----
   ok(/const cms = spawnSync\('security', \['cms', '-D', '-i', path\]/.test(ios),
