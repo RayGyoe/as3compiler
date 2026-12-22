@@ -115,11 +115,30 @@ Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents
 * 触摸（`examples/touch`，真实 SDL 队列）：7 个 begin/move/end 事件，双指 primary 闩锁
   正确；`Multitouch.maxTouchPoints` 如实答 `0`（SDL2 无硬件上限查询）。
 * 真机（iPhone 17 Pro Max / iOS 27.3）：`devicectl` 安装 + `--console` 启动，
-  `iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕目视确认。
+  `iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕截屏确认（见下）。
+* 真机截屏：`devicectl device capture screenshot --destination <png>`（实测 1320×2868，
+  iPhone 17 Pro Max）——白底 + 绿色矩形，与模拟器一致。
+* 真机触摸（XCUITest 驱动；探针与工程在 `temp/ios-touch/`，机器相关不入库）：runner
+  `launch()` 后 3 次单点、1 次拖拽、1 次两指点击**全部到达**：
+  * 单点：`touchBegin`/`touchEnd` 的 `stageX`/`stageY` 与屏幕点 1:1（探针 stage 440×956
+    对齐窗口；~1e-6 误差来自 SDL 归一化坐标乘窗口尺寸）；
+  * 拖拽：`touchBegin`(40,100) + 21 条 `touchMove`（x 单调 53→260，y 恒 100）+
+    `touchEnd`(260,100)；
+  * 两指点击：两个 finger id，**先落下者 `isPrimaryTouchPoint=true`、后落下者 `false`**，
+    抬起时各自归位；
+  * `pressure` 恒 0（`SDL_TouchFingerEvent` 不带压力）。
 
 ## 8. 已知缺口
 
-* **真机像素与触摸**：devicectl 没有截图通道，真机画面靠目视；真机触摸注入需要 XCUITest。
+* **能力面查询时机（遗留）**：程序启动瞬间 SDL 窗口尚未创建，`Multitouch.supportsTouchEvents`
+  答 `false`、`Capabilities.touchscreenType` 答 `"none"`；窗口建好后（第 5 帧实测）才答
+  `true` / `"finger"`。在 init 里按能力面分支的程序会漏掉触摸 —— AIR 按硬件答，这是缺口。
+* **XCUITest 必须自己 `launch()`**：对 `devicectl device process launch` 已起的进程用
+  `activate()`，XCTest 取不到无障碍主窗口（`Error getting main window kAXErrorServerNotFound`）；
+  由 runner `launch()` 之后才可驱动（代价是 `--console` 流随旧进程结束，证据改从
+  `<容器>/Documents` 取回）。
+* **触摸派发按命中测试**：只有落在某个显示对象上的触点才派发 `TouchEvent`（与 AIR 同口径），
+  探针若只有一块移动的图形，落在图形外的点击**不派发**——这不是丢事件。
 * **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
 * AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
 * AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。

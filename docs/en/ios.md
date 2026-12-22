@@ -135,12 +135,38 @@ surface on the next frame.
   correct two-finger primary latching; `Multitouch.maxTouchPoints` truthfully answers `0`
   (SDL2 has no hardware maximum query).
 * Device (iPhone 17 Pro Max / iOS 27.3): `devicectl` install + `--console` launch,
-  `iosframe: stage 300x200` / `frames ok`, the process stays alive, screen confirmed by eye.
+  `iosframe: stage 300x200` / `frames ok`, the process stays alive, screen confirmed by
+  screenshot (below).
+* Device screenshot: `devicectl device capture screenshot --destination <png>` (measured
+  1320x2868 on an iPhone 17 Pro Max) -- white stage plus the green rectangle, matching
+  the Simulator.
+* Device touch (driven by XCUITest; the probe and project live in `temp/ios-touch/`,
+  machine specific and not tracked): after the runner `launch()`es the app, three single
+  taps, one drag and one two-finger tap ALL arrive:
+  * taps: `touchBegin`/`touchEnd` report `stageX`/`stageY` 1:1 with the screen point (the
+    probe's stage is 440x956 to match the window; the ~1e-6 error comes from SDL's
+    normalised coordinates times the window size);
+  * drag: `touchBegin`(40,100) + 21 `touchMove`s (x monotonic 53 -> 260, y constant 100)
+    + `touchEnd`(260,100);
+  * two-finger tap: two finger ids, the one that lands first reports
+    `isPrimaryTouchPoint=true` and the second `false`, and each end reports its own;
+  * `pressure` is always 0 (`SDL_TouchFingerEvent` carries none).
 
 ## 8. Known gaps
 
-* **Device pixels and touch**: devicectl has no screenshot channel, so the device picture
-  is confirmed by eye; device touch injection needs XCUITest.
+* **Capability query timing (outstanding)**: at program start the SDL window does not exist
+  yet, so `Multitouch.supportsTouchEvents` answers `false` and `Capabilities.touchscreenType`
+  answers `"none"`; once the window exists (measured at frame 5) they answer `true` /
+  `"finger"`. A program that branches on the capability face in its init therefore misses
+  touch -- AIR answers from the hardware, so this is a gap of ours.
+* **XCUITest has to `launch()` the app itself**: `activate()` on a process started by
+  `devicectl device process launch` cannot find the accessibility main window
+  (`Error getting main window kAXErrorServerNotFound`); only a runner `launch()` can drive
+  it (the cost is that the `--console` stream ends with the old process, so evidence is
+  pulled back from `<container>/Documents` instead).
+* **Touch dispatch is hit-tested**: only a point that lands on a display object dispatches
+  `TouchEvent` (same rule as AIR), so a probe whose only shape is a moving box dispatches
+  nothing for taps outside that box -- that is not a lost event.
 * **Transparent windows**: iOS has no Cocoa layer-hosting, so a transparent window is
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing
