@@ -233,6 +233,14 @@ x≥402 pt / y≥874 pt 起全黑；修后 `stage 440x956` = 屏幕，standard �
 * 舞台尺寸（真机 + 模拟器，`ui-demo/ios-touch-demo`）：402×874 的描述符在 iPhone 17 Pro Max
   （屏幕 440×956）上修后报 `stage 440x956`，模拟器报 `stage 402x874`（屏幕同尺寸）；两种分辨率
   口径的 tour 均 PASS，截屏右/下边缘采样 0/40 黑（修前 standard 口径 x≥402 pt / y≥874 pt 全黑）。
+* **`Multitouch.mapTouchToMouse`（AIR 3）**：默认 `true`，与 AIR 一致 —— 触摸**除了**
+  `TouchEvent` 还会派发映射出来的鼠标事件。SDL 自己就在做这个映射
+  （`src/events/SDL_touch.c`，那些事件带 `mouseID == SDL_TOUCH_MOUSEID`），所以这个开关是一条
+  **按 mouseID 的过滤**：置 `false` 时丢掉映射出来的 motion / down / up，**真实鼠标不受影响**
+  （鼠标的 id 是设备 id，不是 `SDL_TOUCH_MOUSEID`）。实测（`ui-demo/ios-touch-demo` 的 XCUITest
+  真手指臂）：关掉之前一次真实点击会让控件触发**两次**（按钮 `clicks=2`、勾选框翻两次回到
+  原状）；关掉之后 `clicks=1` / `cbA=true`，该臂 **31 项全绿**。合成触摸
+  （`Stage.dispatchTouch`）只推手指事件，**看不到**这个差异。
 * 能力面（真机）：`vendor/window_glue.cc` 在 `ASC_IOS` 下**按平台答**
   `supportsTouchEvents = true` / `touchscreenType = "finger"` —— SDL 的 UIKit 驱动在窗口
   创建时才注册触摸设备，按设备列表答会让 init 里的能力判断漏掉触摸（修复前真机启动瞬间答

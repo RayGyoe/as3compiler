@@ -3862,10 +3862,15 @@ export class SymbolTable {
         ['supportsTouchEvents', { returnType: { kind: 'bool' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
         ['supportsGestureEvents', { returnType: { kind: 'bool' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
         ['supportedGestures', { returnType: { kind: 'vector', elem: { kind: 'string' } }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
+        // AIR 3. "When true, the default, the AIR runtime dispatches a mouse event in
+        // addition to a touch event for touch inputs." A touch-first framework turns it
+        // off: it owns tap-vs-drag, and a mapped mouse press cannot be taken back.
+        ['mapTouchToMouse', { returnType: { kind: 'bool' }, params: [], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: true, isSetter: false }],
       ]),
       setters: new Map(),
       staticSetters: new Map([
         ['inputMode', { returnType: { kind: 'void' }, params: [{ name: 'value', type: 'String', defaultValue: null, isRest: false }], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: false, isSetter: true }],
+        ['mapTouchToMouse', { returnType: { kind: 'void' }, params: [{ name: 'value', type: 'Boolean', defaultValue: null, isRest: false }], owner: 'Multitouch', visibility: 'public', isStatic: true, isFinal: false, isGetter: false, isSetter: true }],
       ]),
       constructor: { params: [] },
       superClass: 'Object',

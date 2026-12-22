@@ -2319,6 +2319,22 @@ static sk_touch_cb g_on_touch = NULL;
 
 void sk_touch_set_cb(sk_touch_cb cb) { g_on_touch = cb; }
 
+// AIR's Multitouch.mapTouchToMouse (AIR 3, default TRUE): "the AIR runtime dispatches
+// a mouse event in addition to a touch event for touch inputs". SDL performs that
+// emulation itself (src/events/SDL_touch.c) and stamps those events with mouseID
+// SDL_TOUCH_MOUSEID, so the flag is a filter on that id -- a real mouse carries a
+// device id and is never touched by it.
+//
+// The off switch is not cosmetic: a touch-first framework owns tap-vs-drag, and a
+// mapped mouse press cannot be taken back once a widget has seen it. Measured with
+// XCUITest on a real finger: one tap fired a button's click TWICE (once from the
+// touch, once from SDL's mapped mouse press), and a checkbox toggled twice, i.e. back
+// to where it started. A synthetic tour cannot see it -- Stage.dispatchTouch pushes
+// finger events only.
+static int g_map_touch_to_mouse = 1;
+void sk_window_set_map_touch_to_mouse(int v) { g_map_touch_to_mouse = v ? 1 : 0; }
+static int sk_mouse_from_touch(Uint32 which) { return which == (Uint32)SDL_TOUCH_MOUSEID; }
+
 // Inject a synthetic finger event into SDL's queue. This is the test seam that makes
 // the touch path verifiable on a machine with NO touch hardware: the event still
 // travels SDL_PushEvent -> sk_run_loop -> on_touch, so the pump, the coordinate
@@ -2529,6 +2545,8 @@ static void sk_run_loop(void) {
           // SIZE_CHANGED/RESIZED are handled by live_resize_watch during pump.
           break;
         case SDL_MOUSEMOTION:
+          // A mapped touch is not a hovering pointer (see g_map_touch_to_mouse).
+          if (!g_map_touch_to_mouse && sk_mouse_from_touch(e.motion.which)) break;
           // A system drag owns the pointer: re-place the frame first so the
           // mouseMove the app sees already describes the new geometry, which is
           // the order AIR's own drag loop produces.
@@ -2539,6 +2557,7 @@ static void sk_run_loop(void) {
           }
           break;
         case SDL_MOUSEBUTTONDOWN:
+          if (!g_map_touch_to_mouse && sk_mouse_from_touch(e.button.which)) break;
           // Right button (阶段二百八十九): only the down event reaches AS3 from here --
           // the context menu pops up right after it, inside the same call, and while a
           // Cocoa menu is tracking it owns the event stream, so the matching up/click
@@ -2573,6 +2592,7 @@ static void sk_run_loop(void) {
           }
           break;
         case SDL_MOUSEBUTTONUP:
+          if (!g_map_touch_to_mouse && sk_mouse_from_touch(e.button.which)) break;
           // The left-button drag latch is cleared first: it is independent of what
           // the right button does, and the right-button branches below all break.
           if (e.button.button == SDL_BUTTON_LEFT) c->sys_drag = 0;

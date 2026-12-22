@@ -456,6 +456,13 @@ int sk_window_stage_size(int* w, int* h) {
   return 0;
 }
 
+// Multitouch.mapTouchToMouse has no web analogue to switch: the DOM delivers
+// touch and mouse events as separate streams and never maps one to the other, so
+// there is nothing to filter. The symbol must exist all the same -- the generated C
+// calls it under ASC_USE_WINDOW on every target (see the seam-parity pin in
+// test/unit/platform.ts).
+void sk_window_set_map_touch_to_mouse(int v) { (void)v; }
+
 // The browser exposes no physical display refresh rate, so return 0 and let the
 // frame pacer derive it itself: main_loop measures the rAF callback interval and
 // paces in whole vsync ticks (see the pacer comment there). Returning a rate

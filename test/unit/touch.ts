@@ -182,13 +182,15 @@ export function checkTouch(): string[] {
   ok(/Multitouch\* Multitouch_new\(void\) \{ as_throw\(Error_new\(\(char\*\)"Error #2012: Multitouch\$ class cannot be instantiated\.", 2012\)\); return NULL; \}/.test(emitted),
     'new Multitouch() must throw #2012 (AIR: the class cannot be instantiated)');
 
-  // ---- symbols: the AIR shape, and the one property we deliberately do NOT have ----
+  // ---- symbols: the AIR shape ----
   ok(/\['maxTouchPoints', \{ returnType: \{ kind: 'int' \}/.test(symbolsSrc),
     'maxTouchPoints is an int in AIR, not a Number');
-  // The comment in symbols.ts NAMES the property to explain why it is missing, so
-  // this must look for the DECLARATION, not the word.
-  ok(!/\['mapTouchToMouse',/.test(symbolsSrc),
-    'mapTouchToMouse must stay absent until the touch->mouse mapping exists (a flag we cannot honour is worse than no flag)');
+  // mapTouchToMouse USED to be pinned as deliberately absent ("a flag we cannot honour
+  // is worse than no flag"). The mapping now exists -- SDL's emulated mouse events are
+  // filtered by mouseID when the flag is off -- so the property is declared and the
+  // invariants below pin that it is actually honoured. See the section at the end.
+  ok(/\['mapTouchToMouse',/.test(symbolsSrc),
+    'mapTouchToMouse is declared now that the glue can honour it');
   ok(/this\.classMap\.set\('TouchEventIntent', \{[\s\S]{0,1600}?isFinal: true/.test(symbolsSrc),
     'TouchEventIntent must exist and be final');
 
@@ -243,6 +245,40 @@ export function checkTouch(): string[] {
     && /if \(!c->touch_has_primary\) \{ c->touch_primary = fid; c->touch_has_primary = 1; primary = 1; \}/.test(glue)
     && !/c->touch_primary == 0/.test(glue),
     'an SDL_FingerID of 0 is legal, so the latch must not use it as the empty sentinel');
+
+  // ---- Multitouch.mapTouchToMouse (AIR 3) ----
+  //
+  // AIR's default is TRUE: "the AIR runtime dispatches a mouse event in addition to a
+  // touch event for touch inputs". SDL performs that mapping itself and stamps the
+  // events with mouseID SDL_TOUCH_MOUSEID (src/events/SDL_touch.c), so the property is
+  // a filter on that id. Without the off switch a touch-first framework double-fires
+  // every tap -- measured with XCUITest on a real finger: one tap fired a button's
+  // click twice and a checkbox toggled twice, i.e. back to where it started.
+  ok(/\['mapTouchToMouse', \{ returnType: \{ kind: 'bool' \}[\s\S]{0,200}?isGetter: true, isSetter: false \}\]/.test(symbolsSrc),
+    'Multitouch.mapTouchToMouse must be a static getter');
+  ok(/\['mapTouchToMouse', \{ returnType: \{ kind: 'void' \}, params: \[\{ name: 'value', type: 'Boolean'/.test(symbolsSrc),
+    'Multitouch.mapTouchToMouse must be a static setter taking a Boolean');
+  ok(/static int ASC_multitouch_map_touch_to_mouse = 1;/.test(emitted),
+    'the generated default must be AIR\'s: mapTouchToMouse = true');
+  ok(/bool Multitouch_get_mapTouchToMouse_static\(void\* _this\) \{ \(void\)_this; return ASC_multitouch_map_touch_to_mouse != 0; \}/.test(emitted)
+    && /void Multitouch_set_mapTouchToMouse_static\(void\* _this, bool value\) \{ \(void\)_this; ASC_multitouch_map_touch_to_mouse = value \? 1 : 0; as_touch_set_map_to_mouse\(ASC_multitouch_map_touch_to_mouse\); \}/.test(emitted),
+    'the accessors must round-trip the flag AND push it to the glue (the filter lives where the events are read)');
+  ok(/extern void sk_window_set_map_touch_to_mouse\(int v\);/.test(runtimeSrc),
+    'the runtime must declare the seam');
+  ok(/static inline void as_touch_set_map_to_mouse\(int v\) \{\s*#ifdef ASC_USE_WINDOW\s*sk_window_set_map_touch_to_mouse\(v\);\s*#else\s*\(void\)v;\s*#endif\s*\}/.test(runtimeSrc),
+    'the window build must forward the flag to the glue');
+  ok(/static inline void as_touch_set_map_to_mouse\(int v\) \{ \(void\)v; \}/.test(runtimeSrc),
+    'the pure-C build needs its own stub -- without it every non-window example fails to compile');
+  ok(/static int g_map_touch_to_mouse = 1;/.test(glue)
+    && /void sk_window_set_map_touch_to_mouse\(int v\) \{ g_map_touch_to_mouse = v \? 1 : 0; \}/.test(glue)
+    && /static int sk_mouse_from_touch\(Uint32 which\) \{ return which == \(Uint32\)SDL_TOUCH_MOUSEID; \}/.test(glue),
+    'the glue must hold the flag (AIR default true) and key the filter on SDL_TOUCH_MOUSEID');
+  ok((glue.match(/if \(!g_map_touch_to_mouse && sk_mouse_from_touch\(e\.(motion|button)\.which\)\) break;/g) || []).length === 3,
+    'all three mapped phases (motion, button down, button up) must be filtered -- dropping only the press leaves a stray release');
+  ok(!/sk_mouse_from_touch\(e\.(motion|button)\.which\)\) break;[\s\S]{0,80}?g_map_touch_to_mouse = 0;/.test(glue),
+    'the filter must not flip the flag itself (a real mouse must keep working)');
+  ok(/void sk_window_set_map_touch_to_mouse\(int v\) \{ \(void\)v; \}/.test(webSrc),
+    'web needs the same seam symbol (the DOM never maps touch to mouse, so it is a no-op)');
 
   return fails;
 }

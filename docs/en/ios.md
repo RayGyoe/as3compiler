@@ -278,6 +278,16 @@ descriptor design size and scales its content by `min(lw/dw, lh/dh)` -- neither 
   * two-finger tap: two finger ids, the one that lands first reports
     `isPrimaryTouchPoint=true` and the second `false`, and each end reports its own;
   * `pressure` is always 0 (`SDL_TouchFingerEvent` carries none).
+* **`Multitouch.mapTouchToMouse` (AIR 3)**: `true` by default, exactly as in AIR -- a touch
+  dispatches a `TouchEvent` **and** a mapped mouse event. SDL performs that mapping itself
+  (`src/events/SDL_touch.c`, those events carry `mouseID == SDL_TOUCH_MOUSEID`), so the
+  property is a **filter on that id**: set to `false`, the mapped motion / down / up are
+  dropped while a **real mouse is unaffected** (its id is a device id, not
+  `SDL_TOUCH_MOUSEID`). Measured with the XCUITest real-finger arm of
+  `ui-demo/ios-touch-demo`: before the switch, one real tap fired a control **twice** (a
+  button's `clicks=2`, a checkbox toggled twice and landed back where it started); after it,
+  `clicks=1` / `cbA=true` and that arm passes **31 checks**. Synthetic touch
+  (`Stage.dispatchTouch`) pushes finger events only, so it **cannot** see the difference.
 * Capability face (device): under `ASC_IOS`, `vendor/window_glue.cc` answers
   `supportsTouchEvents = true` / `touchscreenType = "finger"` **from the platform** --
   SDL's UIKit driver registers its touch device only when the window is created, so a

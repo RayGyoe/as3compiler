@@ -12875,6 +12875,11 @@ extern int sk_touch_inject(int win, int finger, double x, double y, double press
 extern int sk_touch_max_points(void);
 extern int sk_touch_supports(void);
 extern const char* sk_touch_type(void);
+// AIR's Multitouch.mapTouchToMouse switch (AIR 3). The flag lives in the glue because
+// the filter has to sit where SDL's emulated mouse events are read; pushing it on
+// every set is enough -- the getter answers from the generated static, so no round
+// trip is needed. Web answers a no-op (the DOM never maps touch to mouse).
+extern void sk_window_set_map_touch_to_mouse(int v);
 extern int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* title,
                           int fullscreen,
                           void (*on_mouse)(int, double, double, const char*),
@@ -13122,6 +13127,13 @@ static inline int as_touch_supports(void) {
     return sk_touch_supports();
 #else
     return 0;
+#endif
+}
+static inline void as_touch_set_map_to_mouse(int v) {
+#ifdef ASC_USE_WINDOW
+    sk_window_set_map_touch_to_mouse(v);
+#else
+    (void)v;
 #endif
 }
 static inline const char* as_touch_type(void) {
@@ -13981,6 +13993,10 @@ static inline void as_touch_set_cb(void (*cb)(int, int, double, double, double, 
 static inline int as_touch_inject(int win, int finger, double x, double y, double pressure, const char* type) { (void)win; (void)finger; (void)x; (void)y; (void)pressure; (void)type; return -1; }
 static inline int as_touch_max_points(void) { return 0; }
 static inline int as_touch_supports(void) { return 0; }
+// No event pump, so no touch can arrive and there is nothing to map: the setter is a
+// no-op (the getter still answers from the generated static, so the property reads
+// back what the program set).
+static inline void as_touch_set_map_to_mouse(int v) { (void)v; }
 static inline const char* as_touch_type(void) { return "none"; }
 #endif
 

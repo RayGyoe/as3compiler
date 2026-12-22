@@ -14267,6 +14267,14 @@ Icon* NativeApplication_get_icon(void* _this) { (void)_this; return (Icon*)as_do
     // multi-touch gestures, which is exactly this one.
     this.line('as_vector_string* Multitouch_get_supportedGestures_static(void* _this) { (void)_this; return NULL; }');
     this.line('void Multitouch_set_inputMode_static(void* _this, char* value) { (void)_this; ASC_multitouch_input_mode = value; }');
+    // mapTouchToMouse (AIR 3, default TRUE): whether a touch ALSO dispatches mouse
+    // events. The default is AIR's, so a program that never touches the property keeps
+    // the mapped mouse events it would get on adl; a touch-first framework turns it
+    // off, because a mapped mouse press cannot be taken back once a widget has seen it
+    // (measured with XCUITest: one real tap fired a button's click twice).
+    this.line('static int ASC_multitouch_map_touch_to_mouse = 1;');
+    this.line('bool Multitouch_get_mapTouchToMouse_static(void* _this) { (void)_this; return ASC_multitouch_map_touch_to_mouse != 0; }');
+    this.line('void Multitouch_set_mapTouchToMouse_static(void* _this, bool value) { (void)_this; ASC_multitouch_map_touch_to_mouse = value ? 1 : 0; as_touch_set_map_to_mouse(ASC_multitouch_map_touch_to_mouse); }');
     // `public final class Multitouch` has no public constructor: AIR throws when
     // `new Multitouch()` is called (the reference does not name the error; #2012
     // "<Class>$ class cannot be instantiated." is this runtime's standing shape for
