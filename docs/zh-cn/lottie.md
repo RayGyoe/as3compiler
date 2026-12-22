@@ -2,8 +2,8 @@
 
 > **状态：已完成（阶段四百七十五，v0.4.456）。** `flash.display.Lottie` 在 native、web 与
 > iOS 三端都已实装：`examples/lottie.as` **36 断言全绿**（macOS 实机），web 侧在浏览器里同样
-> **36/36、stderr 空**，iOS 侧在**模拟器**上同样 **36/36、exit 0**（真机只到构建 + 签名 + 链接，
-> 运行期待验，见 §9）。默认构建里**这个类根本不存在**（整类闸门），符号面与 AIR 逐字同构。
+> **36/36、stderr 空**，iOS 侧在**模拟器与真机**上同样 **36/36、exit 0**。默认构建里**这个类
+> 根本不存在**（整类闸门），符号面与 AIR 逐字同构。
 >
 > **验收基准不是 `adl`**：AIR 完全没有矢量动画播放器，没有可对照的运行时。基准是
 > **Skottie 自己的参考渲染**（`temp/lottie-probe/ref.cc` 直接驱动 `Animation` 逐帧出 PNG），
@@ -334,9 +334,9 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
   产出 `libskottie.a` / `libsksg.a` / `libskresources.a`；`src/ios.ts` **零改动** —— 窗口臂的
   `skiaStems` 从 out 目录枚举 `.a`，三归档自动进链接行。iOS 的 include 根是 Skia **源码树**
   （`build-tools/skia-src`），`modules/skottie/**` 直接可达，**不需要** macOS/web 那 6 个
-  vendored 头。实测：模拟器窗口臂 `RESULT passed=36 failed=0`、exit 0；文字层
-  `count=263 bbox=60,139,83,99` 与 macOS CoreText **逐字相同**（iOS 同为 CoreText + Arial，
-  ±6 容差带无需放宽）。
+  vendored 头。实测：模拟器与真机窗口臂均 `RESULT passed=36 failed=0`、exit 0（真机为
+  iPhone 17 Pro Max / iOS 27.3）；文字层两端都是 `count=263 bbox=60,139,83,99`，与 macOS
+  CoreText **逐字相同**（iOS 同为 CoreText + Arial，±6 容差带无需放宽）。
 
 ### 7.2 web 的字体前提
 
@@ -393,7 +393,6 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `kDisableTopLevelClipping` | **不开**，与上游默认一致 |
 | 跨线程回调 | 不适用（无回调面） |
 | Windows 实机 | **未实机**：代码两端同构、web 已浏览器验收，Windows native 待 CI/实机 |
-| iOS 真机运行期 | **未验**：设备版构建 + 签名 + 链接通过（`--ios-device --ios-window`），运行期待真机连上后补 |
 | iOS 无窗口 + native 清单 | **失败**（既有缺口，与 Lottie 无关）：`--ios-headless` 不重写链接集，沿用清单里的 macOS frameworks ⇒ `ld: framework 'ApplicationServices' not found`；窗口臂由 `applyIosWindowedArm` 整体重写，不受影响 |
 
 ---

@@ -2,10 +2,9 @@
 
 > **Status: done (stage 475, v0.4.456).** `flash.display.Lottie` is implemented on native, web and
 > iOS: `examples/lottie.as` passes **36 assertions** (macOS hardware), the web arm passes the same
-> **36/36 in a browser with empty stderr**, and the iOS arm passes the same **36/36 on the Simulator
-> with exit 0** (device: build + sign + link only, runtime still to be verified — see §9). In a
-> default build **the class does not exist at all** (whole-class gate), so the symbol surface stays
-> byte-for-byte AIR.
+> **36/36 in a browser with empty stderr**, and the iOS arm passes the same **36/36 on both the
+> Simulator and the device with exit 0**. In a default build **the class does not exist at all**
+> (whole-class gate), so the symbol surface stays byte-for-byte AIR.
 >
 > **The acceptance baseline is not `adl`**: AIR has no vector-animation player, so there is no runtime
 > to reconcile against. The baseline is **Skottie's own rendering**
@@ -368,9 +367,10 @@ Prerequisite: `font-urls` pointing at an injectable TTF (§7.2).
   **no change** — the window arm's `skiaStems` enumerates the `.a` files in the out directory, so the
   three archives reach the link line automatically. The iOS include root is the Skia **source tree**
   (`build-tools/skia-src`), so `modules/skottie/**` resolves directly and the 6 vendored headers the
-  macOS/web builds need are **not** required here. Measured: the Simulator window arm reports
-  `RESULT passed=36 failed=0` with exit 0, and the text layer's `count=263 bbox=60,139,83,99` is
-  **byte-identical** to macOS CoreText (iOS is CoreText + Arial too, so the ±6 band needs no widening).
+  macOS/web builds need are **not** required here. Measured: both the Simulator and the device window
+  arm report `RESULT passed=36 failed=0` with exit 0 (device: iPhone 17 Pro Max / iOS 27.3), and the
+  text layer's `count=263 bbox=60,139,83,99` is **byte-identical** to macOS CoreText on both (iOS is
+  CoreText + Arial too, so the ±6 band needs no widening).
 
 ### 7.2 The web font prerequisite
 
@@ -430,7 +430,6 @@ prose and the pins would both tell the user that a now-valid name is rejected.
 | `kDisableTopLevelClipping` | **not set**, matching upstream's default |
 | Cross-thread callbacks | not applicable (no callback surface) |
 | Windows real hardware | **not verified on hardware**: the code is isomorphic on both ends and web was verified in a browser; Windows native awaits CI/hardware |
-| iOS device runtime | **not verified**: the device build signs and links (`--ios-device --ios-window`); the runtime awaits a connected device |
 | iOS headless + a native manifest | **fails** (a pre-existing gap, unrelated to Lottie): `--ios-headless` does not rewrite the link set, so the manifest's macOS frameworks are used ⇒ `ld: framework 'ApplicationServices' not found`; the window arm rewrites everything through `applyIosWindowedArm` and is unaffected |
 
 ---
