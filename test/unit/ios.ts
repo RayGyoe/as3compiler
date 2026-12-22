@@ -156,11 +156,57 @@ export function checkIos(): string[] {
   // layer, so the top 82 pt fell off the screen and a TextField drawn at y=40 never
   // appeared -- which read as "text does not render on iOS" while the text engine was
   // in fact fine (identical metrics to macOS, glyph ink in the canvas and the buffer).
-  ok(/host->layer\.bounds = CGRectMake\(0, 0, \(CGFloat\)w, \(CGFloat\)h\);/.test(present)
-    && /host->layer\.position = CGPointMake\(\(CGFloat\)w \/ 2\.0, \(CGFloat\)h \/ 2\.0\);/.test(present),
-    'the frame must be placed by explicit layer geometry (bounds = frame size, top-left pinned to the view origin)');
-  ok(/host->layer\.masksToBounds = NO;/.test(present) && !/host->layer\.masksToBounds = YES/.test(present),
-    'the presenter must not clip its layer: masksToBounds = YES with an oversized frame cropped the TOP of the stage');
+  //
+  // The frame is drawn into a SUBLAYER of the root view's layer, because the root layer's
+  // bounds ARE the host view's size and writing them resizes the SDL window. Measured with
+  // requestedDisplayResolution=high: a 1206x2622 frame's PIXEL size written as 1206x2622
+  // points grew the window, SDL then reported a 3x larger logical size, do_resize rebuilt a
+  // 3x larger surface from it and the next present grew it again -- 402 -> 1206 -> 3618 ->
+  // 10854 points in three frames, while every touch coordinate was divided by a growing
+  // factor (the probe round-tripped 1:1, the next tap answered stageX = 201/9). Even the
+  // right size in points made the window's logical size drift between the frame a touch was
+  // injected on and the frame it was pumped on, and the round trip answered 1.0011 instead
+  // of 1.0 -- which is why the geometry lives on a layer of our own.
+  //
+  // The geometry itself must still be EXPLICIT: measured on an iPhone 17 Pro Max (a
+  // 402x874pt frame in a 440x956pt host), gravity alone left the frame BOTTOM-aligned, the
+  // top 82pt of the screen black. And it must be in POINTS (frame px / raster scale), with
+  // contentsScale = that scale so the frame lands 1:1 on the device (a 1x frame magnified
+  // 3x measures a peak edge contrast of 78 across 6 intermediate pixels, the native 3x
+  // frame 231 across none).
+  ok(/const CGFloat ptW = \(CGFloat\)w \/ \(CGFloat\)scale;/.test(present)
+    && /const CGFloat ptH = \(CGFloat\)h \/ \(CGFloat\)scale;/.test(present)
+    && /host->sub\.frame = CGRectMake\(0, 0, ptW, ptH\);/.test(present)
+    && /host->sub\.contentsScale = \(CGFloat\)scale;/.test(present)
+    && /host->sub\.contentsGravity = kCAGravityTopLeft;/.test(present)
+    && /host->sub\.masksToBounds = NO;/.test(present),
+    'the frame is placed by explicit geometry in POINTS (frame px / raster scale) on our own sublayer, with contentsScale = that scale');
+  ok(/\[root\.layer addSublayer:host->sub\];/.test(present)
+    && !/host->layer\.bounds\s*=/.test(present)
+    && !/host->layer\.position\s*=/.test(present),
+    'the presenter must never write the ROOT view layer\'s geometry -- its bounds ARE the host view\'s size (measured: 402 -> 1206 -> 3618 -> 10854 points, then a 1.0011 touch round trip)');
+  ok(/void sk_ios_present_frame\(void \*host_, const void \*pixels, int w, int h, int rowBytes, double scale\)/.test(present)
+    && /sk_ios_present_frame\(void\* host, const void\* pixels, int w, int h, int rowBytes, double scale\);/.test(glue),
+    'the presenter takes the frame\'s raster scale -- in the definition AND in the glue\'s extern declaration');
+  ok(/double pscale = c->scale;/.test(glue)
+    && /sk_ios_present_frame\(c->ios_host, pixels, w, h, rowBytes, pscale\);/.test(glue),
+    'the iOS presenter must take the recorded raster scale, not re-derive one at present time');
+  ok(/if \(wl > 0 && pw == wpw && ph == wph\) \{/.test(glue)
+    && /c->scale = \(double\)pw \/ \(double\)wl;/.test(glue)
+    && /c->scale = \(w > 0 && pw > 0\) \? \(double\)pw \/ \(double\)w : 1\.0;/.test(glue),
+    'the raster scale is recorded where the frame\'s pixel size is established -- a window-sized frame over the window\'s logical width, an own-buffer frame over the w it was built for');
+  ok(/double scale = sk_window_device_scale\(c->win, &nw, &nh, npw, nph\);[\s\S]{0,240}c->scale = scale;/.test(glue),
+    'a resize re-records the raster scale from the pair it just measured');
+  // Measured on an iPhone 17 Pro Max with high: the window is the whole screen (440pt)
+  // while the frame is still the descriptor size (402pt x 3.0 = 1206px), so dividing the
+  // frame by SDL's logical width answered 2.741 and the stage was magnified 1.094x to
+  // fill the screen (appBar title ink 372px vs 340px on the Simulator) instead of being
+  // shown 1:1. The scale must come from where the frame was built, never from the window.
+  ok(!/sk_window_device_scale\(c->win, &plw, &plh, w, h\)/.test(glue),
+    'the presenter must not divide the frame by SDL\'s window logical size (that is the 1.094x stretch on a device whose stage is smaller than its screen)');
+  ok(/host->sub\.masksToBounds = NO;/.test(present) && /root\.layer\.masksToBounds = NO;/.test(present)
+    && !/\.masksToBounds = YES/.test(present),
+    'the presenter must not clip: masksToBounds = YES with an oversized frame cropped the TOP of the stage');
 
   // ---- device signing ----
   ok(/const cms = spawnSync\('security', \['cms', '-D', '-i', path\]/.test(ios),

@@ -70,7 +70,9 @@ extern "C" void* sk_window_native_handle(int);
 // iOS presents through its own CALayer host (vendor/ios_present.mm): SDL's UIKit
 // driver has no framebuffer path and its renderer does not reach the screen.
 extern "C" void* sk_ios_present_attach(void* uiwindow);
-extern "C" void sk_ios_present_frame(void* host, const void* pixels, int w, int h, int rowBytes);
+// `scale` = the frame's raster scale (frame pixels per point), which the presenter
+// needs because its layer is sized in POINTS -- see sk_ios_present_frame.
+extern "C" void sk_ios_present_frame(void* host, const void* pixels, int w, int h, int rowBytes, double scale);
 extern "C" void sk_ios_present_detach(void* host);
 #endif
 
@@ -695,6 +697,12 @@ struct WinCtx {
   void* pixels;
   int rowBytes;
   int pw, ph;
+  // The frame's RASTER scale: how many frame pixels make one point. Set where the
+  // frame's pixel size is established -- pw / w in sk_window_show (the surface was
+  // built for a w x h LOGICAL size at pw x ph pixels), and do_resize's own scale
+  // afterwards. It must never be re-derived from SDL's window size at present time:
+  // see the iOS branch of present_frame.
+  double scale;
   Uint32 pixfmt;
   // Frame borders (title bar / window edge) for a chrome-decorated window. AIR's
   // NativeWindow.bounds is the OUTER frame rectangle while SDL's window size is
@@ -952,11 +960,24 @@ static void present_frame(WinCtx* c, void* pixels, int w, int h, int rowBytes) {
         c->ios_host = sk_ios_present_attach((void*)info.info.uikit.window);
       }
     }
+    // The presenter needs the frame's RASTER scale (pixels per point) to size its
+    // layer in points and to set contentsScale. Handing it the frame's PIXEL size as
+    // points grew the host view and made the window double as a feedback loop
+    // (measured: 402 -> 1206 -> 3618 -> 10854 points, three frames, high on the
+    // Simulator). It must also NOT be re-derived here from SDL's window size: on iOS
+    // the window can be the whole screen while the frame is still the descriptor/stage
+    // size (G57), and frame_px / window_logical then answers 2.741 for a frame that was
+    // rasterised at 3.0 -- measured on an iPhone 17 Pro Max, the 402pt stage was
+    // magnified 1.094x to fill the 440pt screen (appBar title ink 372 px vs 340 px on
+    // the Simulator) instead of being shown 1:1. c->scale is recorded where the frame's
+    // pixel size is established, which is the only place the pair is consistent.
+    double pscale = c->scale;
+    if (pscale <= 0.0) pscale = 1.0;
     if (sk_trace_present > 0 && sk_trace_present < 4) {
       sk_trace_present++;
-      fprintf(stderr, "trace-present: ios host=%p w=%d h=%d rowBytes=%d\n", c->ios_host, w, h, rowBytes);
+      fprintf(stderr, "trace-present: ios host=%p w=%d h=%d rowBytes=%d scale=%.4f\n", c->ios_host, w, h, rowBytes, pscale);
     }
-    sk_ios_present_frame(c->ios_host, pixels, w, h, rowBytes);
+    sk_ios_present_frame(c->ios_host, pixels, w, h, rowBytes, pscale);
     return;
   }
 #endif
@@ -1026,6 +1047,9 @@ static int do_resize(WinCtx* c) {
   // Device pixel ratio (contentsScaleFactor) + a self-consistent logical size
   // (see sk_window_device_scale for why dividing SDL's two queries is wrong).
   double scale = sk_window_device_scale(c->win, &nw, &nh, npw, nph);
+  // The rebuilt frame is npw x nph pixels for an nw x nh logical size, so this pair
+  // defines the raster scale the iOS presenter must use for it.
+  c->scale = scale;
   if (c->on_resize != NULL) {
     void* ns = c->on_resize(c->win == NULL ? -1 : (int)(c - g_wins), nw, nh, npw, nph, scale);
     if (c->is_gpu) {
@@ -3616,6 +3640,27 @@ int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* titl
   }
   c->surface = surface;
   c->pw = pw; c->ph = ph;
+  // The frame's raster scale for PRESENTATION: how many frame pixels make one point of
+  // the space the frame is mapped onto. Two cases, both measured:
+  //   * the frame's pixel size IS the window's own pixel size -- then the frame was built
+  //     for the WINDOW and maps onto the window's logical size. That is iOS with
+  //     requestedDisplayResolution=high: the probe answers the window's pixels (an iPhone
+  //     17 Pro Max: 1320x2868 for a 440x956pt window) while w/h are still the descriptor's
+  //     402x874, so dividing by w answered 3.28 and the presenter downsampled a 1320px
+  //     frame into 1206 device pixels -- every glyph edge picked up intermediate pixels.
+  //   * otherwise the frame is the buffer the program built for its own w x h logical
+  //     size (the standard-resolution case: 402x874 px for a 402x874 stage inside a
+  //     440x956 window), and pw / w is its raster scale.
+  {
+    int wl = 0, wh = 0, wpw = 0, wph = 0;
+    SDL_GetWindowSize(c->win, &wl, &wh);
+    SDL_GetWindowSizeInPixels(c->win, &wpw, &wph);
+    if (wl > 0 && pw == wpw && ph == wph) {
+      c->scale = (double)pw / (double)wl;
+    } else {
+      c->scale = (w > 0 && pw > 0) ? (double)pw / (double)w : 1.0;
+    }
+  }
 
   // Initial frame (the surface is already rasterized by Stage_showWindow).
   // The streaming texture is created once and updated in place every frame; the
@@ -3799,6 +3844,7 @@ int sk_window_show_metal(int w, int h, const char* title, int fullscreen,
   SDL_GetWindowSizeInPixels(c->win, &pw, &ph);
   double scale = sk_window_device_scale(c->win, &lw, &lh, pw, ph);
   c->pw = pw; c->ph = ph;
+  c->scale = scale;
   if (on_resize) on_resize(id, lw, lh, pw, ph, scale);
 
   // Arm the live-resize watch on the MAIN window too. sk_window_create arms it
@@ -3885,6 +3931,7 @@ int sk_window_show_gpu(int w, int h, const char* title, int fullscreen,
   SDL_GetWindowSizeInPixels(c->win, &pw, &ph);
   double scale = sk_window_device_scale(c->win, &lw, &lh, pw, ph);
   c->pw = pw; c->ph = ph;
+  c->scale = scale;
   if (on_resize) on_resize(id, lw, lh, pw, ph, scale);
 
   // Arm the live-resize watch on the MAIN window, exactly as the macOS entry

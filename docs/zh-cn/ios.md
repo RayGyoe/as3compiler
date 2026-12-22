@@ -154,13 +154,41 @@ SDL 的 UIKit 驱动没有 framebuffer 路径，其 renderer 调用全成功也�
 Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents`（左上对齐、1:1 像素）。
 拷贝是必须的：CoreAnimation 可能持有该图像，而 Skia 下一帧会重写同一块 surface。
 
-帧的落位用**显式几何**：`layer.bounds` 取帧尺寸、`layer.position` 把左上角钉在视图原点
-（anchor 保持默认的 0.5/0.5）、`masksToBounds = NO`，**不依赖 `contentsGravity`**。实测
-（iPhone 16 Pro 模拟器，440×956 的帧放进 402×874 的 layer）：只设
-`kCAGravityTopLeft` + `masksToBounds = YES` 时图像被**底对齐**，顶部 82 pt
-（帧高 − layer 高）整块落到屏幕外——一个只在 y=40 画文字的 app 看上去就是「iOS 不出字」。
-改成显式几何后标尺实测：舞台 `y` 与屏幕点 1:1 对齐（0/40/…/440 与 760/800/840 全部落在
-同一坐标），超出屏幕的部分在右/下边缘裁掉（AIR 口径），不再裁顶。
+帧的落位用**显式几何**，画在**自建 sublayer** 上：`sub.frame` 取帧尺寸**换算成点**
+（帧像素 ÷ 光栅 scale）、原点钉在根视图原点、`masksToBounds = NO`，`sub.contentsScale` 设为
+同一个光栅 scale，帧像素才 1:1 落到设备像素上。实测（iPhone 16 Pro 模拟器，440×956 的帧放进
+402×874 的 layer）：只设 `kCAGravityTopLeft` + `masksToBounds = YES` 时图像被**底对齐**，顶部
+82 pt（帧高 − layer 高）整块落到屏幕外——一个只在 y=40 画文字的 app 看上去就是「iOS 不出字」；
+真机上只靠重力同样底对齐（顶部 82 pt 黑）。超出屏幕的部分在右/下边缘裁掉（AIR 口径），不再裁顶。
+
+**为什么必须是 sublayer、且绝不能写宿主视图的几何。** 呈现走的是**根视图自己的 layer**，它的
+bounds 就是宿主视图的尺寸 —— 写进去什么，窗口就长多大。实测开
+`requestedDisplayResolution=high`：把 1206×2622 的帧像素当 1206×2622 点写进 bounds，窗口被撑大
+→ SDL 报 3 倍大的逻辑尺寸 → `do_resize` 按它重建 3 倍大的 surface → 下一帧再撑大，三帧内
+402 → 1206 → 3618 → 10854 点，触摸坐标同时被越除越大（探针 1:1，随后的点击 `stageX = 201/9`）。
+就算尺寸换算成点是对的，每帧写它仍会与 SDL 的 UIKit 布局打架：窗口逻辑尺寸在「注入触摸的那一
+帧」与「泵出触摸的那一帧」之间漂移，触摸往返实测 **1.0011** 而不是 1.0。sublayer 有自己的几何、
+不动宿主视图 ⇒ 往返恰好 1.0。
+
+**光栅 scale 的取法（两种帧）。** `window_glue.cc` 在帧的像素尺寸确立处记下 `c->scale`：
+帧像素尺寸**等于窗口自身像素尺寸**时（iOS + `high`：探针答的是窗口像素，真机 iPhone 17 Pro Max
+= 1320×2868 对应 440×956 pt 的窗口，而入口的 w/h 仍是描述符的 402×874）按**窗口逻辑宽**换算；
+否则帧是程序按自己 w×h 逻辑尺寸建的缓冲（standard 口径：402×874 px 的舞台放进 440×956 的窗口），
+`pw / w` 就是它的光栅 scale；resize 后用 `do_resize` 自己量出的那一对重记。**不能**在呈现时用
+`帧像素 ÷ 窗口逻辑宽` 一刀切：standard 口径下它答 0.914，会把 402 px 的帧拉伸铺满 440 pt；也
+**不能**一律 `pw / w`：真机 high 下它答 3.28，呈现器把 1320 px 的帧缩进 1206 设备像素，实测每个
+字形边缘都多出中间像素（平均 2.79，模拟器 1.64）。
+
+**高分辨率实测**：不声明 `requestedDisplayResolution` 时窗口臂按 1 pt = 1 px 光栅
+（`as_window_device_scale` 在没有 `ASC_DISPLAY_HIGH` 时答 1.0）、CoreAnimation 放大 3 倍——
+模拟器上 appBar 标题边峰值对比 78、过渡带 6 个中间像素；声明 `high` 后是原生 3x，同一条边峰值
+231、**0 个中间像素**，且全程无 `s3d_trace resize`。真机（iPhone 17 Pro Max）同样原生：标题墨边
+平均中间像素 1.49（模拟器 1.64）、峰值 229、触摸往返 1.0、tour PASS 11 checks。不声明仍是 AIR 的
+standard 口径（1x），清晰度差别是设计使然。
+
+**high 下舞台小于屏幕的设备不再留黑边。** high 下帧是**窗口尺寸**的，窗口臂按 `pw / w` 把描述符
+舞台缩放铺满它（真机 402×874 的舞台按 3.28 铺满 440×956 的窗口），因此 high 下看不到 G57 的
+右/下黑边；standard 口径下帧仍是舞台尺寸，黑边照旧（见 G57）。
 
 ## 6. 签名与 `.ipa`
 

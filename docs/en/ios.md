@@ -179,16 +179,54 @@ premultiplied RGBA `CGImage` -> `CALayer.contents` (top-left, 1:1 pixels). The
 copy is required: CoreAnimation may retain the image while Skia rewrites the same
 surface on the next frame.
 
-The frame is placed by **explicit geometry**: `layer.bounds` takes the frame's size,
-`layer.position` pins the top-left to the view's origin (the anchor stays at the default
-0.5/0.5) and `masksToBounds` is `NO` -- **`contentsGravity` is not trusted**. Measured
+The frame is placed by **explicit geometry**, on a **sublayer of our own**: `sub.frame` takes the
+frame's size **converted to points** (frame pixels / the raster scale) with its origin pinned to the
+root view's origin, `masksToBounds` is `NO` and `sub.contentsScale` is that same raster scale, so the
+frame's pixels land 1:1 on the device's -- **`contentsGravity` is not trusted**. Measured
 (iPhone 16 Pro Simulator, a 440x956 frame inside a 402x874 layer): setting only
 `kCAGravityTopLeft` + `masksToBounds = YES` **bottom-aligned** the image, so the top 82 pt
 (frame height - layer height) fell off the screen entirely -- an app that only drew text at
-y=40 looked exactly like "text does not render on iOS". With the explicit geometry a ruler
-probe measures stage `y` and screen points 1:1 (0/40/.../440 and 760/800/840 all land on the
-same coordinates), and an oversized stage clips at the right/bottom edge (AIR's behaviour)
-instead of at the top.
+y=40 looked exactly like "text does not render on iOS"; on a device, gravity alone bottom-aligns
+too (the top 82 pt of the screen black). An oversized stage clips at the right/bottom edge (AIR's
+behaviour) instead of at the top.
+
+**Why a sublayer, and why the host view's geometry must never be written.** The presenter draws
+through the **root view's own layer**, whose bounds ARE the host view's size: whatever is written
+there grows the window. Measured with `requestedDisplayResolution=high`: writing a 1206x2622
+frame's PIXEL size as 1206x2622 points grew the window, SDL then reported a 3x larger logical size,
+`do_resize` rebuilt a 3x larger surface from it and the next present grew it again -- 402 -> 1206 ->
+3618 -> 10854 points in three frames, while every touch coordinate was divided by a growing factor
+(the probe round-tripped 1:1, the next tap answered `stageX = 201/9`). Even with the right size in
+points, writing it every frame fights the layout SDL's UIKit backend owns: the window's logical
+size drifted between the frame a touch was injected on and the frame it was pumped on, and the
+round trip answered **1.0011** instead of 1.0. A sublayer has its own geometry and leaves the view
+alone, so the round trip is exactly 1.0.
+
+**Which raster scale (two kinds of frame).** `window_glue.cc` records `c->scale` where the frame's
+pixel size is established: when the frame's pixel size **equals the window's own pixel size** (iOS +
+`high`: the probe answers the window's pixels -- an iPhone 17 Pro Max, 1320x2868 for a 440x956pt
+window -- while the w/h passed in are still the descriptor's 402x874) it is the frame pixels over
+the **window's logical width**; otherwise the frame is the buffer the program built for its own
+w x h logical size (the standard case: a 402x874px stage inside a 440x956 window) and `pw / w` is
+its raster scale; a resize re-records it from `do_resize`'s own measured pair. It must **not** be
+one rule for both: `frame pixels / window logical width` answers 0.914 in the standard case and
+would stretch a 402px frame across 440pt, while `pw / w` answers 3.28 on a device under `high` and
+the presenter then squeezes a 1320px frame into 1206 device pixels -- measured: every glyph edge
+picks up intermediate pixels (2.79 on average, 1.64 on the Simulator).
+
+**High resolution, measured**: without `requestedDisplayResolution` the window arm rasterises at
+1 pt = 1 px (`as_window_device_scale` answers 1.0 without `ASC_DISPLAY_HIGH`) and CoreAnimation
+magnifies the frame 3x -- on the Simulator the appBar title's edge peaks at a contrast of 78 across
+6 intermediate pixels; with `high` the frame is native 3x and the same edge measures 231 across
+**none**, with no `s3d_trace resize` at all. A device (iPhone 17 Pro Max) is native too: title edges
+average 1.49 intermediate pixels (1.64 on the Simulator), peak 229, touch round trip 1.0, tour
+PASS 11 checks. Omitting it is still AIR's standard (1x) behaviour; the sharpness difference is by
+design.
+
+**Under `high`, a device whose stage is smaller than its screen no longer shows the black bars.**
+The frame is window-sized under `high` and the window arm scales the descriptor stage to fill it
+(a 402x874 stage at 3.28 across a 440x956 window on the device), so G57's right/bottom bars are
+gone; in the standard case the frame is still stage-sized and the bars remain (see G57).
 
 ## 6. Signing and `.ipa`
 

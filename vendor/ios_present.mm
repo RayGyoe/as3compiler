@@ -32,7 +32,8 @@ static int asc_trace_on(void) {
 
 typedef struct {
   UIView *view;
-  CALayer *layer;
+  CALayer *layer;   // the root view's own layer (kept for the traces)
+  CALayer *sub;     // the layer we actually draw into
 } AscIosHost;
 
 static void asc_free_pixels(void *info, const void *data, size_t size) {
@@ -61,6 +62,20 @@ void *sk_ios_present_attach(void *uiwindow) {
   // so a subview can end up underneath whatever SDL adds later.
   host->view = root;
   host->layer = root.layer;
+  // Draw into a SUBLAYER of the root view's layer, not into that layer itself. The
+  // root layer's bounds ARE the host view's size, so giving it a frame-sized geometry
+  // resizes the SDL window -- measured with requestedDisplayResolution=high: a
+  // 1206x2622 pixel frame written as 1206x2622 points grew the window, SDL reported a 3x
+  // larger logical size, do_resize rebuilt a 3x larger surface and the next present grew
+  // it again (402 -> 1206 -> 3618 -> 10854 points in three frames). Even with the right
+  // size in points, writing it made the window's logical size drift between the frame a
+  // touch was injected on and the frame it was pumped on, and the round trip answered
+  // 1.0011 instead of 1.0. A sublayer has its own geometry and leaves the view alone.
+  host->sub = [CALayer layer];
+  host->sub.masksToBounds = NO;
+  host->sub.contentsGravity = kCAGravityTopLeft;
+  root.layer.masksToBounds = NO;
+  [root.layer addSublayer:host->sub];
   // The frame's own geometry is set per frame in sk_ios_present_frame (bounds
   // sized to the frame, top-left pinned to the view's origin). Setting only
   // contentsGravity here measured as bottom-alignment, which cropped the TOP of
@@ -122,9 +137,14 @@ void *sk_ios_present_attach(void *uiwindow) {
   return host;
 }
 
-void sk_ios_present_frame(void *host_, const void *pixels, int w, int h, int rowBytes) {
+// `scale` is the frame's RASTER scale: how many frame pixels make one point
+// (1.0 for a standard-resolution build, 3.0 for requestedDisplayResolution=high on
+// a 3x device). It is what sizes the layer in POINTS and what contentsScale must be
+// so the frame's pixels land 1:1 on the device's -- see the geometry block below.
+void sk_ios_present_frame(void *host_, const void *pixels, int w, int h, int rowBytes, double scale) {
   AscIosHost *host = (AscIosHost *)host_;
   if (host == NULL || pixels == NULL || w <= 0 || h <= 0 || rowBytes <= 0) return;
+  if (scale <= 0.0) scale = 1.0;
 
   size_t bytes = (size_t)rowBytes * (size_t)h;
   void *copy = malloc(bytes);
@@ -140,21 +160,27 @@ void sk_ios_present_frame(void *host_, const void *pixels, int w, int h, int row
                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault,
                                    provider, NULL, false, kCGRenderingIntentDefault);
   if (image != NULL) {
-    // Place the frame's pixel grid EXPLICITLY instead of trusting contentsGravity.
-    // Measured on the Simulator: with a 440x956 frame in a 402x874 layer,
-    // `kCAGravityTopLeft` + masksToBounds put the image BOTTOM-aligned, so the
-    // top 82 pt (frame height - layer height) fell off the screen and anything
-    // drawn in the upper part of the stage never appeared -- an app that only
-    // drew text at y=40 looked like "text does not render on iOS". Sizing the
-    // layer to the frame and pinning its top-left to the view's origin maps
-    // stage (0,0) to the screen's top-left 1:1, which is what the SDL renderer
-    // blit does on every other backend, and lets an oversized stage clip at the
-    // right/bottom edge (AIR's behaviour) rather than at the top.
-    host->layer.masksToBounds = NO;
-    host->layer.contentsGravity = kCAGravityTopLeft;
-    host->layer.bounds = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
-    host->layer.position = CGPointMake((CGFloat)w / 2.0, (CGFloat)h / 2.0);
-    host->layer.contents = (__bridge id)image;
+    // Place the frame EXPLICITLY, in POINTS, on our own sublayer -- the host view's
+    // geometry is never touched (see sk_ios_present_attach for why).
+    //
+    // Explicit, because gravity alone is not enough: measured on an iPhone 17 Pro Max
+    // (a 402x874pt frame in a 440x956pt host), `kCAGravityTopLeft` with no geometry
+    // written left the frame BOTTOM-aligned -- the top 82pt of the screen was black and
+    // the stage's own top sat 82pt below the screen's. (The same gravity plus
+    // `masksToBounds = YES` had already been measured bottom-aligning a 440x956 frame in
+    // a 402x874 layer on the Simulator, which is what made an app that only drew text at
+    // y=40 look like "text does not render on iOS".)
+    //
+    // `contentsScale` says how many frame pixels make one point, so the frame is
+    // rasterised 1:1 on the device instead of being magnified to it (a 1x frame on a 3x
+    // screen is magnified 3x, which is what a standard-resolution build is). An
+    // oversized stage still clips at the right/bottom edge (AIR's behaviour) rather than
+    // at the top, and a stage smaller than the screen leaves the rest of the screen alone.
+    const CGFloat ptW = (CGFloat)w / (CGFloat)scale;
+    const CGFloat ptH = (CGFloat)h / (CGFloat)scale;
+    host->sub.frame = CGRectMake(0, 0, ptW, ptH);
+    host->sub.contentsScale = (CGFloat)scale;
+    host->sub.contents = (__bridge id)image;
     CGImageRelease(image);
   } else {
     free(copy);
@@ -163,15 +189,22 @@ void sk_ios_present_frame(void *host_, const void *pixels, int w, int h, int row
     // 2) frame trace: was an image created, and what is the layer's state?
     asc_trace_frames++;
     fprintf(stderr,
-            "trace-ios: frame#%d image=%s w=%d h=%d rowBytes=%d viewFrame=(%.1f,%.1f,%.1f,%.1f) inWindow=%d hidden=%d layerBounds=(%.1f,%.1f,%.1f,%.1f) contents=%d\n",
-            asc_trace_frames, image != NULL ? "ok" : "NULL", w, h, rowBytes,
+            "trace-ios: frame#%d image=%s w=%d h=%d rowBytes=%d scale=%.2f viewFrame=(%.2f,%.2f,%.2f,%.2f) inWindow=%d hidden=%d subFrame=(%.2f,%.2f,%.2f,%.2f) contents=%d rootBounds=(%.2f,%.2f,%.2f,%.2f) rootScale=%.2f subScale=%.2f winFrame=(%.2f,%.2f,%.2f,%.2f)\n",
+            asc_trace_frames, image != NULL ? "ok" : "NULL", w, h, rowBytes, scale,
             host->view.frame.origin.x, host->view.frame.origin.y,
             host->view.frame.size.width, host->view.frame.size.height,
             host->view.window != nil ? 1 : 0,
             host->view.hidden ? 1 : 0,
+            host->sub.frame.origin.x, host->sub.frame.origin.y,
+            host->sub.frame.size.width, host->sub.frame.size.height,
+            host->sub.contents != nil ? 1 : 0,
             host->layer.bounds.origin.x, host->layer.bounds.origin.y,
             host->layer.bounds.size.width, host->layer.bounds.size.height,
-            host->layer.contents != nil ? 1 : 0);
+            (double)host->layer.contentsScale, (double)host->sub.contentsScale,
+            host->view.window != nil ? host->view.window.frame.origin.x : -1.0,
+            host->view.window != nil ? host->view.window.frame.origin.y : -1.0,
+            host->view.window != nil ? host->view.window.frame.size.width : -1.0,
+            host->view.window != nil ? host->view.window.frame.size.height : -1.0);
   }
   CGDataProviderRelease(provider);
   CGColorSpaceRelease(cs);
@@ -186,7 +219,8 @@ void sk_ios_present_frame(void *host_, const void *pixels, int w, int h, int row
 void sk_ios_present_detach(void *host_) {
   AscIosHost *host = (AscIosHost *)host_;
   if (host == NULL) return;
-  host->layer.contents = nil;
+  [host->sub removeFromSuperlayer];
+  host->sub.contents = nil;
   delete host;
 }
 
