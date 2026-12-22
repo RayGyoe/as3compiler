@@ -19,6 +19,12 @@
 //   * SK_RELEASE must be aligned with the vendored archives -- the inline virtual
 //     SkRefCntBase::internal_dispose() is emitted in both the archive and the glue TU,
 //     and a SK_DEBUG/SK_RELEASE disagreement aborts with "fRefCnt was 0" (also real).
+//   * the iOS arm must actually RECEIVE the feature: the window arm links every .a in
+//     the Skia out dir (so skottie/sksg/skresources need no src/ios.ts change), the
+//     include root is the Skia SOURCE tree (modules/skottie/** without the vendored
+//     headers), the compile steps carry effectiveDefines(cfg) (ASC_USE_LOTTIE=1 and
+//     SK_RELEASE=1), and --target ios is rewritten to native BEFORE validateFeatures.
+//     None of that is visible from an example -- each failure mode is a link error.
 //
 //   node --test --test-name-pattern='lottie/' test/unit/*.ts
 
@@ -154,6 +160,24 @@ export function checkLottie(): string[] {
   // ---- web link-libs are gated on the feature (payload is downloaded) ----
   ok(/features\.includes\('lottie'\) \? \['skottie', 'sksg', 'skresources'\] : \[\]/.test(airSrc),
     'the web arm must add the three archives only with the feature on');
+
+  // ---- iOS: the feature must reach the arm (the archives live outside the repo, so
+  // ---- only the wiring is pinned here -- never the build-tools tree itself) ----
+  const iosSrc = readNorm(join(root, 'src', 'ios.ts'));
+  const indexSrc = readNorm(join(root, 'src', 'index.ts'));
+  ok(/const skiaStems = readdirSync\(skiaOut\)\s*\n\s*\.filter\(\(f\) => f\.endsWith\('\.a'\)\)/.test(iosSrc)
+     && /cfg\.linkLibs = \['SDL2', \.\.\.skiaStems\];/.test(iosSrc),
+    'the iOS window arm links every .a in the Skia out dir, so skottie/sksg/skresources need no src/ios.ts change');
+  ok(/join\(bt, 'skia-src'\),/.test(iosSrc),
+    'the iOS include root must be the Skia SOURCE tree (modules/skottie/** resolves without the vendored headers)');
+  ok(/if \(!cfg\.defines\.includes\('ASC_USE_SKIA=1'\)\) cfg\.defines\.push\('ASC_USE_SKIA=1'\);/.test(iosSrc),
+    'the iOS window arm must define ASC_USE_SKIA=1 (effectiveDefines only adds SK_RELEASE=1 when Skia is linked; a mismatch aborts on fRefCnt)');
+  ok(/const defines = \[\.\.\.effectiveDefines\(cfg\), 'ASC_IOS=1', 'main=asc_generated_main'\]/.test(iosSrc)
+     && /const defineArgs = defines\.flatMap\(\(d\) => \['-D', d\]\);/.test(iosSrc),
+    'the iOS compile steps must carry effectiveDefines(cfg), or ASC_USE_LOTTIE=1 / SK_RELEASE=1 never reach the iOS compile line');
+  ok(/const iosMode = \(cfg\.target as string\) === 'ios';\s*\n\s*if \(iosMode\) cfg\.target = 'native';/.test(indexSrc)
+     && indexSrc.indexOf("if (iosMode) cfg.target = 'native';") < indexSrc.indexOf('validateFeatures(cfg.features, cfg.target);'),
+    '--target ios must be rewritten to native BEFORE validateFeatures, or a native/wasm feature (lottie) is rejected on iOS');
 
   // ---- the vendored header closure exists (the build must not need a Skia source tree) ----
   for (const h of ['modules/skottie/src/SkottieValue.h', 'modules/skottie/src/animator/Animator.h',

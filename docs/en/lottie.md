@@ -1,9 +1,11 @@
 # Lottie vector animation (E2 — ✅ implemented, opt-in `--features lottie`)
 
-> **Status: done (stage 475, v0.4.456).** `flash.display.Lottie` is implemented and verified on real
-> hardware on BOTH native and web: `examples/lottie.as` passes **36 assertions**, and the web arm
-> passes the same **36/36 in a browser with empty stderr**. In a default build **the class does not
-> exist at all** (whole-class gate), so the symbol surface stays byte-for-byte AIR.
+> **Status: done (stage 475, v0.4.456).** `flash.display.Lottie` is implemented on native, web and
+> iOS: `examples/lottie.as` passes **36 assertions** (macOS hardware), the web arm passes the same
+> **36/36 in a browser with empty stderr**, and the iOS arm passes the same **36/36 on the Simulator
+> with exit 0** (device: build + sign + link only, runtime still to be verified — see §9). In a
+> default build **the class does not exist at all** (whole-class gate), so the symbol surface stays
+> byte-for-byte AIR.
 >
 > **The acceptance baseline is not `adl`**: AIR has no vector-animation player, so there is no runtime
 > to reconcile against. The baseline is **Skottie's own rendering**
@@ -361,6 +363,14 @@ Prerequisite: `font-urls` pointing at an injectable TTF (§7.2).
 - **web**: the three archives in `air-app.ts`'s web `link-libs` are **gated on the feature**. Reason: a
   wasm payload is **downloaded**, so "the linker will drop it" is not a good enough reason to put three
   more archives into every default web build (§1.2d).
+- **iOS**: both iOS Skia trees (`out/ios-arm64-sim` / `out/ios-arm64`) are built with
+  `skia_enable_skottie`, producing `libskottie.a` / `libsksg.a` / `libskresources.a`; `src/ios.ts` needs
+  **no change** — the window arm's `skiaStems` enumerates the `.a` files in the out directory, so the
+  three archives reach the link line automatically. The iOS include root is the Skia **source tree**
+  (`build-tools/skia-src`), so `modules/skottie/**` resolves directly and the 6 vendored headers the
+  macOS/web builds need are **not** required here. Measured: the Simulator window arm reports
+  `RESULT passed=36 failed=0` with exit 0, and the text layer's `count=263 bbox=60,139,83,99` is
+  **byte-identical** to macOS CoreText (iOS is CoreText + Arial too, so the ±6 band needs no widening).
 
 ### 7.2 The web font prerequisite
 
@@ -394,7 +404,7 @@ Measured **1637/1637 steps, exit=0**. `svg` stays off (expat is not built), unre
 | `examples/lottie.as` | **36 assertions**: metadata / three layers' per-frame pixels / fractional frames / seekTime / vector scaling / play-stop-goto state machine / idempotent dispose / embedded image asset / text bbox and coverage / three failure paths / empty-instance safety |
 | `examples/lottie.build.json` | the native manifest, `features: ["lottie"]` |
 | `test/examples.ts` | `'lottie.as': ['--manifest', …]` (web is not in the concurrent pool: it needs emsdk + an HTTP server, and was verified separately on real hardware) |
-| `unit: lottie/` (`test/unit/lottie.ts`) | **52 pins**: feature registered and valid on both targets / default build has no class and no render branch / with it on: vtable + bodies + tick + render / the whole-class gate shape / **seek before the handle is handed out** / deprecated seek unused / seam dual branch and loud stub / GC root walk / finalizer kind 2 and the h+1 encoding / dispose double-free guard / **ByteArray via the super chain** / four emission sites gated / the render branch does not go through BitmapData / **SK_RELEASE alignment** / web archives gated / 6 vendored headers / three archives on both ends |
+| `unit: lottie/` (`test/unit/lottie.ts`) | **57 pins**: feature registered and valid on both targets / default build has no class and no render branch / with it on: vtable + bodies + tick + render / the whole-class gate shape / **seek before the handle is handed out** / deprecated seek unused / seam dual branch and loud stub / GC root walk / finalizer kind 2 and the h+1 encoding / dispose double-free guard / **ByteArray via the super chain** / four emission sites gated / the render branch does not go through BitmapData / **SK_RELEASE alignment** / web archives gated / 6 vendored headers / three archives on both ends / **iOS arm reachable** (out-dir `.a` enumeration / Skia source-tree include root / pushes `ASC_USE_SKIA=1` / compile line carries `effectiveDefines(cfg)` / `--target ios` rewritten before `validateFeatures`) |
 
 Re-run one group: `node --test --test-name-pattern='lottie/' test/unit/lottie.ts`
 
@@ -420,6 +430,8 @@ prose and the pins would both tell the user that a now-valid name is rejected.
 | `kDisableTopLevelClipping` | **not set**, matching upstream's default |
 | Cross-thread callbacks | not applicable (no callback surface) |
 | Windows real hardware | **not verified on hardware**: the code is isomorphic on both ends and web was verified in a browser; Windows native awaits CI/hardware |
+| iOS device runtime | **not verified**: the device build signs and links (`--ios-device --ios-window`); the runtime awaits a connected device |
+| iOS headless + a native manifest | **fails** (a pre-existing gap, unrelated to Lottie): `--ios-headless` does not rewrite the link set, so the manifest's macOS frameworks are used ⇒ `ld: framework 'ApplicationServices' not found`; the window arm rewrites everything through `applyIosWindowedArm` and is unaffected |
 
 ---
 

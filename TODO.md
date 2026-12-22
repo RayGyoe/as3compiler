@@ -21116,7 +21116,7 @@ AccessRefreshToken.homeView + Main.homeView → HomeView`。同时也证明「�
 | 增强项 | AIR 现状 | 目标端 | 成本 | 状态 |
 |--------|---------|--------|------|------|
 | **SVG 运行时解码**（`Loader.load("*.svg")` → `Bitmap`） | ✗ 从不支持（`adl 51.4.1` 实测 `#2124`） | ✅ **native 已实现、opt-in**（具名开关 `--features svg`；四条解码入口全支持，含 `<text>`/相对尺寸）；web 无 svg/sksg/expat 库，不支持 | — | **已完成（八十九·六十五）** |
-| **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **两端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量指令**直接 paint 进显示 canvas**（不经 BitmapData）；native 链接层零改动，web 本阶段重编 Skia 补三归档且按开关 gated | 两端 | **已完成（阶段四百七十五；独立开发时 v0.4.456，合并后随 0.4.457 发布）**：M1–M4 一次立项全落地，`examples/lottie.as` 36 断言 + `unit: lottie/` 52 钉，web 浏览器 36/36；口径与实测见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md) |
+| **Lottie 矢量动画**（Skottie 播放 `.json`） | ✗ 无对应物 | ✅ **三端已实现、opt-in**（`--features lottie`）：`flash.display.Lottie`，矢量指令**直接 paint 进显示 canvas**（不经 BitmapData）；native 链接层零改动，web 本阶段重编 Skia 补三归档且按开关 gated，iOS 侧重编两套 iOS Skia 开 `skia_enable_skottie`（窗口臂按 out 目录枚举 `.a`，`src/ios.ts` 零改动） | native / web / iOS | **已完成（阶段四百七十五；独立开发时 v0.4.456，合并后随 0.4.457 发布）**：M1–M4 一次立项全落地，`examples/lottie.as` 36 断言 + `unit: lottie/` 52 钉，web 浏览器 36/36；iOS 模拟器 36/36（真机只到构建+签名，运行期待验）；口径与实测见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md) |
 | **WebP / BMP / ICO 解码** | 部分：仅 JPG/PNG/GIF（`adl` 对三者报 `#2124`） | ✅ **已实现、opt-in**（默认与 AIR **同报 `#2124`**，`--features formats` 打开后两端实测全部解码正确；`QOI` 未编入 `SkQoiCodec`，不含在内） | 两端 | **已完成（九十四·二十五，默认拒绝 + 开关）** |
 | **相机 RAW / DNG 解码** | ✗（`adl` 对 `.dng` 报 `#2124`；`BitmapData.loadFile` 不存在 → `#1069`） | ✅ **已实现、opt-in**（默认与 AIR 同报 `#2124`，`--features raw` 打开后 native 四条解码入口全部解出 600×338）；web 无 piex/dng_sdk 归档 ⇒ 该开关在 wasm 上被前置拒绝 | native / web 与 AIR 同形 | **已完成（九十四·二十五，默认拒绝 + 开关）** |
 | **矢量图形直接上屏**（`Shape` 走 `SkPath`） | ✗（`BitmapData` 只有位图） | 两端 | 中 | 未排期 |
@@ -25538,6 +25538,6 @@ touchweb: events=7 / touchweb: OK
 
 **验收**：模拟器首帧上屏（白底 + 绿色矩形，颜色正确）、`examples/touch` 7 个事件经真实 SDL 队列派发；真机（iPhone 17 Pro Max / iOS 27.3）`devicectl` 安装 + `--console` 启动，`iosframe: stage 300x200` / `frames ok`，进程常驻，屏幕目视确认；设备版依赖重编到 minos 16.0 后真机窗口 app **0 条 ld 警告**。全量 `node test.ts` —— examples **369/369**、unit **415/415**、exit 0。
 
-**没做 / 已知缺口**：真机像素靠目视（`devicectl` 无截图通道）、真机触摸注入需 XCUITest；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器与设备版依赖均已压到 minos 16.0（模拟器须用 `-mios-simulator-version-min`，重编陷阱见 `docs/zh-cn/ios.md` §2）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；AIR 端到端仍未实测。
+**没做 / 已知缺口**：真机像素靠目视（`devicectl` 无截图通道）、真机触摸注入需 XCUITest；透明窗口在 iOS 无 Cocoa layer-hosting，**不提供**（不静默降级）；AppKit 菜单 / 原生拖放不可用、窗口边框恒 0、backing scale 走 SDL 查询；`Multitouch.maxTouchPoints` 在非 Windows 后端如实答 `0`；模拟器与设备版依赖均已压到 minos 16.0（模拟器须用 `-mios-simulator-version-min`，重编陷阱见 `docs/zh-cn/ios.md` §2）；`.ipa` 是归档布局 + 开发签名，分发签名不在范围内；`--ios-headless` 不重写链接集，带 native 清单会挂在 `ApplicationServices not found`（窗口臂不受影响）；AIR 端到端仍未实测。
 
 **状态**：本地提交待做；**推送需另行批准**。

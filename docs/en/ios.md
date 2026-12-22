@@ -43,6 +43,12 @@ when rebuilding:
   member of `libicu.a` / `libskunicode.a` left at 27.3 — and ld stays silent about it as
   long as that member is not pulled into the link.
 
+Both Skia trees are built with `skia_enable_skottie` (so `--features lottie` works on iOS): the
+window arm enumerates the `.a` files in the out directory, so `libskottie.a` / `libsksg.a` /
+`libskresources.a` reach the link line with no change to `src/ios.ts`; the iOS include root is the
+Skia source tree, so `modules/skottie/**` resolves directly and the 6 vendored headers the
+macOS/web builds need are not required. Measurements and gaps: [`lottie.md`](lottie.md) §7.1 / §9.
+
 ## 3. Commands
 
 ```bash
@@ -129,5 +135,9 @@ surface on the next frame.
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing
   scale comes from SDL queries.
+* **Headless + a native manifest**: `--ios-headless` does not rewrite the link set, so the
+  manifest's macOS frameworks are used and a native `--manifest` dies on
+  `ld: framework 'ApplicationServices' not found`; the window arm (`--ios-window`) rewrites
+  everything through `applyIosWindowedArm` and is unaffected.
 * AIR end-to-end is unmeasured (no touchscreen on this machine; `adl` does not dispatch
   `TouchEvent`).

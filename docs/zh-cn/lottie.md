@@ -1,8 +1,9 @@
 # Lottie 矢量动画（E2 —— ✅ 已实现，opt-in `--features lottie`）
 
-> **状态：已完成（阶段四百七十五，v0.4.456）。** `flash.display.Lottie` 在 native 与 web
-> 两端都已实装并实机验收：`examples/lottie.as` **36 断言全绿**，web 侧在浏览器里同样
-> **36/36、stderr 空**。默认构建里**这个类根本不存在**（整类闸门），符号面与 AIR 逐字同构。
+> **状态：已完成（阶段四百七十五，v0.4.456）。** `flash.display.Lottie` 在 native、web 与
+> iOS 三端都已实装：`examples/lottie.as` **36 断言全绿**（macOS 实机），web 侧在浏览器里同样
+> **36/36、stderr 空**，iOS 侧在**模拟器**上同样 **36/36、exit 0**（真机只到构建 + 签名 + 链接，
+> 运行期待验，见 §9）。默认构建里**这个类根本不存在**（整类闸门），符号面与 AIR 逐字同构。
 >
 > **验收基准不是 `adl`**：AIR 完全没有矢量动画播放器，没有可对照的运行时。基准是
 > **Skottie 自己的参考渲染**（`temp/lottie-probe/ref.cc` 直接驱动 `Animation` 逐帧出 PNG），
@@ -329,6 +330,13 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
 - **native**：零改动（归档早在 `air-app.ts:745`）。
 - **web**：`air-app.ts` 的 web `link-libs` 里三个归档**按开关 gated**。理由：wasm 载荷是
   **下载**的，「链接器会剪掉」不足以成为把三个归档塞进每个默认 web 构建的理由（§1.2d）。
+- **iOS**：两套 iOS Skia（`out/ios-arm64-sim` / `out/ios-arm64`）已开 `skia_enable_skottie`，
+  产出 `libskottie.a` / `libsksg.a` / `libskresources.a`；`src/ios.ts` **零改动** —— 窗口臂的
+  `skiaStems` 从 out 目录枚举 `.a`，三归档自动进链接行。iOS 的 include 根是 Skia **源码树**
+  （`build-tools/skia-src`），`modules/skottie/**` 直接可达，**不需要** macOS/web 那 6 个
+  vendored 头。实测：模拟器窗口臂 `RESULT passed=36 failed=0`、exit 0；文字层
+  `count=263 bbox=60,139,83,99` 与 macOS CoreText **逐字相同**（iOS 同为 CoreText + Arial，
+  ±6 容差带无需放宽）。
 
 ### 7.2 web 的字体前提
 
@@ -360,7 +368,7 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `examples/lottie.as` | **36 断言**：元信息 / 三图层逐帧像素 / 小数帧 / seekTime / 矢量缩放 / play-stop-goto 状态机 / dispose 幂等 / 内嵌图片资产 / 文字包围盒与覆盖 / 三条失败路径 / 空实例安全 |
 | `examples/lottie.build.json` | native 清单，`features: ["lottie"]` |
 | `test/examples.ts` | `'lottie.as': ['--manifest', …]`（web 不进并发池：需 emsdk + HTTP 服务，已另行实机验收） |
-| `unit: lottie/`（`test/unit/lottie.ts`） | **52 钉**：开关登记与两端可用 / 默认构建类不存在且无渲染分支 / 开后 vtable+方法体+tick+render / 整类闸门形状 / **seek 在交出手柄前** / 不用废弃 seek / seam 双分支与响亮 stub / GC 根 walk / 终结器 kind 2 与 h+1 编码 / dispose 双释放守卫 / **ByteArray 走 super 链** / 四处发射点 gated / 渲染分支不经 BitmapData / **SK_RELEASE 对齐** / web 归档 gated / 6 个 vendored 头 / 两端三个归档 |
+| `unit: lottie/`（`test/unit/lottie.ts`） | **57 钉**：开关登记与两端可用 / 默认构建类不存在且无渲染分支 / 开后 vtable+方法体+tick+render / 整类闸门形状 / **seek 在交出手柄前** / 不用废弃 seek / seam 双分支与响亮 stub / GC 根 walk / 终结器 kind 2 与 h+1 编码 / dispose 双释放守卫 / **ByteArray 走 super 链** / 四处发射点 gated / 渲染分支不经 BitmapData / **SK_RELEASE 对齐** / web 归档 gated / 6 个 vendored 头 / 两端三个归档 / **iOS 臂可达**（out 目录枚举 `.a` / include 根是 Skia 源码树 / 推 `ASC_USE_SKIA=1` / 编译行带 `effectiveDefines(cfg)` / `--target ios` 改写先于 `validateFeatures`） |
 
 重跑单组：`node --test --test-name-pattern='lottie/' test/unit/lottie.ts`
 
@@ -385,6 +393,8 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `kDisableTopLevelClipping` | **不开**，与上游默认一致 |
 | 跨线程回调 | 不适用（无回调面） |
 | Windows 实机 | **未实机**：代码两端同构、web 已浏览器验收，Windows native 待 CI/实机 |
+| iOS 真机运行期 | **未验**：设备版构建 + 签名 + 链接通过（`--ios-device --ios-window`），运行期待真机连上后补 |
+| iOS 无窗口 + native 清单 | **失败**（既有缺口，与 Lottie 无关）：`--ios-headless` 不重写链接集，沿用清单里的 macOS frameworks ⇒ `ld: framework 'ApplicationServices' not found`；窗口臂由 `applyIosWindowedArm` 整体重写，不受影响 |
 
 ---
 
