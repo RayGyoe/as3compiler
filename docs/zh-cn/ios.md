@@ -43,9 +43,16 @@ vendored 头。实测与缺口见 [`lottie.md`](lottie.md) §7.1 / §9。
 
 非窗口形态（`--ios-headless` 与默认 UIKit 文本宿主）的链接集由 `applyIosBaseArm` 统一清洗：
 只链 iOS Skia 树，且仅当配置真的要 Skia；窗口后端（`window_glue.cc` / `SDL2`）与预编译对象
-一律丢弃并**报明**。丢弃后若程序确实需要，会在链接期以未定义符号响亮失败，而不是产出一个
-静默变小的二进制。修好前 `--manifest examples/lottie.build.json --target ios --ios-headless`
-挂在 `ld: framework 'ApplicationServices' not found`（清单里的 macOS frameworks 与
+一律丢弃并**报明**。窗口后端的 **define 跟着翻译单元一起走**：`--air-app` 为可见窗口塞的
+`ASC_USE_WINDOW=1` 也被丢弃并报明，于是运行时里被 `#ifdef ASC_USE_WINDOW` 门住的
+menu / Dock / clipboard / screen / touch seam 走各自的无后端 stub、答得诚实，而不是去链接
+没人提供的符号（实测：修好前 `--air-app` + `--ios-headless` 挂在 `_sk_menu_install_app` /
+`_sk_dock_bounce` / `_sk_clipboard_get_text` / `_sk_display_usable_bounds`；修好后可构建并
+运行——`screens=1 bounds=0,0,0,0 visible=0x0 colorDepth=32`，`System.setClipboard` 报
+「not implemented by this build: Clipboard.setData」）。丢弃后若程序确实需要某个被丢的
+**库**，仍会在链接期以未定义符号响亮失败，而不是产出一个静默变小的二进制。修好前
+`--manifest examples/lottie.build.json --target ios --ios-headless` 挂在
+`ld: framework 'ApplicationServices' not found`（清单里的 macOS frameworks 与
 `vendor/skia/lib/macos-arm64` 直接进了 iOS 链接）；现在 headless + Skia 清单可构建并运行。
 
 窗口臂（`applyIosWindowedArm`）自己拥有三个翻译单元（`skia_glue.cc` / `window_glue.cc` /
@@ -57,6 +64,15 @@ define**：`ASC_HAVE_CURL` / `CURL_STATICLIB` 被丢弃并**报明**
 （`[ios] no iOS curl tree: dropped …`）——留着它，生成的 C 会 `#include <curl/curl.h>` 并在
 编译期就死；丢掉后 `flash.net` 走运行时的诚实「无后端」路径（`as_http_perform` 报
 `AS_JOB_ERR_UNSUPPORTED`）。实测：画文字且用到 `URLRequest` 的窗口臂 app 现可构建并运行。
+
+`Screen.safeArea`（AIR 50.0）在 iOS 窗口臂答**真实**的 UIKit `safeAreaInsets`：由
+`vendor/ios_present.mm` 的 `ios_safe_area_insets` 读出，再按窗口尺寸与 SDL 显示矩形的比例
+换算进 `Screen` 自己的空间（实测 iPhone 16 Pro 模拟器：`bounds=0,0,402,874` →
+`safeArea=0,62,402,778`，即灵动岛 62pt + home indicator 34pt）。其余平台没有刘海，按 AIR
+文档答 `visibleBounds`。窗口按**面积优先**挑，再看 scene 活动态、最后才看 key：glue 自己
+那个测边框用的临时窗口可能是 key window，而 SDL 的窗口在 scene host 下一直是 hidden（实测
+`hidden=1 key=0`）——所以 hidden 不 disqualify，key 也不能单独说了算；早期按「跳过 hidden +
+key 优先」挑，实测答成了 `bounds`。
 
 ## 3. 命令
 
@@ -106,6 +122,14 @@ SDL 的 UIKit 驱动没有 framebuffer 路径，其 renderer 调用全成功也�
 Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents`（左上对齐、1:1 像素）。
 拷贝是必须的：CoreAnimation 可能持有该图像，而 Skia 下一帧会重写同一块 surface。
 
+帧的落位用**显式几何**：`layer.bounds` 取帧尺寸、`layer.position` 把左上角钉在视图原点
+（anchor 保持默认的 0.5/0.5）、`masksToBounds = NO`，**不依赖 `contentsGravity`**。实测
+（iPhone 16 Pro 模拟器，440×956 的帧放进 402×874 的 layer）：只设
+`kCAGravityTopLeft` + `masksToBounds = YES` 时图像被**底对齐**，顶部 82 pt
+（帧高 − layer 高）整块落到屏幕外——一个只在 y=40 画文字的 app 看上去就是「iOS 不出字」。
+改成显式几何后标尺实测：舞台 `y` 与屏幕点 1:1 对齐（0/40/…/440 与 760/800/840 全部落在
+同一坐标），超出屏幕的部分在右/下边缘裁掉（AIR 口径），不再裁顶。
+
 ## 6. 签名与 `.ipa`
 
 * 模拟器：ad-hoc 签名。
@@ -151,10 +175,10 @@ Skia CPU 光栅 → 拷贝像素 → 预乘 RGBA `CGImage` → `CALayer.contents
   `<容器>/Documents` 取回）。
 * **触摸派发按命中测试**：只有落在某个显示对象上的触点才派发 `TouchEvent`（与 AIR 同口径），
   探针若只有一块移动的图形，落在图形外的点击**不派发**——这不是丢事件。
-* **窗口臂文字不出字（未立项）**：构建与链接已通（见 §2），但模拟器实测 `TextField` 不出
-  任何字形（深色底 + 绿色 24px `_sans`，`text`/`textColor`/`width`/`height` 都已设好，帧照常
-  上屏）；换用库侧预编译的**同一份** `skia_text_glue.cc` 归档结果相同，所以不是链接修复引入
-  的，而是 iOS 侧文字引擎（字体解析 / ICU）另有缺口。
+* **舞台尺寸取描述符而非屏幕**：iOS 窗口臂的 `stage.stageWidth/Height` 仍是描述符里的宽高
+  （实测 440×956），而设备屏幕是 402×874 —— AIR 在 iOS 上舞台就是屏幕。上屏几何修好（§5）
+  之后，超出屏幕的部分按 AIR 口径在右/下边缘裁掉（左上角 1:1 对齐），但**舞台尺寸本身**与
+  AIR 的差异仍在（未立项）。
 * **透明窗口**：iOS 无 Cocoa layer-hosting，透明窗未支持（不静默降级，直接不提供）。
 * AppKit 菜单 / 原生拖放不可用；窗口边框恒为 0；backing scale 走 SDL 查询。
 * AIR 端到端未实测（本机无触摸屏，`adl` 不派发 `TouchEvent`）。

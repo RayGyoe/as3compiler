@@ -2158,6 +2158,11 @@ export class SymbolTable {
         getters: new Map([
           ['bounds', scrg({ kind: 'object', className: 'Rectangle' })],
           ['visibleBounds', scrg({ kind: 'object', className: 'Rectangle' })],
+          // AIR 50.0: the rectangle in which content is guaranteed visible —
+          // display cut-outs (notch / camera / speaker) and curved edges excluded.
+          // A display with rectangular corners and no cut-out answers its
+          // visibleBounds, which is exactly what every non-iOS backend returns.
+          ['safeArea', scrg({ kind: 'object', className: 'Rectangle' })],
           ['colorDepth', scrg({ kind: 'int' })],
         ]),
         staticGetters: new Map([

@@ -61,10 +61,10 @@ void *sk_ios_present_attach(void *uiwindow) {
   // so a subview can end up underneath whatever SDL adds later.
   host->view = root;
   host->layer = root.layer;
-  // Top-left at natural size: the stage's pixel grid must not be resampled to the
-  // window, exactly like the 1:1 blit the SDL renderer path does elsewhere.
-  host->layer.contentsGravity = kCAGravityTopLeft;
-  host->layer.masksToBounds = YES;
+  // The frame's own geometry is set per frame in sk_ios_present_frame (bounds
+  // sized to the frame, top-left pinned to the view's origin). Setting only
+  // contentsGravity here measured as bottom-alignment, which cropped the TOP of
+  // an oversized stage -- see the comment there.
   // Measured: SDL's window stayed `key=0` under our scene host. SDL2's UIKit
   // driver builds its UIWindow with -initWithFrame:, so in a scene-based app that
   // window is not attached to the active UIWindowScene and cannot become key.
@@ -140,6 +140,20 @@ void sk_ios_present_frame(void *host_, const void *pixels, int w, int h, int row
                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault,
                                    provider, NULL, false, kCGRenderingIntentDefault);
   if (image != NULL) {
+    // Place the frame's pixel grid EXPLICITLY instead of trusting contentsGravity.
+    // Measured on the Simulator: with a 440x956 frame in a 402x874 layer,
+    // `kCAGravityTopLeft` + masksToBounds put the image BOTTOM-aligned, so the
+    // top 82 pt (frame height - layer height) fell off the screen and anything
+    // drawn in the upper part of the stage never appeared -- an app that only
+    // drew text at y=40 looked like "text does not render on iOS". Sizing the
+    // layer to the frame and pinning its top-left to the view's origin maps
+    // stage (0,0) to the screen's top-left 1:1, which is what the SDL renderer
+    // blit does on every other backend, and lets an oversized stage clip at the
+    // right/bottom edge (AIR's behaviour) rather than at the top.
+    host->layer.masksToBounds = NO;
+    host->layer.contentsGravity = kCAGravityTopLeft;
+    host->layer.bounds = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
+    host->layer.position = CGPointMake((CGFloat)w / 2.0, (CGFloat)h / 2.0);
     host->layer.contents = (__bridge id)image;
     CGImageRelease(image);
   } else {
@@ -174,6 +188,51 @@ void sk_ios_present_detach(void *host_) {
   if (host == NULL) return;
   host->layer.contents = nil;
   delete host;
+}
+
+// Screen.safeArea (AIR 50.0): the UIKit window's safeAreaInsets in POINTS, plus the
+// window's own size in points so the caller can scale them into whatever space its
+// display rectangle lives in (SDL's sk_screen_bounds is not necessarily in points).
+// Answers 0 when there is no usable window yet -- the caller then falls back to
+// visibleBounds, which is what AIR documents for a display with nothing cut out.
+// Read on the main thread like every other UIKit query in this file.
+int ios_safe_area_insets(double* top, double* left, double* bottom, double* right, double* winW, double* winH) {
+  UIWindow *best = nil;
+  double bestScore = -1;
+  for (UIWindow *w in [UIApplication sharedApplication].windows) {
+    CGSize sz = w.bounds.size;
+    if (asc_trace_on()) {
+      UIEdgeInsets ins = w.safeAreaInsets;
+      fprintf(stderr, "trace-ios: safearea window hidden=%d key=%d level=%.1f scene=%d bounds=%.0fx%.0f insets=%.0f/%.0f/%.0f/%.0f\n",
+              w.hidden ? 1 : 0, w.keyWindow ? 1 : 0, w.windowLevel,
+              w.windowScene != nil ? (int)w.windowScene.activationState : -1,
+              sz.width, sz.height, ins.top, ins.left, ins.bottom, ins.right);
+    }
+    if (sz.width <= 0 || sz.height <= 0) continue;
+    // The presenting window is the full-screen one. The glue also owns a temporary
+    // window it measures borders and scale through, and that one can be the KEY
+    // window while ours never is (measured) -- so key-ness alone must not win.
+    // Area decides, then scene activity, then key-ness, and a HIDDEN window is NOT
+    // disqualifying: measured on the Simulator, SDL's window stayed hidden under
+    // our scene host while the CALayer present path still composited, and it is the
+    // only window the app owns. Skipping it answered the bounds instead of the
+    // real insets (62 top / 34 bottom on an iPhone 16 Pro).
+    double score = sz.width * sz.height;
+    if (w.windowScene != nil && w.windowScene.activationState == UISceneActivationStateForegroundActive) score += 1.0;
+    if (w.keyWindow) score += 0.5;
+    if (best == nil || score > bestScore) { best = w; bestScore = score; }
+  }
+  if (best == nil) return 0;
+  UIEdgeInsets insets = best.safeAreaInsets;
+  CGSize size = best.bounds.size;
+  if (size.width <= 0 || size.height <= 0) return 0;
+  if (top) *top = insets.top;
+  if (left) *left = insets.left;
+  if (bottom) *bottom = insets.bottom;
+  if (right) *right = insets.right;
+  if (winW) *winW = size.width;
+  if (winH) *winH = size.height;
+  return 1;
 }
 
 }  // extern "C"

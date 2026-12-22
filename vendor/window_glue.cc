@@ -437,6 +437,43 @@ int sk_screen_usable_bounds(int i, int* x, int* y, int* w, int* h) {
 }
 #endif
 
+// Screen.safeArea (AIR 50.0). A desktop display has rectangular corners and no
+// cut-out, and AIR documents that such a screen's safeArea IS its visibleBounds —
+// so every backend here but iOS aliases the usable rectangle. iOS is the one place
+// the two differ: the UIKit window carries safeAreaInsets (notch / Dynamic Island
+// / home indicator), read by ios_present.mm. Those insets arrive in UIKit POINTS
+// while sk_screen_bounds answers the display in SDL's own space, so they are
+// scaled by the ratio between the two rather than subtracted blindly.
+#if defined(ASC_IOS)
+extern int ios_safe_area_insets(double* top, double* left, double* bottom, double* right, double* winW, double* winH);
+#endif
+int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
+#if defined(ASC_IOS)
+  int bx = 0, by = 0, bw = 0, bh = 0;
+  if (!sk_screen_bounds(i, &bx, &by, &bw, &bh)) return 0;
+  double top = 0, left = 0, bottom = 0, right = 0, ww = 0, wh = 0;
+  // No window yet (or no insets reported): nothing is cut out, so the screen
+  // answers its visibleBounds, exactly as AIR documents for such a display.
+  if (!ios_safe_area_insets(&top, &left, &bottom, &right, &ww, &wh) || ww <= 0 || wh <= 0) {
+    return sk_screen_usable_bounds(i, x, y, w, h);
+  }
+  double sx = (double)bw / ww, sy = (double)bh / wh;
+  int nx = bx + (int)(left * sx + 0.5);
+  int ny = by + (int)(top * sy + 0.5);
+  int nw = bw - (int)((left + right) * sx + 0.5);
+  int nh = bh - (int)((top + bottom) * sy + 0.5);
+  if (nw < 0) nw = 0;
+  if (nh < 0) nh = 0;
+  if (x) *x = nx;
+  if (y) *y = ny;
+  if (w) *w = nw;
+  if (h) *h = nh;
+  return 1;
+#else
+  return sk_screen_usable_bounds(i, x, y, w, h);
+#endif
+}
+
 // Query the refresh rate (Hz) of the display a given window occupies. The
 // per-window form (defined in the registry section below) supersedes an earlier
 // single global `g_win`: with several windows open, each one paces its own frame

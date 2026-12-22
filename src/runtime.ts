@@ -12919,6 +12919,10 @@ extern int sk_display_usable_bounds(int i, int* x, int* y, int* w, int* h);
 // which stays in the LOGICAL space the window frame/centering math is written in.
 extern int sk_screen_bounds(int i, int* x, int* y, int* w, int* h);
 extern int sk_screen_usable_bounds(int i, int* x, int* y, int* w, int* h);
+// Screen.safeArea (AIR 50.0): the rectangle content is guaranteed visible in —
+// display cut-outs (notch / camera / speaker) and curved edges excluded. Same AIR
+// space as the two rectangles above.
+extern int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h);
 // Chrome insets of a NEW decorated window, in logical points, measured before the
 // initial window's surface is built (the descriptor's <width>/<height> is the frame).
 extern void sk_frame_insets_new_window(int decorated, int* t, int* l, int* b, int* r);
@@ -13615,6 +13619,18 @@ static inline int as_screen_usable_bounds(int i, int* x, int* y, int* w, int* h)
     return 0;
 #endif
 }
+// Screen.safeArea (AIR 50.0), same AIR space. A display with rectangular corners
+// and no cut-out answers its visibleBounds — that is every backend here except
+// iOS, where the UIKit window carries safeAreaInsets (notch / home indicator).
+static inline int as_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
+#ifdef ASC_USE_WINDOW
+    return sk_screen_safe_area(i, x, y, w, h);
+#else
+    (void)i;
+    if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0;
+    return 0;
+#endif
+}
 // Usable rectangle in the window-placement LOGICAL space (SDL points/DIP) — the
 // space as_window_set_bounds is written in. Screen.visibleBounds is AIR-space
 // (physical on Windows) and must NOT feed window geometry directly; resizeToScreen
@@ -13869,6 +13885,7 @@ static inline int as_window_get_stage_full_size(int* w, int* h) { if (w) *w = 0;
 static inline int as_screen_count(void) { return 1; }
 static inline int as_screen_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_screen_usable_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
+static inline int as_screen_safe_area(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_display_usable_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_display_resize_bounds(int i, int* x, int* y, int* w, int* h) { (void)i; if (x) *x = 0; if (y) *y = 0; if (w) *w = 0; if (h) *h = 0; return 0; }
 static inline int as_screen_color_depth(void) { return 32; }

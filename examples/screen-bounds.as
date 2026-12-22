@@ -37,6 +37,18 @@ check(Screen.getScreensForRectangle(b).length >= 1, "bounds rect matches a scree
 check(Screen.getScreensForRectangle(new Rectangle(b.x, b.y, 0, 0)).length == 0, "zero-area rect matches nothing");
 check(Screen.getScreensForRectangle(new Rectangle(b.right + 100, b.bottom + 100, 50, 50)).length == 0, "far rect matches nothing");
 
+// Screen.safeArea (AIR 50.0): the rectangle in which content is guaranteed
+// visible -- display cut-outs (notch / camera / speaker) and curved edges
+// excluded. On a display with rectangular corners and no cut-out AIR documents it
+// as equal to visibleBounds, which is every host this example runs on (the iOS
+// window arm is the one backend where the two differ).
+var sa:Rectangle = ms.safeArea;
+check(sa.width > 0 && sa.height > 0, "safeArea non-empty");
+check(sa.x >= b.x && sa.y >= b.y, "safeArea origin inside bounds");
+check(sa.right <= b.right && sa.bottom <= b.bottom, "safeArea within bounds");
+check(sa.x >= vb.x && sa.y >= vb.y && sa.right <= vb.right && sa.bottom <= vb.bottom, "safeArea within visibleBounds");
+check(ms.safeArea === sa, "safeArea identity preserved");
+
 check(Capabilities.screenResolutionX > 0 && Capabilities.screenResolutionY > 0, "capabilities resolution positive");
 
 trace("screen-bounds: all checks passed");

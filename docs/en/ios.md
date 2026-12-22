@@ -52,9 +52,16 @@ macOS/web builds need are not required. Measurements and gaps: [`lottie.md`](lot
 The two non-windowed shapes (`--ios-headless` and the default UIKit text host) get their link
 set sanitized by `applyIosBaseArm`: only the iOS Skia tree is linked, and only when the config
 actually asks for Skia; the window backend (`window_glue.cc` / `SDL2`) and prebuilt objects are
-dropped WITH a note. A program that really needed something dropped still fails at link with
-undefined symbols rather than producing a silently smaller binary. Before the fix,
-`--manifest examples/lottie.build.json --target ios --ios-headless` died on
+dropped WITH a note. The window backend's DEFINE leaves with its translation unit: the
+`ASC_USE_WINDOW=1` that `--air-app` pushes for a visible app is dropped and reported too, so the
+runtime's `#ifdef ASC_USE_WINDOW` menu / Dock / clipboard / screen / touch seams take their
+no-backend stubs and answer honestly instead of linking against symbols no object provides
+(measured: `--air-app` + `--ios-headless` used to die on `_sk_menu_install_app` /
+`_sk_dock_bounce` / `_sk_clipboard_get_text` / `_sk_display_usable_bounds`; it now builds and
+runs -- `screens=1 bounds=0,0,0,0 visible=0x0 colorDepth=32`, and `System.setClipboard` reports
+"not implemented by this build: Clipboard.setData"). A program that really needed a dropped
+LIBRARY still fails at link with undefined symbols rather than producing a silently smaller
+binary. Before the fix, `--manifest examples/lottie.build.json --target ios --ios-headless` died on
 `ld: framework 'ApplicationServices' not found` (the manifest's macOS frameworks and
 `vendor/skia/lib/macos-arm64` went straight into an iOS link); headless + a Skia manifest now
 builds and runs.
@@ -69,6 +76,17 @@ dropped WITH a note (`[ios] no iOS curl tree: dropped ...`) -- left in place, th
 includes `<curl/curl.h>` and the build dies at compile time; dropped, `flash.net` takes the
 runtime's honest "no backend" path (`as_http_perform` reports `AS_JOB_ERR_UNSUPPORTED`).
 Measured: a windowed app that draws text and names `URLRequest` now builds and runs.
+
+`Screen.safeArea` (AIR 50.0) answers the REAL UIKit `safeAreaInsets` in the iOS windowed arm:
+`ios_safe_area_insets` in `vendor/ios_present.mm` reads them and the caller scales them into
+`Screen`'s own space by the ratio between the window and the SDL display rectangle (measured on
+an iPhone 16 Pro Simulator: `bounds=0,0,402,874` -> `safeArea=0,62,402,778`, i.e. a 62pt
+Dynamic Island plus a 34pt home indicator). Every other platform has no cut-out and answers
+`visibleBounds`, as AIR documents. The window is picked by AREA first, then scene activity,
+then key-ness: the glue's own border-measuring window can be the key window, and SDL's window
+stays hidden under our scene host (measured `hidden=1 key=0`) -- so hidden does not disqualify
+and key does not decide alone; the first version skipped hidden windows and preferred key, and
+measured as answering `bounds`.
 
 ## 3. Commands
 
@@ -119,9 +137,20 @@ SDL's SIGINT/SIGTERM -> `SDL_QUIT` translation is **explicitly disabled** on iOS
 SDL's UIKit driver has no framebuffer path and its renderer never reaches the screen
 (measured: `SDL_UpdateTexture` and `SDL_RenderCopy` both return 0, screen still black).
 iOS therefore does **not** use the SDL renderer: Skia CPU raster -> copied pixels ->
-premultiplied RGBA `CGImage` -> `CALayer.contents` (top-left gravity, 1:1 pixels). The
+premultiplied RGBA `CGImage` -> `CALayer.contents` (top-left, 1:1 pixels). The
 copy is required: CoreAnimation may retain the image while Skia rewrites the same
 surface on the next frame.
+
+The frame is placed by **explicit geometry**: `layer.bounds` takes the frame's size,
+`layer.position` pins the top-left to the view's origin (the anchor stays at the default
+0.5/0.5) and `masksToBounds` is `NO` -- **`contentsGravity` is not trusted**. Measured
+(iPhone 16 Pro Simulator, a 440x956 frame inside a 402x874 layer): setting only
+`kCAGravityTopLeft` + `masksToBounds = YES` **bottom-aligned** the image, so the top 82 pt
+(frame height - layer height) fell off the screen entirely -- an app that only drew text at
+y=40 looked exactly like "text does not render on iOS". With the explicit geometry a ruler
+probe measures stage `y` and screen points 1:1 (0/40/.../440 and 760/800/840 all land on the
+same coordinates), and an oversized stage clips at the right/bottom edge (AIR's behaviour)
+instead of at the top.
 
 ## 6. Signing and `.ipa`
 
@@ -180,11 +209,11 @@ surface on the next frame.
 * **Touch dispatch is hit-tested**: only a point that lands on a display object dispatches
   `TouchEvent` (same rule as AIR), so a probe whose only shape is a moving box dispatches
   nothing for taps outside that box -- that is not a lost event.
-* **Text does not appear in the windowed arm (not yet scoped)**: the build and the link now
-  succeed (see §2), but on the Simulator a `TextField` draws no glyphs at all (dark background,
-  green 24px `_sans`, `text`/`textColor`/`width`/`height` all set, frames still presented); a
-  precompiled archive of the SAME `skia_text_glue.cc` behaves identically, so this is not caused
-  by the link fix -- the iOS text engine (font resolution / ICU) has a gap of its own.
+* **The stage takes its size from the descriptor, not from the screen**: the iOS windowed arm
+  still reports the descriptor's width/height for `stage.stageWidth/Height` (measured 440x956)
+  while the device screen is 402x874 -- on iOS, AIR's stage IS the screen. With the present
+  geometry fixed (§5) an oversized stage clips at the right/bottom edge (AIR's behaviour,
+  top-left 1:1), but the **stage size itself** still differs from AIR (not yet scoped).
 * **Transparent windows**: iOS has no Cocoa layer-hosting, so a transparent window is
   not supported (explicitly unavailable, never silently degraded).
 * AppKit menus / native drag are unavailable; window borders are always 0; the backing

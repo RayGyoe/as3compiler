@@ -197,6 +197,20 @@ export function applyIosBaseArm(cfg: BuildConfig, opts: IosOptions): void {
   // Before anything else, and before the early return below: a build with no Skia
   // still compiles the generated C, so a leftover ASC_HAVE_CURL fails it the same way.
   dropIosHostOnlyDefines(cfg);
+  // The window backend's DEFINE has to leave with its translation unit. Every
+  // menu / Dock / clipboard / screen / touch seam in the runtime is guarded by
+  // `#ifdef ASC_USE_WINDOW` with a complete no-op stub in the #else branch, so a
+  // define left behind by --air-app (src/air-app.ts pushes ASC_USE_WINDOW=1 for a
+  // visible app) makes the generated C call symbols no object provides -- measured:
+  // --air-app + --ios-headless died on _sk_menu_install_app / _sk_dock_bounce /
+  // _sk_clipboard_get_text / _sk_display_usable_bounds. Dropping it puts the build
+  // on the same honest "no backend" answers a pure-C build gets, and like every
+  // other drop here it is reported, never silent.
+  const windowDefines = cfg.defines.filter((d) => d === 'ASC_USE_WINDOW' || d.startsWith('ASC_USE_WINDOW='));
+  if (windowDefines.length > 0) {
+    cfg.defines = cfg.defines.filter((d) => !windowDefines.includes(d));
+    console.log(`[ios] no window backend in this shape: dropped ${windowDefines.join(', ')} -- menus, Dock, clipboard, screen queries and touch answer their no-backend values${WINDOW_HINT}`);
+  }
   const dropped: string[] = [];
   let droppedWindow = false;
   const isFile = (s: string, name: string): boolean => basename(s) === name;

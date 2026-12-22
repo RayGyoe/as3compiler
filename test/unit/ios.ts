@@ -111,6 +111,19 @@ export function checkIos(): string[] {
     'a define whose backend has no iOS tree must be dropped AND reported (ASC_HAVE_CURL made the generated C include <curl/curl.h>)');
   ok(ios.split('dropIosHostOnlyDefines(cfg);').length - 1 === 2,
     'both iOS arms must sanitize host-only defines: the windowed arm and the non-windowed shapes compile the same generated C');
+  // Same rule, one level up: the window backend's DEFINE has to leave with the
+  // translation unit that provides it. Measured: --air-app + --ios-headless died
+  // on _sk_menu_install_app / _sk_dock_bounce / _sk_clipboard_get_text /
+  // _sk_display_usable_bounds, because every one of those seams is
+  // `#ifdef ASC_USE_WINDOW` with a complete no-op stub in the #else branch.
+  ok(/const windowDefines = cfg\.defines\.filter\(\(d\) => d === 'ASC_USE_WINDOW' \|\| d\.startsWith\('ASC_USE_WINDOW='\)\);/.test(ios)
+    && /\[ios\] no window backend in this shape: dropped \$\{windowDefines\.join\(', '\)\}/.test(ios),
+    'the non-windowed shapes must drop ASC_USE_WINDOW with window_glue.cc and report it, or the generated C links against symbols no object provides');
+  {
+    const baseArm = ios.slice(ios.indexOf('export function applyIosBaseArm'));
+    ok(baseArm.indexOf('windowDefines') > 0 && baseArm.indexOf('windowDefines') < baseArm.indexOf('const wantsSkia'),
+      'the drop must happen before the no-Skia early return: that path still compiles the generated C');
+  }
 
   // ---- SDL bootstrap ----
   ok(/SDL_SetMainReady\(\);\s*\n#ifdef ASC_IOS/.test(glue),
@@ -139,6 +152,15 @@ export function checkIos(): string[] {
     'SDL builds its UIWindow with -initWithFrame:, so it must be re-parented onto the active scene and made key');
   ok(/\[\[NSRunLoop mainRunLoop\] runMode:NSDefaultRunLoopMode/.test(present),
     'the frame loop blocks the main thread, so the presenter must give the run loop a turn or CoreAnimation never commits');
+  // Measured: contentsGravity alone BOTTOM-aligned a 440x956 frame inside a 402x874
+  // layer, so the top 82 pt fell off the screen and a TextField drawn at y=40 never
+  // appeared -- which read as "text does not render on iOS" while the text engine was
+  // in fact fine (identical metrics to macOS, glyph ink in the canvas and the buffer).
+  ok(/host->layer\.bounds = CGRectMake\(0, 0, \(CGFloat\)w, \(CGFloat\)h\);/.test(present)
+    && /host->layer\.position = CGPointMake\(\(CGFloat\)w \/ 2\.0, \(CGFloat\)h \/ 2\.0\);/.test(present),
+    'the frame must be placed by explicit layer geometry (bounds = frame size, top-left pinned to the view origin)');
+  ok(/host->layer\.masksToBounds = NO;/.test(present) && !/host->layer\.masksToBounds = YES/.test(present),
+    'the presenter must not clip its layer: masksToBounds = YES with an oversized frame cropped the TOP of the stage');
 
   // ---- device signing ----
   ok(/const cms = spawnSync\('security', \['cms', '-D', '-i', path\]/.test(ios),

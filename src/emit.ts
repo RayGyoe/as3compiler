@@ -2157,6 +2157,9 @@ export class Emitter {
       this.line('int _display_index;');
       this.line('void* _bounds;');
       this.line('void* _visible_bounds;');
+      // Screen.safeArea (AIR 50.0) is a third cached Rectangle for the same reason:
+      // AIR hands back the SAME object on every read of one Screen.
+      this.line('void* _safe_area;');
       return;
     }
     if (cls === 'NativeWindow') {
@@ -5840,6 +5843,7 @@ export class Emitter {
       if (name === 'Screen') {
         this.line(`{ "_bounds", 6, offsetof(Screen, _bounds), NULL, NULL, 1 },`);
         this.line(`{ "_visible_bounds", 6, offsetof(Screen, _visible_bounds), NULL, NULL, 1 },`);
+        this.line(`{ "_safe_area", 6, offsetof(Screen, _safe_area), NULL, NULL, 1 },`);
       }
       // RegExp's source and flag characters are GC strings in C-runtime-only
       // slots (the read-only surface is getter-only accessors, so nothing else
@@ -28878,15 +28882,19 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('Screen* o = (Screen*)gc_alloc(GCT_CLASS, sizeof(Screen));');
     this.line('o->vtable = &Screen_vt;');
     this.line('o->_display_index = index;');
-    this.line('o->_bounds = NULL; o->_visible_bounds = NULL;');
+    this.line('o->_bounds = NULL; o->_visible_bounds = NULL; o->_safe_area = NULL;');
     this.line('int x = 0, y = 0, w = 0, h = 0;');
     this.line('as_screen_bounds(index, &x, &y, &w, &h);');
     this.line('o->_bounds = (void*)Rectangle_mk((double)x, (double)y, (double)w, (double)h);');
     this.line('int ux = 0, uy = 0, uw = 0, uh = 0;');
     this.line('as_screen_usable_bounds(index, &ux, &uy, &uw, &uh);');
     this.line('o->_visible_bounds = (void*)Rectangle_mk((double)ux, (double)uy, (double)uw, (double)uh);');
+    this.line('int sx = 0, sy = 0, sw = 0, sh = 0;');
+    this.line('as_screen_safe_area(index, &sx, &sy, &sw, &sh);');
+    this.line('o->_safe_area = (void*)Rectangle_mk((double)sx, (double)sy, (double)sw, (double)sh);');
     this.line('gc_write_barrier(o->_bounds);');
     this.line('gc_write_barrier(o->_visible_bounds);');
+    this.line('gc_write_barrier(o->_safe_area);');
     this.line('return o;');
     this.indent--;
     this.line('}');
@@ -28937,6 +28945,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('}');
     this.line('Rectangle* Screen_get_bounds(void* _this) { return (Rectangle*)((Screen*)_this)->_bounds; }');
     this.line('Rectangle* Screen_get_visibleBounds(void* _this) { return (Rectangle*)((Screen*)_this)->_visible_bounds; }');
+    this.line('Rectangle* Screen_get_safeArea(void* _this) { return (Rectangle*)((Screen*)_this)->_safe_area; }');
     this.line('int Screen_get_colorDepth(void* _this) { (void)_this; return as_screen_color_depth(); }');
     this.line('');
     this.line('static Matrix* Matrix_mk(double a, double b, double c, double d, double tx, double ty) { Matrix* m = (Matrix*)gc_alloc(GCT_CLASS, sizeof(Matrix)); m->vtable = &Matrix_vt; m->a = a; m->b = b; m->c = c; m->d = d; m->tx = tx; m->ty = ty; return m; }');

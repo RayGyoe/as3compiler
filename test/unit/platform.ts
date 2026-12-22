@@ -91,6 +91,28 @@ function checkScreen(): string[] {
     c.includes('int Screen_get_colorDepth(void* _this) { (void)_this; return as_screen_color_depth(); }')
     && preamble.includes('static inline int as_screen_color_depth(void) { return 32; }'));
 
+  // (5) safeArea (AIR 50.0): a THIRD cached Rectangle, its own query, reachable
+  // from the GC props table, and answered by every backend so a build links.
+  check('safeArea is a third cached Rectangle backed by its own query',
+    c.includes('as_screen_safe_area(index, &sx, &sy, &sw, &sh);')
+    && c.includes('Rectangle* Screen_get_safeArea(void* _this) { return (Rectangle*)((Screen*)_this)->_safe_area; }')
+    && c.includes('{ "_safe_area", 6, offsetof(Screen, _safe_area), NULL, NULL, 1 },'));
+  check('the headless build defines as_screen_safe_area too (link parity)',
+    (preamble.match(/static inline int as_screen_safe_area\(/g) ?? []).length === 2);
+  const winGlue = readFileSync(join(root, 'vendor', 'window_glue.cc'), 'utf8');
+  const webGlue = readFileSync(join(root, 'vendor', 'web_glue.cc'), 'utf8');
+  const iosPresent = readFileSync(join(root, 'vendor', 'ios_present.mm'), 'utf8');
+  check('every window/web backend answers sk_screen_safe_area',
+    winGlue.includes('int sk_screen_safe_area(') && webGlue.includes('int sk_screen_safe_area('));
+  check('a display with rectangular corners answers its visibleBounds',
+    webGlue.includes('return sk_screen_usable_bounds(i, x, y, w, h);')
+    && /#else\s*\n\s*return sk_screen_usable_bounds\(i, x, y, w, h\);\s*\n#endif/.test(winGlue));
+  check('iOS reads UIKit safeAreaInsets and scales them into the display space',
+    winGlue.includes('extern int ios_safe_area_insets(')
+    && iosPresent.includes('int ios_safe_area_insets(')
+    && iosPresent.includes('safeAreaInsets')
+    && winGlue.includes('double sx = (double)bw / ww, sy = (double)bh / wh;'));
+
   // The runtime half: a display list that cannot be read must still report one
   // display (AIR always has a mainScreen), and every backend must provide the
   // three queries so a non-window build links.
@@ -261,9 +283,12 @@ function checkNativeWindow(): string[] {
   )).c;
   const scrSlots = slots(scrC, 'Screen');
   const ssubSlots = slots(scrC, 'ssub');
+  // Screen's C-runtime-only slots are the display index plus ONE cached Rectangle
+  // per rectangle it answers: bounds, visibleBounds, and safeArea (AIR 50.0). The
+  // count is pinned because the subclass layout below depends on it.
   check('a field-less base (Screen) still contributes its slots before the subclass\'s',
-    scrSlots.length === 3 && scrSlots.every((l, i) => ssubSlots[i] === l)
-    && ssubSlots.indexOf('int fa;') === 3);
+    scrSlots.length === 4 && scrSlots.every((l, i) => ssubSlots[i] === l)
+    && ssubSlots.indexOf('int fa;') === 4);
   check('x/y/width/height are queries into the window table, not stored fields',
     body('static double NativeWindow_get_x(void* _this) {').includes('NativeWindow_coord(((NativeWindow*)_this)->_win, 0)')
     && body('static double NativeWindow_get_height(void* _this) {').includes('NativeWindow_coord(((NativeWindow*)_this)->_win, 3)'));

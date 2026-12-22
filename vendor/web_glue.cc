@@ -502,6 +502,14 @@ int sk_screen_usable_bounds(int i, int* x, int* y, int* w, int* h) {
   return sk_display_usable_bounds(i, x, y, w, h);
 }
 
+// Screen.safeArea (AIR 50.0): a page reports no display cut-out, and AIR documents
+// that a screen with rectangular corners answers its visibleBounds. (A browser's
+// CSS `env(safe-area-inset-*)` is a different thing: it describes the VIEWPORT's
+// insets, not a display rectangle in AIR's Screen space.)
+int sk_screen_safe_area(int i, int* x, int* y, int* w, int* h) {
+  return sk_screen_usable_bounds(i, x, y, w, h);
+}
+
 // Mirror the canvas' CSS box into the stage (fill mode only). Idempotent and cheap:
 // an unchanged box is dropped before it can reach the AS3 side, which matters
 // because the browser fires a resize event for changes we caused ourselves
