@@ -2062,10 +2062,23 @@ static void sk_lottie_warn_remote(const char* p) {
     fprintf(stderr, "[as3-aot] lottie: remote asset '%s' is not supported by this build "
                     "(local paths and embedded data: URIs only)\n", p);
 }
+// Absolute asset paths pass through; relative ones are appended to the base.
+// Windows needs its own absolute spellings — a drive letter (C:\a.png,
+// C:/a.png) and a UNC share (\\srv\share\a.png) — because a path that IS
+// absolute but resolved as relative silently loses the asset: MakeFromFileName
+// returns null and Skottie draws the layer without it. Mirrors as_path_is_abs
+// in src/emit.ts so the glue and the runtime agree.
 static SkString sk_lottie_resolve(const SkString& base, const char* rel) {
+#ifdef _WIN32
+    if (rel[0] == '/' || rel[0] == '\\') return SkString(rel);
+    if (rel[0] != '\0' && rel[1] == ':') return SkString(rel);
+#else
     if (rel[0] == '/') return SkString(rel);          // already absolute
+#endif
     SkString out(base);
-    if (out.size() && out[out.size() - 1] != '/') out.append("/");
+    // Accept either separator at the tail of the base (a Windows path may end
+    // in '\\'; appending '/' after it would still work but reads as garbage).
+    if (out.size() && out[out.size() - 1] != '/' && out[out.size() - 1] != '\\') out.append("/");
     out.append(rel);
     return out;
 }

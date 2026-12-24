@@ -34,6 +34,7 @@ import { parse } from '../../src/parser.ts';
 import { generateC } from '../../src/codegen.ts';
 import { RUNTIME_PREAMBLE } from '../../src/runtime.ts';
 import { knownFeatures, validateFeatures, effectiveDefines, defaultBuildConfig } from '../../src/build.ts';
+import { airManifest } from '../../src/air-app.ts';
 import { registerGroup, root, readNorm } from '../harness.ts';
 
 const SRC = `
@@ -192,6 +193,45 @@ export function checkLottie(): string[] {
       const p = join(root, 'vendor', 'skia', 'lib', host, a);
       ok(existsSync(p) && statSync(p).size > 0, `${host}/${a} must be vendored`);
     }
+  }
+  // Windows: the same three archives under the MSVC names (no `lib` prefix, see
+  // win32.md §3.2), in BOTH widths — a 32-bit app links the x86 set. Nothing on
+  // this macOS host ever runs them, so these names are the only thing that turns
+  // a provisioning run that dropped skottie red BEFORE a Windows link does.
+  for (const host of ['windows-x64', 'windows-x86']) {
+    for (const a of ['skottie.lib', 'sksg.lib', 'skresources.lib']) {
+      const p = join(root, 'vendor', 'skia', 'lib', host, a);
+      ok(existsSync(p) && statSync(p).size > 0, `${host}/${a} must be vendored`);
+    }
+  }
+
+  // ---- Windows: the resolver must recognise its own absolute path spellings ----
+  // Before this, only a leading '/' counted as absolute: a JSON asset path like
+  // "C:\\img.png" or a UNC path got appended to the base, MakeFromFileName returned
+  // null, and the layer rendered without the image (no error). as_path_is_abs in
+  // src/emit.ts already knew both spellings; the glue has to agree with it.
+  const resIdx = glue.indexOf('static SkString sk_lottie_resolve(');
+  ok(resIdx > 0, 'sk_lottie_resolve must exist');
+  const resBody = glue.slice(resIdx, glue.indexOf('\n}', resIdx) + 2);
+  ok(/#ifdef _WIN32[\s\S]{0,300}rel\[0\] == '\\\\'[\s\S]{0,300}rel\[1\] == ':'/.test(resBody),
+    'on Windows the resolver must treat drive-letter and UNC paths as absolute (as_path_is_abs parity)');
+
+  // ---- Windows: the native link set carries the three archives ----
+  // air-app's native list is platform-independent; the Windows archive names have
+  // no `lib` prefix, so a typo/gate there only fails at a real Windows link.
+  // Read the manifest the compiler would actually emit for a Windows build.
+  const realPlatform = process.platform;
+  let winLibs: string[] = [];
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const m = airManifest('vendor', false, true, false, false, 'auto', false, false,
+      [], [], [], [], false, false, '64', ['lottie']) as Record<string, unknown>;
+    winLibs = (m['link-libs'] as string[]) ?? [];
+  } finally {
+    Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
+  }
+  for (const l of ['skottie', 'sksg', 'skresources']) {
+    ok(winLibs.includes(l), `the Windows native link set must carry ${l}.lib (headless too)`);
   }
 
   console.log(`[lottie] ${n} checks, ${fails.length} failed`);

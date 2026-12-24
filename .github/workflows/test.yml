@@ -99,3 +99,13 @@ jobs:
           Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
       - name: Windows exe resource + unsigned run smoke
         run: node src/index.ts examples/hello.as --cc clang --package exe -o build/hello-exe/Hello --run
+      # Lottie (--features lottie) is the one opt-in Skia feature whose Windows link
+      # set names three archives without a `lib` prefix (skottie.lib / sksg.lib /
+      # skresources.lib) and whose glue block lives inside every native build's
+      # skia_glue.cc. Nothing else in CI ever compiles it on Windows, so a dropped
+      # archive or a wrong import lib surfaced only on a user's machine.
+      # Compile + link ONLY: the example's text assertion (263 +/- 6 glyph pixels,
+      # exact bbox) was calibrated against CoreText and FreeType, not GDI, so
+      # RUNNING it here would measure Windows glyph antialiasing, not our code.
+      - name: Windows Lottie compile + link (--features lottie)
+        run: node src/index.ts examples/lottie.as --cc clang --manifest examples/lottie.build.json -o build/lottie/lottie

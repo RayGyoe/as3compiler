@@ -44,7 +44,7 @@ SVG 便宜是因为它**不需要新 AS3 面**：`Loader.load → Bitmap` 是现
 | b | 绝不静默 | 开关未开**类不存在**；解析失败抛 `Error` 带 Skottie 诊断；远程资产**报明拒绝**（§4.4） |
 | c | 跨端差异显式列出 | 两端都支持；文字覆盖度有 ±4 像素的实测差（§6.6），字体注入是 web 的前提（§7.2） |
 | d | opt-in 且不膨胀默认产物 | native **链接层零改动**（归档早已在表里，靠 dead-strip）；web 三个归档**按开关 gated**（§7.1） |
-| e | 过 DoD | `examples/lottie.as` + 3 份素材 + `unit: lottie/` 52 钉 + 双语文档 + 版本递增 |
+| e | 过 DoD | `examples/lottie.as` + 3 份素材 + `unit: lottie/` 68 钉 + 双语文档 + 版本递增 |
 
 ---
 
@@ -209,6 +209,10 @@ package flash.display {
 
 **首版不接受 URL 作为动画源**：远程加载牵涉传输面与 CORS，属 `flash-net.md` 的通道。
 
+资产路径的「绝对」判定与运行时 `as_path_is_abs` 同口径（`/`、Windows 盘符 `C:` 与 UNC `\\srv\share`）。
+Windows 上若把盘符路径误当相对（拼到 base 后面），`MakeFromFileName` 只会返回 null，
+Skottie 静默丢掉那个图层——所以这条也在 `unit: lottie/` 钉了。
+
 ---
 
 ## 5. 实现结构
@@ -327,7 +331,10 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
 
 ### 7.1 链接
 
-- **native**：零改动（归档早在 `air-app.ts:745`）。
+- **native**：零改动（归档早在 `air-app.ts:745`）。Windows 用同一份 native 列表，但归档名没有 `lib` 前缀
+  （`skottie.lib` / `sksg.lib` / `skresources.lib`，见 [`win32.md`](win32.md) §3.2），`windows-x64` 与
+  `windows-x86` 两套都已 vendored；CI 的 `windows-exe` 任务编+链 `examples/lottie.as` 兜底（**不跑运行期**，
+  见 §9）。
 - **web**：`air-app.ts` 的 web `link-libs` 里三个归档**按开关 gated**。理由：wasm 载荷是
   **下载**的，「链接器会剪掉」不足以成为把三个归档塞进每个默认 web 构建的理由（§1.2d）。
 - **iOS**：两套 iOS Skia（`out/ios-arm64-sim` / `out/ios-arm64`）已开 `skia_enable_skottie`，
@@ -370,7 +377,7 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `examples/lottie.as` | **36 断言**：元信息 / 三图层逐帧像素 / 小数帧 / seekTime / 矢量缩放 / play-stop-goto 状态机 / dispose 幂等 / 内嵌图片资产 / 文字包围盒与覆盖 / 三条失败路径 / 空实例安全 |
 | `examples/lottie.build.json` | native 清单，`features: ["lottie"]` |
 | `test/examples.ts` | `'lottie.as': ['--manifest', …]`（web 不进并发池：需 emsdk + HTTP 服务，已另行实机验收） |
-| `unit: lottie/`（`test/unit/lottie.ts`） | **57 钉**：开关登记与两端可用 / 默认构建类不存在且无渲染分支 / 开后 vtable+方法体+tick+render / 整类闸门形状 / **seek 在交出手柄前** / 不用废弃 seek / seam 双分支与响亮 stub / GC 根 walk / 终结器 kind 2 与 h+1 编码 / dispose 双释放守卫 / **ByteArray 走 super 链** / 四处发射点 gated / 渲染分支不经 BitmapData / **SK_RELEASE 对齐** / web 归档 gated / 6 个 vendored 头 / 两端三个归档 / **iOS 臂可达**（out 目录枚举 `.a` / include 根是 Skia 源码树 / 推 `ASC_USE_SKIA=1` / 编译行带 `effectiveDefines(cfg)` / `--target ios` 改写先于 `validateFeatures`） |
+| `unit: lottie/`（`test/unit/lottie.ts`） | **68 钉**：开关登记与两端可用 / 默认构建类不存在且无渲染分支 / 开后 vtable+方法体+tick+render / 整类闸门形状 / **seek 在交出手柄前** / 不用废弃 seek / seam 双分支与响亮 stub / GC 根 walk / 终结器 kind 2 与 h+1 编码 / dispose 双释放守卫 / **ByteArray 走 super 链** / 四处发射点 gated / 渲染分支不经 BitmapData / **SK_RELEASE 对齐** / web 归档 gated / 6 个 vendored 头 / macOS+wasm 与 Windows×2 四个归档集 / **Windows 绝对路径解析** / **Windows native 链接集含三归档** / **iOS 臂可达**（out 目录枚举 `.a` / include 根是 Skia 源码树 / 推 `ASC_USE_SKIA=1` / 编译行带 `effectiveDefines(cfg)` / `--target ios` 改写先于 `validateFeatures`） |
 
 重跑单组：`node --test --test-name-pattern='lottie/' test/unit/lottie.ts`
 
@@ -394,7 +401,7 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | 位域 / `#pragma pack` 等结构体语义 | 不适用（Lottie 无结构体面） |
 | `kDisableTopLevelClipping` | **不开**，与上游默认一致 |
 | 跨线程回调 | 不适用（无回调面） |
-| Windows 实机 | **未实机**：代码两端同构、web 已浏览器验收，Windows native 待 CI/实机 |
+| Windows 实机 | **运行期未实机**：CI 已覆盖编译+链接（`.github/workflows/test.yml` 的 `windows-exe` 编 `examples/lottie.as`，不 `--run`），`unit: lottie/` 钉两套 Windows 归档与 native 链接集；运行期像素与文字层待实机，核对口径见 [`win32.md`](win32.md) §5 第 28 行 |
 
 ---
 

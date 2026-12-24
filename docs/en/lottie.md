@@ -50,7 +50,7 @@ rejected before implementation.
 | b | Never silent | feature off ⇒ **the class does not exist**; parse failure throws `Error` carrying Skottie's diagnostic; remote assets are **refused loudly** (§4.4) |
 | c | Cross-backend differences stated | both ends supported; text coverage differs by a measured ±4 pixels (§6.6); font injection is a web prerequisite (§7.2) |
 | d | Opt-in, default product does not grow | native **zero link-layer change** (the archives were already listed; dead-strip removes them); web's three archives are **gated on the feature** (§7.1) |
-| e | Passes DoD | `examples/lottie.as` + 3 assets + `unit: lottie/` 52 pins + bilingual docs + version bump |
+| e | Passes DoD | `examples/lottie.as` + 3 assets + `unit: lottie/` 68 pins + bilingual docs + version bump |
 
 ---
 
@@ -227,6 +227,11 @@ executable's directory).
 **The first version does not accept a URL as the animation source**: remote loading involves the
 transport surface and CORS, which belongs to `flash-net.md`.
 
+"Absolute" for an asset path follows the runtime's `as_path_is_abs` (`/`, a Windows drive letter `C:`,
+and a UNC `\\srv\share`). On Windows a drive-letter path taken as relative gets appended to the base,
+`MakeFromFileName` then returns null, and Skottie silently drops that layer — which is why the rule is
+pinned in `unit: lottie/`.
+
 ---
 
 ## 5. Implementation structure
@@ -358,7 +363,10 @@ Prerequisite: `font-urls` pointing at an injectable TTF (§7.2).
 
 ### 7.1 Linking
 
-- **native**: zero change (the archives were already at `air-app.ts:745`).
+- **native**: zero change (the archives were already at `air-app.ts:745`). Windows uses the same native
+  list, but its archive names have no `lib` prefix (`skottie.lib` / `sksg.lib` / `skresources.lib`, see
+  [`win32.md`](win32.md) §3.2); both `windows-x64` and `windows-x86` are vendored. CI's `windows-exe`
+  job compiles and links `examples/lottie.as` as the backstop (**no runtime run**, see §9).
 - **web**: the three archives in `air-app.ts`'s web `link-libs` are **gated on the feature**. Reason: a
   wasm payload is **downloaded**, so "the linker will drop it" is not a good enough reason to put three
   more archives into every default web build (§1.2d).
@@ -406,7 +414,7 @@ Measured **1637/1637 steps, exit=0**. `svg` stays off (expat is not built), unre
 | `examples/lottie.as` | **36 assertions**: metadata / three layers' per-frame pixels / fractional frames / seekTime / vector scaling / play-stop-goto state machine / idempotent dispose / embedded image asset / text bbox and coverage / three failure paths / empty-instance safety |
 | `examples/lottie.build.json` | the native manifest, `features: ["lottie"]` |
 | `test/examples.ts` | `'lottie.as': ['--manifest', …]` (web is not in the concurrent pool: it needs emsdk + an HTTP server, and was verified separately on real hardware) |
-| `unit: lottie/` (`test/unit/lottie.ts`) | **57 pins**: feature registered and valid on both targets / default build has no class and no render branch / with it on: vtable + bodies + tick + render / the whole-class gate shape / **seek before the handle is handed out** / deprecated seek unused / seam dual branch and loud stub / GC root walk / finalizer kind 2 and the h+1 encoding / dispose double-free guard / **ByteArray via the super chain** / four emission sites gated / the render branch does not go through BitmapData / **SK_RELEASE alignment** / web archives gated / 6 vendored headers / three archives on both ends / **iOS arm reachable** (out-dir `.a` enumeration / Skia source-tree include root / pushes `ASC_USE_SKIA=1` / compile line carries `effectiveDefines(cfg)` / `--target ios` rewritten before `validateFeatures`) |
+| `unit: lottie/` (`test/unit/lottie.ts`) | **68 pins**: feature registered and valid on both targets / default build has no class and no render branch / with it on: vtable + bodies + tick + render / the whole-class gate shape / **seek before the handle is handed out** / deprecated seek unused / seam dual branch and loud stub / GC root walk / finalizer kind 2 and the h+1 encoding / dispose double-free guard / **ByteArray via the super chain** / four emission sites gated / the render branch does not go through BitmapData / **SK_RELEASE alignment** / web archives gated / 6 vendored headers / four archive sets (macOS+wasm, Windows x64+x86) / **Windows absolute-path resolution** / **Windows native link set carries the three archives** / **iOS arm reachable** (out-dir `.a` enumeration / Skia source-tree include root / pushes `ASC_USE_SKIA=1` / compile line carries `effectiveDefines(cfg)` / `--target ios` rewritten before `validateFeatures`) |
 
 Re-run one group: `node --test --test-name-pattern='lottie/' test/unit/lottie.ts`
 
@@ -431,7 +439,7 @@ prose and the pins would both tell the user that a now-valid name is rejected.
 | Bit fields / `#pragma pack` struct semantics | not applicable (Lottie has no struct surface) |
 | `kDisableTopLevelClipping` | **not set**, matching upstream's default |
 | Cross-thread callbacks | not applicable (no callback surface) |
-| Windows real hardware | **not verified on hardware**: the code is isomorphic on both ends and web was verified in a browser; Windows native awaits CI/hardware |
+| Windows real hardware | **runtime not verified on hardware**: CI covers compile + link (`windows-exe` in `.github/workflows/test.yml` builds `examples/lottie.as` without `--run`), and `unit: lottie/` pins both Windows archive sets and the native link set; runtime pixels and the text layer await hardware — checklist row 28 in [`win32.md`](win32.md) §5 |
 
 ---
 
