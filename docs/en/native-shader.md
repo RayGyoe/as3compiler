@@ -830,6 +830,45 @@ self-tests). `node --test --test-name-pattern='native-shader/' test/unit/native-
 
 ---
 
+### 6.22 Four D3D12 hot-path fixes: `nyc-m36` (city) and `ocean-m34` (ocean) go from 14 / 28 fps to 50 / 60 fps (stage 495, v0.4.476 -> v0.4.477)
+
+**Symptom**: on the Windows native build `apps/nyc-m36` and `apps/ocean-m34` could not reach 20 fps (`ASC_FRAME_STATS`:
+nyc p50 about 35 ms, ocean p50 about 70 ms). Totals were measured first (`ASC_FRAME_STATS` / `ASC_S3D_STATS` /
+`ASC_GPU_STATS`), then timers were added to a **copy** of the generated C (`temp/probe-<demo>/`, per-level `ASC_PROBE`
+lines) to localise four independent D3D12 defects. All four are fixed in the engine; neither demo nor any generated AS3
+changed.
+
+| # | Defect | Measured cost (before) | Fix | After |
+|---|---|---|---|---|
+| 1 | `s3d_set_render_target` / `_at` called `s3d_batch_end(c, 1)` (close, submit, **wait for the GPU**) on every render-target switch | the ocean FFT runs 72 passes a frame, so every switch paid a GPU round trip: `simulate` 41-55 ms while the 72 passes themselves total 1-2 ms | do not submit here: `s3d_bind_target` already records the RT<->PSR transitions **in the same command list, in draw order**. Only paths that read/overwrite a resource from the CPU (readback, texture upload) retire a batch themselves | see #3: ocean `simulate` totals 4.8-8.0 ms |
+| 2 | `s3d_native_use` ran `D3DReflect` on both stages plus `s3d_native_resolve` on every `useProgram` | 54-64 us per call (~53 meshes x 3 passes in the native channel) | reflection and layout are properties of the **compiled program**: a new `S3DNativeProg` hangs off `S3DProg::native`, the context points at it through `c->nr`; the `s3d_compile` fast path memoises the FNV hash by the caller-owned source pointers; `s3d_env` now caches misses too (the CRT walks the whole environment block per `getenv`) | useProgram 0.0 us (`PROBE9` `use=0.0 lay=4.0 us`) |
+| 3 | `generateMipmaps` ran on the CPU: one readback plus one blocking submit PER LEVEL | 8 chains of 256x256 RGBA16F per frame on the ocean, **23-33 ms a frame** | colour render targets build their mip chain on the GPU: `s3d_blit_ensure` (own root signature: one SRV table plus a static linear sampler; one PSO per target format; a private RTV heap, one descriptor per level) plus `s3d_generate_mips_gpu` (a fullscreen triangle per level sampling the level above with a bilinear filter = a 2x2 box filter), the whole chain in **one** submit and one wait. Upload-only textures, cubes and depth keep the CPU path | ocean mips 23-33 -> 3-8 ms; whole frame p50 = 17 ms (vsync cap, 60 fps), self-checks 10/10 PASS |
+| 4 | every draw **re-de-interleaved every bound vertex stream into `double` and uploaded it again** (`Context3D_submit_ex`) | about 62k attribute values per draw (0.14 ms per call, 53 meshes x 3 passes = about 22 ms a frame) | a new seam `s3d_bind_vertex_words`: the backend caches the **de-interleaved GPU copy** per `(VertexBuffer3D identity, binding signature, uploadSerial)` (`S3D_VBC_SLOTS` 2048 slots with 16-step linear probing; a replaced resource is `s3d_defer_release`d and follows the `s3d_stamp_uploads` submit/fence bookkeeping); `VertexBuffer3D.uploadSerial` is bumped when `uploadFromVector` / `uploadFromByteArray` actually wrote words. The emitter no longer generates the de-interleave loop (one call per stream) | 0.010-0.013 ms per bind; `opaque` pass 10.1 -> 3.9 ms, `refl` 11.8 -> 5.5 ms; `PROBE5` 195 -> 65-70 us per mesh |
+
+**Why not a direct-mapped cache**: the first version was 1024 slots direct-mapped. `ASC_VBC_STATS` (a temporary
+diagnostic, removed again) measured an 80% hit rate: nyc has about 400 live streams and home-slot collisions made 20% of
+the binds re-upload every frame (4.7 GB copied in 10 s). Linear probing with 2048 slots gives 93.7%; the remaining
+misses are the dynamic meshes whose contents really change every frame (traffic / crowd).
+
+**A new serial for the same binding must rewrite the slot in place** (otherwise the table grows per frame): the
+first version treated "same key, same binding, new serial" (a stream the app re-uploads every frame) as a miss and
+inserted it into an empty slot, so every dynamic stream created a new slot and a new committed buffer every frame
+and never released the old one -- `ASC_FRAME_STATS` rss 1424 -> 2108 -> 2772 MB in 30 s (~546 own slots per
+512-frame window). Now "same key, same binding" means the same slot: equal serial is a hit, a changed serial rewrites
+the slot in place (allocating a fresh buffer and `s3d_defer_release`ing the old one while the previous batch can
+still read it). Re-measured over 150 s: rss 647 -> 829 MB, converging to the GC heap's own slow growth (the heap
+itself settles around 360 MB live, an existing app-side drift unrelated to this cache).
+
+**Acceptance**: `ASC_FRAME_STATS`: nyc-m36 p50 = 18-20 ms (50-55 fps, HUD reads 51.4 fps; `opaque` 3.8-4.0 ms,
+`shadow` 4.7-6.6 ms, `refl` 5.5 ms, traffic 2.6 + crowd 1.7), ocean-m34 p50 = 17 ms / p99 = 18-20 ms (vsync cap,
+60 fps; `s3d_stats` reports 460+ fps including warm-up), ocean self-checks 10/10 PASS; a nyc-m36 frame read back with
+`ASC_GPU_DUMP` matches the pre-fix picture (panel, street, reflections, pedestrians, traffic all present). Seam parity:
+WebGL2 and Metal implement `s3d_bind_vertex_words` too (same per-draw de-interleave + upload, just no `double` round
+trip); a fresh `tools/build-web.cjs --only nyc-m36` build passes `verify-web.cjs`. Pin: new group
+`stage3d/perf-hot-paths` in `test/unit/stage3d.ts`.
+
+---
+
 ## 7. AS side (asaot3d) work list
 
 The AS side is the engine: wire the compiler's pipe into a three.js-style author API. This section first

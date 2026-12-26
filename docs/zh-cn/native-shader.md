@@ -849,6 +849,39 @@ nyc-m36 街面正立（楼向上、路面在下、行道树向上）；ocean-m34
 
 ---
 
+### 6.22 D3D12 热路径四修：`nyc-m36` 城市与 `ocean-m34` 海面从 14 / 28 fps 到 50 / 60 fps（阶段四百九十五，v0.4.476 → v0.4.477）
+
+**症状**：`asaot3d` 的 `apps/nyc-m36`（城市）与 `apps/ocean-m34`（海面）在 Windows 原生构建上**到不了 20 fps**
+（`ASC_FRAME_STATS`：nyc p50 ≈ 35 ms，ocean p50 ≈ 70 ms）。先量总量（`ASC_FRAME_STATS` / `ASC_S3D_STATS` /
+`ASC_GPU_STATS`），再在生成 C 的**副本**（`temp/probe-<demo>/`，逐层 `ASC_PROBE` 计时）里定位到四个互相独立的
+D3D12 缺陷。四个都改在引擎侧，demo 与生成的 AS3 一行未动。
+
+| # | 缺陷 | 实测代价（修前） | 改法 | 修后 |
+|---|---|---|---|---|
+| 1 | `s3d_set_render_target` / `_at` 每次切渲染目标都 `s3d_batch_end(c, 1)`（关批、提交、**等 GPU**） | ocean 的 FFT 每帧 72 个 pass ⇒ 每次切换一次 GPU 往返；`simulate` 41–55 ms（72 个 pass 本身合计只有 1–2 ms，其余全是等待） | 不在此提交：`s3d_bind_target` 本来就在**同一条命令列表里、按绘制顺序**记录 RT↔PSR 转换。只有 CPU 要读/覆盖资源的路径（读回、纹理上传）自己 `s3d_batch_end(c, 1)` | 见第 3 项：ocean `simulate` 总计 4.8–8.0 ms |
+| 2 | `s3d_native_use` 每次 `useProgram` 都 `D3DReflect` 两个阶段 + `s3d_native_resolve` | 54–64 µs / 次调用（native 通道 ~53 mesh × 3 pass） | 反射与布局是**编译期程序**的属性：新增 `S3DNativeProg`，挂在 `S3DProg::native`，上下文用 `c->nr` 指它；`s3d_compile` 快路径按调用者持有的源指针记忆 FNV 哈希；`s3d_env` 连「没设」也缓存（CRT 的 `getenv` 每次扫完整个环境块） | useProgram 0.0 µs（`PROBE9` `use=0.0 lay=4.0 us`） |
+| 3 | `generateMipmaps` 走 CPU：每级一次读回 + 一次阻塞提交 | ocean 每帧 8 条 256×256 RGBA16F 链，**23–33 ms / 帧** | 颜色渲染目标的 mip 链改在 GPU 上生成：`s3d_blit_ensure`（独立 root sig：1 个 SRV 表 + 静态线性采样器；每种目标格式一份 PSO；私有 RTV 堆按级取描述符）+ `s3d_generate_mips_gpu`（每级一个全屏三角形双线性采样上一级 = 2×2 盒滤波），整条链**一次**提交、一次等待。上传型纹理 / 立方体 / 深度仍走 CPU 路径 | ocean mips 23–33 → 3–8 ms；整帧 p50 = 17 ms（vsync 上限，60 fps），自检 10/10 PASS |
+| 4 | 每次 draw 把每个绑定顶点流**重新反交织成 `double` 再上传**（`Context3D_submit_ex`） | nyc 每次 draw 反交织 ~62k 个属性值（0.14 ms / call，53 mesh × 3 pass ≈ 22 ms / 帧） | 新 seam `s3d_bind_vertex_words`：后端按 `(VertexBuffer3D 身份, 绑定签名, uploadSerial)` 缓存**已反交织的 GPU 拷贝**（`S3D_VBC_SLOTS` 2048 槽 + 16 步线性探测；换资源时旧的那份 `s3d_defer_release`，随 `s3d_stamp_uploads` 的提交/围栏记账）；`VertexBuffer3D.uploadSerial` 在 `uploadFromVector` / `uploadFromByteArray` 真写入时自增。发射侧不再生成反交织循环（每个流一行调用） | 每次 bind 0.010–0.013 ms；`opaque` pass 10.1 → 3.9 ms，`refl` 11.8 → 5.5 ms；`PROBE5` 195 → 65–70 µs / mesh |
+
+**为什么不直接用映射式缓存**：第一版是 1024 槽直接映射。`ASC_VBC_STATS`（临时诊断，已删）实测命中率只有 80%：
+nyc 有 ~400 条存活流，家园槽冲突让 20% 的 bind 每帧重新上传（10 s 共 4.7 GB 拷贝，4.7 GB 里大部分是这份反复重传）。
+改成线性探测 + 2048 槽后 93.7%，剩余 miss 是每帧真在改内容的动态网格（traffic / crowd）。
+
+**同一个绑定的新 serial 必须原地改写**（否则表按帧增长）：第一版把「同 key、同绑定、serial 变了」（每帧重上传的
+动态网格）当 miss 找空槽插入，于是每个动态流每帧都新建一格、提交一块新 buffer，旧的那份永不释放——`ASC_FRAME_STATS`
+30 s 内 rss 1424 → 2108 → 2772 MB（每 512 帧窗 ~546 个 own 槽）。改成「同 key 同绑定 = 同一格」：serial 相同命中，
+serial 变了原地改写（上一批仍可能读它时新开一块并 `s3d_defer_release` 旧的，随围栏回收）。复测 150 s：rss 647 → 829 MB、
+增速收敛到与 GC 堆同幅（GC 堆本身由 ~258 涨到 ~360 MB 后稳定回收，属应用侧既有的缓慢增长，与本缓存无关）。
+
+**验收**：`ASC_FRAME_STATS`：nyc-m36 p50 = 18–20 ms（50–55 fps，HUD 读 51.4 fps；`opaque` 3.8–4.0 ms、
+`shadow` 4.7–6.6 ms、`refl` 5.5 ms、traffic 2.6 + crowd 1.7），ocean-m34 p50 = 17 ms / p99 = 18–20 ms（vsync 上限
+60 fps，`s3d_stats` 帧率 460+ 含启动期），ocean 自检 10/10 PASS；nyc-m36 用 `ASC_GPU_DUMP` 回读整帧，画面与修前一致
+（面板、街景、倒影、行人、车流齐全）。三臂 seam 对齐：WebGL2 / Metal 也实现 `s3d_bind_vertex_words`（按旧语义
+每 draw 反交织上传，只是不再经 `double`）；`tools/build-web.cjs --only nyc-m36` 新构建 + `verify-web.cjs` PASS。
+钉子：`test/unit/stage3d.ts` 新组 `stage3d/perf-hot-paths`。
+
+---
+
 ## 7. AS 侧（asaot3d）要动的清单
 
 AS 侧是「引擎」，把编译器暴露的管道接成 three.js 风格的作者 API。本节先回答文档此前**没说清**的一件事：

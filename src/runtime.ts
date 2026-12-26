@@ -21133,6 +21133,12 @@ extern void* s3d_create(int width, int height);
 extern void s3d_destroy(void* ctx);
 extern int s3d_resize(void* ctx, int width, int height);
 extern int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices, int components);
+// Bind a stream straight from the interleaved 32-bit words of a VertexBuffer3D, with
+// a per-(buffer, binding, serial) GPU cache in the backend: unchanged buffers cost a
+// rebind instead of a full re-upload (see stage3d_d3d.cc s3d_bind_vertex_words).
+extern int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
+                                 const uint32_t* words, int stride, int offset, int components,
+                                 int bytes4, int startVertex, int numVertices);
 extern int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices);
 extern int s3d_upload_constants(void* ctx, int isFragment, const double* data, int count);
 extern void* s3d_upload_texture(void* ctx, int unit, int width, int height, const uint32_t* argb);
@@ -21465,6 +21471,18 @@ static inline int as_s3d_upload_vertex(void* ctx, int stream, const double* data
     return s3d_upload_vertex(ctx, stream, data, numVertices, components);
 #else
     (void)ctx; (void)stream; (void)data; (void)numVertices; (void)components; return 0;
+#endif
+}
+static inline int as_s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
+                                           const uint32_t* words, int stride, int offset,
+                                           int components, int bytes4, int startVertex,
+                                           int numVertices) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_bind_vertex_words(ctx, stream, key, serial, words, stride, offset, components,
+                                 bytes4, startVertex, numVertices);
+#else
+    (void)ctx; (void)stream; (void)key; (void)serial; (void)words; (void)stride; (void)offset;
+    (void)components; (void)bytes4; (void)startVertex; (void)numVertices; return 0;
 #endif
 }
 static inline int as_s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {

@@ -1339,6 +1339,20 @@ int s3d_resize(void* ctx, int width, int height) {
 
 // ---- buffers ----
 
+// Give stream `stream` a Metal buffer holding `numVertices * components` floats.
+static int s3d_stream_upload_f32(S3DContext* c, int stream, const float* floats,
+                                 int numVertices, int components) {
+  size_t n = (size_t)numVertices * (size_t)components;
+  // MRC: release the previous frame's buffer before overwriting the pointer,
+  // otherwise every upload leaks one full vertex buffer (this ran every frame).
+  if (c->streams[stream].buffer != nil) [c->streams[stream].buffer release];
+  c->streams[stream].buffer = [c->device newBufferWithBytes:floats length:n * sizeof(float) options:0];
+  c->streams[stream].components = components;
+  c->streams[stream].numVertices = numVertices;
+  if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+  return c->streams[stream].buffer != nil ? 1 : 0;
+}
+
 // Upload a vertex stream. `data` is `numVertices * components` doubles (AS3
 // Vector.<Number> holds doubles); converted to float32 on the Metal side. `stream`
 // is the attribute index (0..7). Returns 1 on success.
@@ -1348,16 +1362,48 @@ int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices
   if (components < 1 || components > 4 || numVertices <= 0) return 0;
   size_t n = (size_t)numVertices * (size_t)components;
   float* tmp = (float*)malloc(n * sizeof(float));
+  if (tmp == NULL) return 0;
   for (size_t i = 0; i < n; i++) tmp[i] = (float)data[i];
-  // MRC: release the previous frame's buffer before overwriting the pointer,
-  // otherwise every upload leaks one full vertex buffer (this ran every frame).
-  if (c->streams[stream].buffer != nil) [c->streams[stream].buffer release];
-  c->streams[stream].buffer = [c->device newBufferWithBytes:tmp length:n * sizeof(float) options:0];
+  int ok = s3d_stream_upload_f32(c, stream, tmp, numVertices, components);
   free(tmp);
-  c->streams[stream].components = components;
-  c->streams[stream].numVertices = numVertices;
-  if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
-  return c->streams[stream].buffer != nil ? 1 : 0;
+  return ok;
+}
+
+// Seam parity with the D3D12 arm: bind a stream from the interleaved 32-bit words of
+// a VertexBuffer3D (see stage3d_d3d.cc for the persistent per-(buffer, binding) GPU
+// cache). On Metal this de-interleaves straight into floats -- no double round trip --
+// and uploads per draw, which is the behaviour before the D3D12 cache existed.
+int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
+                          const uint32_t* words, int stride, int offset, int components,
+                          int bytes4, int startVertex, int numVertices) {
+  (void)key; (void)serial;   // no caching on this arm
+  if (ctx == NULL || stream < 0 || stream > 7) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
+      startVertex < 0 || numVertices <= 0)
+    return 0;
+  if (bytes4) components = 4;
+  if (offset + components > stride) return 0;
+  size_t n = (size_t)numVertices * (size_t)components;
+  float* tmp = (float*)malloc(n * sizeof(float));
+  if (tmp == NULL) return 0;
+  if (bytes4) {
+    for (int v = 0; v < numVertices; v++) {
+      unsigned w = words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset];
+      tmp[v * 4 + 0] = (float)(w & 0xFFu) / 255.0f;
+      tmp[v * 4 + 1] = (float)((w >> 8) & 0xFFu) / 255.0f;
+      tmp[v * 4 + 2] = (float)((w >> 16) & 0xFFu) / 255.0f;
+      tmp[v * 4 + 3] = (float)((w >> 24) & 0xFFu) / 255.0f;
+    }
+  } else {
+    for (int v = 0; v < numVertices; v++)
+      for (int k = 0; k < components; k++)
+        memcpy(&tmp[v * components + k],
+               &words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset + (size_t)k], 4);
+  }
+  int ok = s3d_stream_upload_f32(c, stream, tmp, numVertices, components);
+  free(tmp);
+  return ok;
 }
 
 // Upload the index buffer (uint32 indices).

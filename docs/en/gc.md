@@ -856,7 +856,11 @@ library keeping our buffer".
 `nv*comp*8` vertex-deinterleaving temporary buffer per bound stream per frame (several MB of instantaneous
 allocation per frame with large Benchmark batches). `as_s3d_upload_vertex` is a synchronous copy whose pointer
 does not escape the call, so it is changed to **cached reuse** (`s3d_submit_scratch_get`: `free`+`malloc` only
-if capacity is insufficient), with zero malloc/free per frame. `ASC_stage3d_pixels` (the pixel readback
+if capacity is insufficient), with zero malloc/free per frame.
+**Since stage 495** the generated C no longer de-interleaves on its own: `Context3D_submit_ex` calls
+`as_s3d_bind_vertex_words` once per vertex stream and the D3D12 backend replaced that temporary double buffer with a
+GPU copy cached per `(buffer, binding, uploadSerial)` (see `native-shader.md` §6.22), so `s3d_submit_scratch_get`
+and the temporary buffer no longer exist; still zero malloc/free per frame. `ASC_stage3d_pixels` (the pixel readback
 buffer) is still `malloc`/`free`, since readback is an explicit call, not in the frame loop.
 
 **Acceptance**:

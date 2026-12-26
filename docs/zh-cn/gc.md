@@ -735,6 +735,9 @@ BLACK，而刚 `gc_alloc` 出来的缓冲是 WHITE。
 `nv*comp*8` 的顶点反交织临时缓冲（Benchmark 场景批次大时每帧数 MB 瞬时分配）。
 `as_s3d_upload_vertex` 是同步拷贝，指针不出调用，因此改为**缓存复用**
 （`s3d_submit_scratch_get`：容量不够才 `free`+`malloc`），每帧零 malloc/free。
+**阶段四百九十五起**生成 C 不再自己反交织：`Context3D_submit_ex` 每个顶点流只调一次 `as_s3d_bind_vertex_words`，
+D3D12 后端把上面那块临时 double 缓冲换成了按 `(缓冲, 绑定, uploadSerial)` 缓存的 GPU 拷贝
+（见 `native-shader.md` §6.22），所以 `s3d_submit_scratch_get` 与那块临时缓冲已不存在；每帧仍零 malloc/free。
 `ASC_stage3d_pixels`（像素读回缓冲）仍是 `malloc`/`free`，读回是显式调用、不在帧循环里。
 
 **验收**：

@@ -2482,6 +2482,93 @@ registerGroup('stage3d/mrt-attachments', () => {
 // (409 lines of vendor/skia_glue.cc once Lottie added `const char* /*json*/`), so the
 // kSrc count went red AND the two negative assertions beside it were blind to anything
 // inside the hole. These cases pin the contract the pins depend on.
+// ---- performance pins: the D3D12 hot-path fixes found by probing nyc-m36 / ocean-m34
+// (阶段四百九十五). Each item replaced a per-pass or per-draw cost that was MEASURED
+// with engine-side probes (timers in a copy of the generated C, ASC_FRAME_STATS for
+// the result):
+//   * a render-target switch called s3d_batch_end(c, 1) -- close, submit and WAIT the
+//     open batch -- so a pass ping-pong paid a GPU round trip per pass (the ocean's
+//     72 FFT passes a frame). s3d_bind_target already records the RT<->PSR
+//     transitions in list order; only CPU readers/writers (readback, texture upload)
+//     may retire a batch.
+//   * D3DReflect + the native layout resolve ran on every native useProgram (54-64 us
+//     per call); both are properties of the compiled program, so they live in
+//     S3DNativeProg, reached once through S3DProg::native (c->nr), and the compile
+//     fast path memoises the FNV hash by the caller's source pointers.
+//   * generateMipmaps read the chain back to the CPU and paid one blocking submit per
+//     level: 8 chains x 256x256 RGBA16F = 23-33 ms/frame on the ocean. Colour render
+//     targets downsample on the GPU now (one fullscreen bilinear blit per level).
+//   * every draw re-de-interleaved and re-uploaded every bound vertex stream (7.4 ms
+//     per pass on nyc-m36). The backend keeps the de-interleaved GPU copy per
+//     (VertexBuffer3D, binding, uploadSerial); a repeat bind is a rebind, not an upload.
+export function checkStage3dPerfHotPaths(): string[] {
+  const bad: string[] = [];
+  const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const symbols = readNorm(join(root, 'src', 'symbols.ts'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+  const bodyOf = (src: string, sig: string): string => {
+    const i = src.indexOf(sig);
+    if (i < 0) return '';
+    const j = src.indexOf('\n}', i + sig.length);
+    return j < 0 ? src.slice(i) : src.slice(i, j + 2);
+  };
+
+  // 1. a render-target switch records the switch; it does not retire the batch.
+  const rt = stripComments(bodyOf(d3d, 'void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {'));
+  const rtAt = stripComments(bodyOf(d3d, 'void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {'));
+  ok(rt !== '' && !/s3d_batch_end\(/.test(rt) && !/s3d_wait_idle\(/.test(rt),
+    's3d_set_render_target records the switch without retiring or waiting the open batch');
+  ok(rtAt !== '' && !/s3d_batch_end\(/.test(rtAt),
+    's3d_set_render_target_at records the switch without retiring the open batch');
+
+  // 2. native reflection + layout are cached on the compiled program.
+  const nuse = bodyOf(d3d, 'int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor,');
+  ok(/struct S3DNativeProg \{/.test(d3d) && /S3DNativeProg\* native;/.test(d3d)
+    && nuse.includes('pr->native == NULL') && nuse.includes('pr->native = np;')
+    && nuse.includes('c->nr = pr->native;') && nuse.includes('s3d_native_reflect_stage(np, pr->vs, 0)')
+    && /np->resolved = 1;/.test(d3d),
+    'the native reflection and layout resolve once per compiled program (S3DNativeProg)');
+  ok(/e->srcVsPtr == vs_hlsl && e->srcFsPtr == fs_hlsl/.test(d3d),
+    's3d_compile memoises the source hash by the caller-owned source pointers');
+
+  // 3. GPU mip generation for colour render targets.
+  const gm = bodyOf(d3d, 'void s3d_generate_mips(void* ctx, void* tex) {');
+  const gmg = bodyOf(d3d, 'static int s3d_generate_mips_gpu(S3DContext* c, S3DTexture* t) {');
+  ok(gmg !== '' && gmg.includes('DrawInstanced(3, 1, 0, 0)') && gmg.includes('s3d_run_immediate(c)')
+    && /s3d_blit_ensure\(c, t->format\)/.test(gmg) && /static int s3d_blit_ensure\(/.test(d3d)
+    && /S3D_BLIT_HLSL/.test(d3d),
+    'colour render targets build their mip chain on the GPU (one fullscreen blit per level)');
+  ok(gm.includes('s3d_generate_mips_gpu(c, t)'),
+    's3d_generate_mips routes colour render targets through the GPU path');
+
+  // 4. the per-(buffer, binding, serial) vertex stream cache.
+  const bind = bodyOf(d3d, 'int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,');
+  ok(bind !== '' && /#define S3D_VBC_SLOTS (\d+)/.test(d3d) && Number(/#define S3D_VBC_SLOTS (\d+)/.exec(d3d)![1]) >= 1024
+    && bind.includes('const unsigned home =') && bind.includes('for (unsigned k = 0; k < 16; k++)')
+    && /c2->serial == serial/.test(bind) && bind.includes('s3d_defer_release(c, (IUnknown*)e->res)'),
+    'the D3D12 stream cache probes linearly and keys on the buffer serial');
+  ok(/c->vbc\[i\]\.pending/.test(d3d) && /free\(c->vbc\)/.test(d3d)
+    && /c->vbc = \(S3DVBEntry\*\)calloc\(S3D_VBC_SLOTS/.test(d3d),
+    "the stream cache follows the pool's submit/fence stamping and is freed at teardown");
+  ok(emit.includes('as_s3d_bind_vertex_words(o->gpu, ${i}, (const void*)o->vb${i}, o->vb${i}->uploadSerial')
+    && emit.includes("this.line('o->uploadSerial = ++as_vb_upload_serial;');")
+    && !emit.includes('s3d_submit_scratch_get'),
+    'the emitter binds streams through as_s3d_bind_vertex_words and bumps uploadSerial on upload');
+  ok(/\['uploadSerial', vbf\(\{ kind: 'int' \}\)\]/.test(symbols),
+    'VertexBuffer3D carries the uploadSerial field the emitter passes');
+  ok(/extern int s3d_bind_vertex_words\(/.test(runtime) && /static inline int as_s3d_bind_vertex_words\(/.test(runtime),
+    'runtime.ts declares the s3d_bind_vertex_words seam and its wrapper');
+  ok(webgl.includes('int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,')
+    && webgl.includes('s3d_gl_stream_f32') && metal.includes('int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,')
+    && metal.includes('s3d_stream_upload_f32'),
+    'the WebGL2 and Metal arms implement s3d_bind_vertex_words too (seam parity)');
+  return bad;
+}
+registerGroup('stage3d/perf-hot-paths', checkStage3dPerfHotPaths);
 export function checkCommentStripper(): string[] {
   const bad: string[] = [];
   const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };

@@ -690,6 +690,23 @@ int s3d_max_texture_size(void) {
 
 // ---- buffers ---------------------------------------------------------------
 
+// Give stream `stream` a VBO holding `numVertices * components` floats.
+static int s3d_gl_stream_f32(S3DContext* c, int stream, const float* floats,
+                             int numVertices, int components) {
+  size_t n = (size_t)numVertices * (size_t)components;
+  if (c->vbo[stream] == 0) glGenBuffers(1, &c->vbo[stream]);
+  glBindBuffer(GL_ARRAY_BUFFER, c->vbo[stream]);
+  // orphaning + data: Starling re-uploads every batch each frame, so the same
+  // buffer object is reused rather than reallocated.
+  glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * sizeof(float)), floats, GL_DYNAMIC_DRAW);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  c->components[stream] = components;
+  c->numVertices[stream] = numVertices;
+  if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+  sk_gr_reset_context();
+  return 1;
+}
+
 int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices, int components) {
   if (ctx == NULL || stream < 0 || stream >= S3D_MAX_ATTR) return 0;
   S3DContext* c = (S3DContext*)ctx;
@@ -698,18 +715,46 @@ int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices
   float* tmp = (float*)malloc(n * sizeof(float));
   if (tmp == NULL) return 0;
   for (size_t i = 0; i < n; i++) tmp[i] = (float)data[i];
-  if (c->vbo[stream] == 0) glGenBuffers(1, &c->vbo[stream]);
-  glBindBuffer(GL_ARRAY_BUFFER, c->vbo[stream]);
-  // orphaning + data: Starling re-uploads every batch each frame, so the same
-  // buffer object is reused rather than reallocated.
-  glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * sizeof(float)), tmp, GL_DYNAMIC_DRAW);
-  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  int ok = s3d_gl_stream_f32(c, stream, tmp, numVertices, components);
   free(tmp);
-  c->components[stream] = components;
-  c->numVertices[stream] = numVertices;
-  if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
-  sk_gr_reset_context();
-  return 1;
+  return ok;
+}
+
+// Seam parity with the D3D12 arm: bind a stream from the interleaved 32-bit words of
+// a VertexBuffer3D (the persistent per-(buffer, binding) GPU cache lives in
+// stage3d_d3d.cc). Here the words are de-interleaved straight into floats and
+// uploaded per draw -- the behaviour before that cache existed.
+int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
+                          const uint32_t* words, int stride, int offset, int components,
+                          int bytes4, int startVertex, int numVertices) {
+  (void)key; (void)serial;   // no caching on this arm
+  if (ctx == NULL || stream < 0 || stream >= S3D_MAX_ATTR) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
+      startVertex < 0 || numVertices <= 0)
+    return 0;
+  if (bytes4) components = 4;
+  if (offset + components > stride) return 0;
+  size_t n = (size_t)numVertices * (size_t)components;
+  float* tmp = (float*)malloc(n * sizeof(float));
+  if (tmp == NULL) return 0;
+  if (bytes4) {
+    for (int v = 0; v < numVertices; v++) {
+      unsigned w = words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset];
+      tmp[v * 4 + 0] = (float)(w & 0xFFu) / 255.0f;
+      tmp[v * 4 + 1] = (float)((w >> 8) & 0xFFu) / 255.0f;
+      tmp[v * 4 + 2] = (float)((w >> 16) & 0xFFu) / 255.0f;
+      tmp[v * 4 + 3] = (float)((w >> 24) & 0xFFu) / 255.0f;
+    }
+  } else {
+    for (int v = 0; v < numVertices; v++)
+      for (int k = 0; k < components; k++)
+        memcpy(&tmp[v * components + k],
+               &words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset + (size_t)k], 4);
+  }
+  int ok = s3d_gl_stream_f32(c, stream, tmp, numVertices, components);
+  free(tmp);
+  return ok;
 }
 
 int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {

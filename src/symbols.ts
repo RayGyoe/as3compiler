@@ -8849,6 +8849,10 @@ export class SymbolTable {
           // fits in 4, and 96% of the benchmark's live heap was those buffers.
           ['raw', vbf({ kind: 'vector', elem: { kind: 'uint' } })],
           ['startVertex', vbf({ kind: 'int' })],
+          // Content serial: bumped by every upload that wrote words, read by the
+          // backend's vertex-stream cache (s3d_bind_vertex_words) as the proof that
+          // the cached GPU copy is still current.
+          ['uploadSerial', vbf({ kind: 'int' })],
         ]),
         methods: new Map([
           ['uploadFromVector', vbm({ kind: 'void' }, [

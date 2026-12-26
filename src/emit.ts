@@ -29438,7 +29438,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('static void as_s3d_bad_input(void) { as_throw(RangeError_new((char*)"Error #3669: Bad input size.", 3669)); }');
     this.line('static void as_s3d_null_data(void) { as_throw(TypeError_new((char*)"Error #2007: Parameter data must be non-null.", 2007)); }');
     this.line('static void as_s3d_mip_too_large(void) { as_throw(ArgumentError_new((char*)"Error #3674: Miplevel too large.", 3674)); }');
-    this.line('void VertexBuffer3D_ctor(VertexBuffer3D* o) { Object_ctor((Object*)o); o->numVertices = 0; o->capacity = 0; o->data32PerVertex = 0; o->raw = NULL; o->startVertex = 0; }');
+    this.line('void VertexBuffer3D_ctor(VertexBuffer3D* o) { Object_ctor((Object*)o); o->numVertices = 0; o->capacity = 0; o->data32PerVertex = 0; o->raw = NULL; o->startVertex = 0; o->uploadSerial = 0; }');
     this.line('VertexBuffer3D* VertexBuffer3D_new(void) { VertexBuffer3D* o = (VertexBuffer3D*)gc_alloc(GCT_CLASS, sizeof(VertexBuffer3D)); o->vtable = &VertexBuffer3D_vt; VertexBuffer3D_ctor(o); return o; }');
     // Vertex payload storage: one 32-bit word per component, in the order the
     // upload produced them (absolute vertex index * stride + component offset).
@@ -29462,6 +29462,11 @@ void FileStream_writeObject(void* _this, as_value v) {
     // numVertices=1 succeeds). Reading from `data[startVertex * stride]` -- what
     // this used to do -- both diverges from AIR and reads past the end of a short
     // Vector.
+    // Content serial for the backend's stream cache: one process-wide counter, so a
+    // fresh buffer at a recycled address (serial 0 or an older serial) can never
+    // match a stale cached GPU copy. Bumped on every upload that actually wrote
+    // words -- an empty upload leaves the window untouched and keeps the serial.
+    this.line('static unsigned as_vb_upload_serial = 0;');
     this.line('void VertexBuffer3D_uploadFromVector(void* _this, as_vector_number* data, int startVertex, int numVertices) {');
     this.indent++;
     this.line('VertexBuffer3D* o = (VertexBuffer3D*)_this;');
@@ -29484,6 +29489,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('for (int i = 0; i < n; i++) { float f = (float)src[i]; memcpy(out + i, &f, 4); }');
     this.line('o->startVertex = startVertex;');
     this.line('o->numVertices = numVertices;');
+    this.line('o->uploadSerial = ++as_vb_upload_serial;');
     this.indent--;
     this.line('}');
     this.indent--;
@@ -29532,6 +29538,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('}');
     this.line('o->startVertex = startVertex;');
     this.line('o->numVertices = numVertices;');
+    this.line('o->uploadSerial = ++as_vb_upload_serial;');
     this.indent--;
     this.line('}');
     this.indent--;
@@ -30935,22 +30942,6 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('as_s3d_publish(o, w, h);');
     this.indent--;
     this.line('}');
-    // Per-frame vertex de-interleave scratch (Context3D_submit). A cached buffer
-    // instead of malloc/free per bound stream per frame: the *transient* peak is what
-    // the allocator keeps as high-water RSS in a long-running app (measured: live malloc
-    // stays flat at ~17 MB while the Starling scene cycle's RSS climbs; see gc.md §6.14).
-    // Reuse is safe because as_s3d_upload_vertex copies synchronously -- the pointer
-    // never outlives the call.
-    this.line('static double* s3d_submit_scratch = NULL;');
-    this.line('static size_t s3d_submit_scratch_cap = 0;');
-    this.line('static double* s3d_submit_scratch_get(size_t need) {');
-    this.line('  if (need > s3d_submit_scratch_cap) {');
-    this.line('    free(s3d_submit_scratch);');
-    this.line('    s3d_submit_scratch = (double*)malloc(need * sizeof(double));');
-    this.line('    s3d_submit_scratch_cap = s3d_submit_scratch != NULL ? need : 0;');
-    this.line('  }');
-    this.line('  return s3d_submit_scratch;');
-    this.line('}');
     // Context3D_submit: the single GPU sync point shared by drawTriangles and
     // drawTrianglesInstanced. Uploads bound streams/constants/textures, compiles
     // the Program3D (AGAL bytecode -> MSL -> MTLRenderPipelineState) on first
@@ -30958,54 +30949,28 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('void Context3D_submit_ex(Context3D* o, IndexBuffer3D* indexBuffer, int numTriangles, int numInstances, int keepTextures) {');
     this.indent++;
     this.line('if (o->gpu == NULL) { (void)numTriangles; (void)numInstances; (void)indexBuffer; return; }');
-    // Upload vertex streams va0..va7 from the bound VertexBuffer3D. Starling
+    // Bind vertex streams va0..va7 from the bound VertexBuffer3D. Starling
     // packs position/texCoords/color into ONE interleaved buffer (stride =
     // data32PerVertex) and binds that same buffer at several attribute indices
-    // with different offsets/formats via setVertexBufferAt. s3d_upload_vertex
-    // wants a contiguous non-interleaved component array, so de-interleave each
-    // attribute here: stride = data32PerVertex, base offset = vbOff{i} (32-bit
-    // units), component count derived from the format string.
-    // Color is "bytes4": 4 big-endian RGBA bytes stored in one 32-bit word; each
-    // byte is normalized to [0,1] so the float4 register matches Stage3D's
-    // bytes4 semantics (and Starling's premultiplied-alpha pipeline).
+    // with different offsets/formats via setVertexBufferAt; the GPU wants one
+    // contiguous array per attribute. That de-interleave used to run on EVERY
+    // draw, into a double scratch that the backend then narrowed back to float
+    // (nyc-m36: 53 meshes x ~62k attribute values = 7.4 ms per pass). The
+    // backend now does it once per (buffer, binding) and caches the GPU copy
+    // (s3d_bind_vertex_words), keyed by the buffer's identity, the binding
+    // signature, and uploadSerial -- bumped by every uploadFromVector /
+    // uploadFromByteArray -- so a static buffer uploads once and every later
+    // draw only rebinds it.
+    // Color is "bytes4": 4 RGBA bytes packed in one 32-bit word; the backend
+    // normalizes each byte to [0,1] per lane, the float4 register Stage3D's
+    // bytes4 semantics (and Starling's premultiplied-alpha pipeline) expect.
     for (let i = 0; i < 8; i++) {
       this.line(`if (o->vb${i} != NULL && o->vb${i}->raw != NULL) {`);
       this.indent++;
-      this.line(`int stride = o->vb${i}->data32PerVertex;`);
-      this.line(`int off = o->vbOff${i};`);
-      this.line(`int sv = o->vb${i}->startVertex;`);
-      this.line(`int nv = o->vb${i}->numVertices;`);
       this.line(`const char* fmt = o->vbFmt${i};`);
       this.line(`int comp = 4; if (fmt != NULL) { if (strcmp(fmt, "float1") == 0) comp = 1; else if (strcmp(fmt, "float2") == 0) comp = 2; else if (strcmp(fmt, "float3") == 0) comp = 3; }`);
       this.line(`int isBytes4 = (fmt != NULL && strcmp(fmt, "bytes4") == 0);`);
-      this.line(`double* tmp = s3d_submit_scratch_get((size_t)nv * (size_t)comp);`);
-      this.line(`for (int v = 0; v < nv; v++) {`);
-      this.indent++;
-      this.line(`if (isBytes4) {`);
-      this.indent++;
-      // bytes4 packs four normalized bytes in ONE 32-bit word -- read the word
-      // as it was uploaded, no double round trip.
-      this.line(`unsigned w = o->vb${i}->raw->data[(size_t)(sv + v) * stride + off];`);
-      this.line(`tmp[v * 4 + 0] = (double)(w & 0xFF) / 255.0;`);
-      this.line(`tmp[v * 4 + 1] = (double)((w >> 8) & 0xFF) / 255.0;`);
-      this.line(`tmp[v * 4 + 2] = (double)((w >> 16) & 0xFF) / 255.0;`);
-      this.line(`tmp[v * 4 + 3] = (double)((w >> 24) & 0xFF) / 255.0;`);
-      this.indent--;
-      this.line(`} else {`);
-      this.indent++;
-      // floatN: the stored word is the float32 the GPU receives, so widen it
-      // without ever having kept a double of it alive in the heap.
-      this.line(`for (int c = 0; c < comp; c++) {`);
-      this.indent++;
-      this.line(`float f; memcpy(&f, &o->vb${i}->raw->data[(size_t)(sv + v) * stride + off + c], 4);`);
-      this.line(`tmp[v * comp + c] = (double)f;`);
-      this.indent--;
-      this.line(`}`);
-      this.indent--;
-      this.line(`}`);
-      this.indent--;
-      this.line(`}`);
-      this.line(`as_s3d_upload_vertex(o->gpu, ${i}, tmp, nv, comp);`);
+      this.line(`as_s3d_bind_vertex_words(o->gpu, ${i}, (const void*)o->vb${i}, o->vb${i}->uploadSerial, o->vb${i}->raw->data, o->vb${i}->data32PerVertex, o->vbOff${i}, comp, isBytes4, o->vb${i}->startVertex, o->vb${i}->numVertices);`);
       this.indent--;
       this.line('}');
     }

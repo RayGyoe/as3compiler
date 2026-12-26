@@ -25818,3 +25818,33 @@ WebGL2 按源码直通、没有那次取反 ⇒ 落在 GL 底行在前的一侧�
 ocean-m34 恢复正立（ocean 自检仍全绿，`water tag: 46.7% top side, 1.7% underside`）；shader-m30 的
 `the gradient follows vUV` 与 shader-m33 的 `256x1024 atlas keeps both axes` 仍 PASS。
 `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` → 6/6。
+
+### 阶段四百九十五：D3D12 热路径四修 —— `nyc-m36` / `ocean-m34` 从 14 / 28 fps 到 50 / 60 fps（v0.4.476 → v0.4.477）✅ 已完成
+
+**症状**：`asaot3d` 的 `apps/nyc-m36`（城市）与 `apps/ocean-m34`（海面）原生构建**到不了 20 fps**
+（`ASC_FRAME_STATS`：nyc p50 ≈ 35 ms，ocean p50 ≈ 70 ms）。用 `ASC_FRAME_STATS` / `ASC_S3D_STATS` / `ASC_GPU_STATS`
+量总量，再在生成 C 的副本（`temp/probe-<demo>/`，逐层 `ASC_PROBE` 计时）里定位到四个独立的 D3D12 缺陷，全部改在
+引擎侧（demo 与生成 AS3 未动）：
+
+1. `s3d_set_render_target` / `_at` 每次切渲染目标 `s3d_batch_end(c, 1)`（关批 + 提交 + **等 GPU**）：ocean 的 FFT
+   每帧 72 个 pass 各付一次 GPU 往返（72 个 pass 本身只有 1–2 ms）。`s3d_bind_target` 已在同一条列表里按绘制顺序
+   记录 RT↔PSR 转换；只有读回/纹理上传这类 CPU 读写方自己 retire。
+2. `s3d_native_use` 每次 `useProgram` 都 `D3DReflect` + `s3d_native_resolve`（54–64 µs/次）：反射与布局是编译期
+   程序的属性 → `S3DNativeProg` 挂在 `S3DProg::native`，`c->nr` 短接；`s3d_compile` 快路径按源指针记忆哈希；
+   `s3d_env` 缓存 miss。useProgram → 0 µs（PROBE9）。
+3. `generateMipmaps` 的 CPU 路径（每级读回 + 阻塞提交；ocean 每帧 8 条 256×256 RGBA16F 链 = 23–33 ms/帧）→
+   GPU 全屏双线性降采样（`s3d_blit_ensure` + `s3d_generate_mips_gpu`，整链一次提交一次等待）。
+4. `Context3D_submit_ex` 每次 draw 把每个顶点流反交织成 `double` 再上传（nyc 0.14 ms/call，≈22 ms/帧）→ 新 seam
+   `s3d_bind_vertex_words`：D3D12 后端按 `(VertexBuffer3D, 绑定签名, uploadSerial)` 缓存已反交织的 GPU 拷贝
+   （2048 槽 + 16 步线性探测；`VertexBuffer3D.uploadSerial` 在真写入时自增）；WebGL2/Metal 也实现该 seam
+   （每 draw 反交织上传、不经 double）；发射侧不再生成反交织循环。
+
+**漏修的收尾**：第 4 项第一版把「同 key 同绑定、serial 变了」（每帧重上传的动态流）当 miss 插空槽 ⇒ 每帧新建一格 + 一块
+新 committed buffer 且旧的不释放（30 s 内 rss 1424 → 2108 → 2772 MB，每 512 帧窗 ~546 own）。改为「同 key 同绑定 = 同一格」：
+serial 相同命中、变了原地改写（仍有读者时新开一块并 defer-release 旧块）；150 s 复测 rss 647 → 829 MB，增速与 GC 堆同幅。
+**验收（重编重测）**：nyc-m36 p50 = 18–19 ms / p95 = 22 ms / p99 = 42–44 ms / over17ms ≈ 440–450 / 512（150 s 稳态），
+HUD 55.5 fps（opaque 10.1 → 3.9 ms，refl 11.8 → 5.5 ms）；ocean-m34 469 fps / p50 = 17 ms / rss 266 → 267 MB / 自检 FAIL 0；
+nyc 的 `ASC_GPU_DUMP` 整帧与修前一致（街景、倒影、车流、行道树、面板齐全）；`tools/build-web.cjs --only nyc-m36` +
+`verify-web.cjs` PASS；`node --test test/unit/*.ts` → 419 tests / 408 pass / 11 fail（与上阶段同一批环境失败），
+新组 `stage3d/perf-hot-paths` 通过。文档：`docs/zh-cn/native-shader.md`、`docs/en/native-shader.md` 新增 §6.22；
+`docs/{zh-cn,en}/gc.md` 订正反交织临时缓冲的现状。

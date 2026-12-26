@@ -189,12 +189,17 @@ static void* s3d_lookup_export(const char* name) {
 
 // ---- debug probes (mirror stage3d_glue.mm's) -------------------------------
 static int s3d_env(const char* name) {
-  static char seen[8][32];
+  // Both answers are cached, keyed by the probe string's pointer: every caller passes
+  // a literal. A MISS used to call getenv() again on every probe, and the CRT walks
+  // the whole environment block per call -- the native channel probes ASC_S3D_DUMP on
+  // every uniform upload, draw and program bind.
+  static const char* seen[16];
+  static int val[16];
   static int seen_n = 0;
-  for (int i = 0; i < seen_n; i++) if (strcmp(seen[i], name) == 0) return 1;
-  if (getenv(name) == NULL) return 0;
-  if (seen_n < 8) { strncpy(seen[seen_n], name, 31); seen[seen_n][31] = '\0'; seen_n++; }
-  return 1;
+  for (int i = 0; i < seen_n; i++) if (seen[i] == name) return val[i];
+  const int v = getenv(name) != NULL ? 1 : 0;
+  if (seen_n < 16) { seen[seen_n] = name; val[seen_n] = v; seen_n++; }
+  return v;
 }
 static double s3d_now_ms(void) {
   LARGE_INTEGER f, c;
@@ -254,6 +259,10 @@ typedef struct {
   unsigned long stamp;
 } S3DPsoVar;
 
+// Per-program native reflection (defined after the reflection row types below): the
+// named-slot layout plus D3DReflect's view of each stage's `$Globals`.
+struct S3DNativeProg;
+
 // One compiled program: the fxc bytecode of its two stages plus the pipeline
 // variants built from them. A program switch is a pointer lookup here, not a
 // recompile -- the generated C calls s3d_compile on every submit.
@@ -261,6 +270,12 @@ typedef struct {
   int used;
   void* key;                    // Program3D identity (the cache slot name)
   unsigned long long srcHash;   // hash of the HLSL this slot was compiled from
+  // The source POINTERS the hash was taken from: a repeat call with the same pair
+  // cannot have different text (the caller owns immutable strings), so the FNV pass
+  // over both shaders is skipped (measured ~5 us per native bind).
+  const char* srcVsPtr;
+  const char* srcFsPtr;
+  S3DNativeProg* native;        // NULL until the native channel first uses the program
   ID3DBlob* vs;
   ID3DBlob* ps;
   // MRT（阶段四百五十四）：片元声明的最大 SV_TargetN+1。AIR 实测：活跃 slot 数
@@ -303,6 +318,22 @@ typedef struct {
   UINT bytes;
 } S3DNativeBlock;
 
+// Per-program native reflection. It is a property of the compiled program, but it
+// used to be recomputed inside every useProgram: two D3DReflect passes (~50 us of
+// the ~60 us a native draw spent in useProgram) plus a strcmp resolve pass. Cached
+// here, one entry per S3DProg, and the context's nr points at the live program's.
+struct S3DNativeProg {
+  S3DNativeRVar rv[2][S3D_MAX_NRV];    // D3DReflect's view of each stage's `$Globals`
+  int rvn[2];
+  S3DNativeBlock blk[2][S3D_MAX_BLOCKS];  // explicit uniform blocks this program declares
+  int blkn[2];
+  UINT globalsSize[2];
+  S3DNativeVar var[S3D_MAX_NVAR];      // slots the caller declared for this program
+  int nvar;
+  int layout;                          // the caller's layout has been declared
+  int resolved;                        // var[].offset/bytes resolved against rv[]
+};
+
 typedef struct {
   ID3D12Resource* buf;     // UPLOAD heap: written by the CPU, read by the IA
   int ub;                  // which pooled buffer owns `buf` (see S3DUploadBuf)
@@ -339,6 +370,28 @@ typedef struct {
   int pending;            // written since the last submit, so not stamped yet
 } S3DUploadBuf;
 
+// One cached GPU stream (s3d_bind_vertex_words): the de-interleaved float copy of ONE
+// attribute of ONE VertexBuffer3D. The per-draw upload this replaces converted ~62k
+// attribute values per native mesh on nyc-m36 (53 meshes x 3 passes = ~22 ms/frame);
+// a static buffer now uploads once and every later draw just rebinds the buffer.
+// Keyed by the VertexBuffer3D pointer + the binding signature (stream, stride, word
+// offset, component count, bytes4, startVertex, numVertices); serial is the
+// buffer's content serial, stamped by VertexBuffer3D.uploadFromVector/ByteArray, so
+// a re-uploaded buffer misses and a fresh object at a recycled address (serial 0
+// or a different serial) can never hit a stale entry.
+#define S3D_VBC_SLOTS 2048
+typedef struct {
+  ID3D12Resource* res;    // UPLOAD-heap buffer, permanently mapped
+  void* map;
+  UINT cap;               // committed byte capacity
+  uint64_t fence;         // submission that may still read it (last stamped)
+  int pending;            // bound/written since the last submit, so not rewritable
+  int used;
+  const void* key;        // VertexBuffer3D*
+  unsigned serial;
+  int stream, stride, offset, components, bytes4, sv, nv;
+} S3DVBEntry;
+
 // Deferred release: a resource handed to the GPU is not freed when the CPU
 // replaces it (the generated C re-uploads its vertex buffer on every submit),
 // only once the fence says every submission that could reference it completed.
@@ -372,6 +425,19 @@ typedef struct S3DContext {
   ID3D12DescriptorHeap* rtvHeap;
   ID3D12DescriptorHeap* dsvHeap;
   UINT srvInc, smpInc, rtvInc, dsvInc;
+  // GPU mip-chain generation (s3d_generate_mips_gpu): a fullscreen bilinear downsample
+  // pass with its own root signature (one SRV table + a static linear sampler), one
+  // pipeline per target format, and a private RTV heap holding one descriptor per mip
+  // level -- a single reusable descriptor would be overwritten before the GPU reads
+  // it, because all levels of a chain are recorded in ONE command list.
+  ID3D12RootSignature* blitSig;
+  ID3DBlob* blitVs;
+  ID3DBlob* blitPs;
+  ID3D12PipelineState* blitPso[8];
+  DXGI_FORMAT blitFmt[8];
+  int nblitPso;
+  ID3D12DescriptorHeap* blitRtvHeap;
+  UINT blitRtvInc;
   UINT srvCursor;                  // SRV arena cursor
   UINT srvSlotBase;                // ... and the current frame slot's arena base
   // Sampler blocks are cached PER DISTINCT SAMPLER STATE, not per frame slot: a
@@ -414,15 +480,12 @@ typedef struct S3DContext {
   int nativeProgNColor;             // colour attachments the live native program writes
   S3DTexture* nativeColors[8];      // the bound set; [0] is what s3d_set_render_target also gets
   S3DTexture* nativeDepth;          // the caller's depth attachment, NULL = private D24S8 / none
-  S3DNativeVar nvar[S3D_MAX_NVAR];    // slots the shim declared for this program
-  int nnvar;
-  S3DNativeRVar nrv[2][S3D_MAX_NRV];  // D3DReflect's view of each stage's `$Globals`
-  int nrvn[2];
-  UINT nglobalsSize[2];
+  // The LIVE native program's cached reflection (named slots, D3DReflect's
+  // `$Globals` layout per stage, the blocks it declares). NULL when no native
+  // program has been used on this context.
+  S3DNativeProg* nr;
   unsigned char nstage[2][S3D_CB_REGION];  // CPU staging of each stage's `$Globals`
   // ---- explicit uniform blocks (b8..b15 per stage) ----
-  S3DNativeBlock nblk[2][S3D_MAX_BLOCKS];  // what the CURRENT program declares
-  int nblkn[2];
   UINT blockOff[2][S3D_MAX_BLOCKS];        // region holding the CURRENT draw's payload
   int blockSet[2][S3D_MAX_BLOCKS];         // uploaded for this frame, for THIS program
   void* blockProg[2][S3D_MAX_BLOCKS];      // which program the upload was made for
@@ -446,6 +509,7 @@ typedef struct S3DContext {
   int numIndices;
   int indexBytes;
   int indexUb;                     // which pooled buffer owns indexBuffer
+  S3DVBEntry* vbc;                 // persistent stream cache (s3d_bind_vertex_words)
   S3DUploadBuf ubuf[S3D_UBUF_MAX];
   int nubuf;                       // entries ever handed out (a freed one keeps its slot)
   ID3D12Resource* vcBuf[S3D_FRAMES_IN_FLIGHT];
@@ -1290,6 +1354,9 @@ static void s3d_prog_release(S3DProg* e) {
     e->pso[i].pso = NULL;
   }
   e->npso = 0;
+  if (e->native != NULL) { free(e->native); e->native = NULL; }
+  e->srcVsPtr = NULL;
+  e->srcFsPtr = NULL;
 }
 
 // s3d_select_pso needs the current render target -- its pixel format is baked into
@@ -1889,6 +1956,11 @@ void s3d_destroy(void* ctx) {
   // The stream and index buffers are BORROWED from the pool: releasing them here
   // would double-free (and leave dangling ubuf entries). The pool owns them all.
   for (int i = 0; i < c->nubuf; i++) if (c->ubuf[i].res) c->ubuf[i].res->Release();
+  if (c->vbc != NULL) {
+    for (int i = 0; i < S3D_VBC_SLOTS; i++) if (c->vbc[i].res) c->vbc[i].res->Release();
+    free(c->vbc);
+    c->vbc = NULL;
+  }
   for (int i = 0; i < S3D_FRAMES_IN_FLIGHT; i++) {
     if (c->vcBuf[i]) c->vcBuf[i]->Release();
     if (c->fcBuf[i]) c->fcBuf[i]->Release();
@@ -1907,6 +1979,11 @@ void s3d_destroy(void* ctx) {
   s3d_wait_idle(c);
   for (int i = 0; i < c->nrel; i++) c->rel[i].obj->Release();
   c->nrel = 0;
+  if (c->blitSig) c->blitSig->Release();
+  if (c->blitVs) c->blitVs->Release();
+  if (c->blitPs) c->blitPs->Release();
+  for (int i = 0; i < c->nblitPso; i++) if (c->blitPso[i]) c->blitPso[i]->Release();
+  if (c->blitRtvHeap) c->blitRtvHeap->Release();
   if (c->rootSig) c->rootSig->Release();
   if (c->srvHeap) c->srvHeap->Release();
   if (c->smpHeap) c->smpHeap->Release();
@@ -2091,6 +2168,12 @@ static void s3d_stamp_uploads(S3DContext* c, uint64_t v) {
   if (c->listOpen) return;
   for (int i = 0; i < c->nubuf; i++)
     if (c->ubuf[i].pending) { c->ubuf[i].pending = 0; c->ubuf[i].fence = v; }
+  // A cached stream bound by a submitted batch is only rewritable once THAT submission
+  // completed, same rule as the pool above.
+  if (c->vbc != NULL) {
+    for (int i = 0; i < S3D_VBC_SLOTS; i++)
+      if (c->vbc[i].pending) { c->vbc[i].pending = 0; c->vbc[i].fence = v; }
+  }
 }
 
 // The batch being recorded already holds this buffer's GPU virtual address, so it is
@@ -2133,6 +2216,177 @@ int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices
   c->streams[stream].ub = (int)(b - c->ubuf);
   c->streams[stream].components = components;
   c->streams[stream].numVertices = numVertices;
+  if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+  return 1;
+}
+
+// Bind stream `stream` from an interleaved 32-bit-word vertex buffer WITHOUT
+// re-uploading it when nothing changed. Called from Context3D_submit_ex for every
+// bound VertexBuffer3D instead of the de-interleave-then-s3d_upload_vertex dance
+// (which stays in the ABI for older generated C and is still the pooled fallback).
+//   key    : VertexBuffer3D identity (pointer)
+//   serial : VertexBuffer3D::uploadSerial (bumped by every uploadFromVector/ByteArray)
+//   words  : o->raw->data (stride 32-bit words per vertex; floats or packed bytes4)
+//   offset : word offset of this attribute, components 1..4, bytes4 -> 4
+//   sv, nv : the uploaded window (startVertex / numVertices)
+// Returns 1 when the stream is bound, 0 when the binding is rejected.
+int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
+                          const uint32_t* words, int stride, int offset, int components,
+                          int bytes4, int sv, int nv) {
+  if (ctx == NULL || stream < 0 || stream >= S3D_MAX_STREAMS) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
+      sv < 0 || nv <= 0)
+    return 0;
+  if (bytes4) components = 4;
+  if (offset + components > stride) return 0;
+  const size_t n = (size_t)nv * (size_t)components;
+  const UINT need = (UINT)(n * sizeof(float));
+  const UINT cap = (need + 255u) & ~255u;
+  if (c->vbc == NULL) c->vbc = (S3DVBEntry*)calloc(S3D_VBC_SLOTS, sizeof(S3DVBEntry));
+  S3DVBEntry* e = NULL;
+  if (c->vbc != NULL) {
+    // Hash over the identity + binding signature, then linear probing: the first
+    // empty slot in the window is the insertion target. Entries are never removed
+    // (only replaced in place), so no probe chain is ever broken; a lookup scans the
+    // whole window and stops only at an empty slot. A direct-mapped table thrashed
+    // here: nyc-m36 has ~400 live streams and collided ~20% of its binds while most
+    // slots sat empty.
+    unsigned long long h = 1469598103934665603ULL;
+    h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
+    h = (h ^ (unsigned long long)(unsigned)(stream * 131 + offset * 17 +
+                                            components * 5 + bytes4)) * 1099511628211ULL;
+    h = (h ^ (unsigned long long)(unsigned)(stride * 1000003 + sv * 7 + nv)) * 1099511628211ULL;
+    const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_VBC_SLOTS - 1);
+    for (unsigned k = 0; k < 16; k++) {
+      S3DVBEntry* c2 = &c->vbc[(home + k) & (S3D_VBC_SLOTS - 1)];
+      if (!c2->used) { e = c2; break; }
+      if (c2->res != NULL && c2->key == key && c2->stream == stream &&
+          c2->stride == stride && c2->offset == offset &&
+          c2->components == components && c2->bytes4 == bytes4 && c2->sv == sv &&
+          c2->nv == nv) {
+        if (c2->serial == serial) {
+          // Hit: same bytes, same binding. Rebinding is all a draw needs.
+          if (c->listOpen) c2->pending = 1;
+          c->streams[stream].buf = c2->res;
+          c->streams[stream].ub = -1;
+          c->streams[stream].components = components;
+          c->streams[stream].numVertices = nv;
+          if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+          return 1;
+        }
+        // Same binding, new contents (a stream the app re-uploads every frame): this
+        // slot IS that stream's entry and is rewritten in place below. Allocating a
+        // fresh slot per upload instead leaked one committed buffer per dynamic stream
+        // per frame: nyc-m36 rss grew 1424 -> 2108 -> 2772 MB in 30 s (546 own slots
+        // per 512-frame window, none of them ever released).
+        e = c2;
+        break;
+      }
+    }
+    if (e == NULL) {
+      // Window full (the table is nearly full): reuse the home slot only when nothing
+      // can still be reading its bytes; otherwise e stays NULL and the pooled
+      // per-draw path below takes this bind.
+      S3DVBEntry* c2 = &c->vbc[home];
+      const uint64_t done0 = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
+      if (!c2->pending && (c2->fence == 0 || c2->fence <= done0)) e = c2;
+    }
+  }
+  // Miss: the entry is rewritten in place only when nothing can still be reading the
+  // old bytes (not bound since the last submit and that submission completed);
+  // otherwise a fresh buffer replaces it and the old one is deferred-released.
+  const uint64_t done = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
+  const int reuse = e != NULL && e->used && e->res != NULL && e->cap >= need &&
+                    !e->pending && (e->fence == 0 || e->fence <= done);
+  ID3D12Resource* res = NULL;
+  void* map = NULL;
+  int own = 0;
+  if (reuse) {
+    res = e->res;
+    map = e->map;
+  }
+  if (map == NULL && c->device != NULL) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = cap;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* nr = NULL;
+    void* nm = NULL;
+    D3D12_RANGE rr = { 0, 0 };
+    if (SUCCEEDED(c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                     __uuidof(ID3D12Resource), (void**)&nr)) &&
+        nr != NULL && SUCCEEDED(nr->Map(0, &rr, &nm)) && nm != NULL) {
+      res = nr;
+      map = nm;
+      own = 1;
+    } else if (nr != NULL) {
+      nr->Release();
+    }
+  }
+  const int cached = map != NULL && e != NULL;
+  int ub = -1;
+  if (cached) {
+    if (own) {
+      if (e->used && e->res != NULL) s3d_defer_release(c, (IUnknown*)e->res);
+      e->res = res;
+      e->map = map;
+      e->cap = cap;
+      e->fence = 0;
+    }
+    e->used = 1;
+    e->key = key;
+    e->serial = serial;
+    e->stream = stream;
+    e->stride = stride;
+    e->offset = offset;
+    e->components = components;
+    e->bytes4 = bytes4;
+    e->sv = sv;
+    e->nv = nv;
+    e->pending = 1;
+  } else {
+    // Fallback: the pooled per-draw path (same bytes, same binding, no caching),
+    // for an OOM or an unsupported device -- never a silently dropped draw.
+    S3DUploadBuf* b = s3d_acquire_upload(c, need);
+    if (b == NULL) return 0;
+    res = b->res;
+    map = b->map;
+    ub = (int)(b - c->ubuf);
+    b->pending = 1;
+    int oldUb = c->streams[stream].ub;
+    if (c->listOpen && c->streams[stream].buf != NULL && oldUb >= 0)
+      s3d_mark_batch_ref(c, oldUb);
+  }
+  // De-interleave straight into the GPU copy: floats copy as raw words (the source
+  // already holds float32), bytes4 expands each byte to [0,1] in RGBA lane order --
+  // the exact conversion the emitter used to produce in doubles.
+  float* dst = (float*)map;
+  if (bytes4) {
+    for (int v = 0; v < nv; v++) {
+      unsigned w = words[(size_t)(sv + v) * (size_t)stride + (size_t)offset];
+      dst[v * 4 + 0] = (float)(w & 0xFFu) / 255.0f;
+      dst[v * 4 + 1] = (float)((w >> 8) & 0xFFu) / 255.0f;
+      dst[v * 4 + 2] = (float)((w >> 16) & 0xFFu) / 255.0f;
+      dst[v * 4 + 3] = (float)((w >> 24) & 0xFFu) / 255.0f;
+    }
+  } else {
+    for (int v = 0; v < nv; v++)
+      for (int k = 0; k < components; k++)
+        memcpy(&dst[v * components + k],
+               &words[(size_t)(sv + v) * (size_t)stride + (size_t)offset + (size_t)k], 4);
+  }
+  c->streams[stream].buf = res;
+  c->streams[stream].ub = ub;
+  c->streams[stream].components = components;
+  c->streams[stream].numVertices = nv;
   if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
   return 1;
 }
@@ -2431,6 +2685,22 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
   // `$Globals` slots) and the AGAL one (a 256-register file) are not interchangeable,
   // and a draw that mixed them would read whatever the other stage last staged.
   c->nativeMode = 0;
+  c->nr = NULL;
+  // Fast path: same key AND the same two source pointers as the cached compile. The
+  // text is immutable for as long as the caller owns it, so neither the FNV pass nor
+  // the SV_Target scan can answer anything new.
+  if (key != NULL) {
+    for (int i = 0; i < c->nprogs; i++) {
+      S3DProg* e = &c->progs[i];
+      if (!e->used || e->key != key) continue;
+      if (e->vs != NULL && e->ps != NULL && e->srcVsPtr == vs_hlsl && e->srcFsPtr == fs_hlsl) {
+        c->live = i;
+        e->stamp = ++c->progstamp;
+        return 1;
+      }
+      break;
+    }
+  }
   // FNV-1a over both sources: the Program3D pointer alone is not enough, because
   // Stage3D lets the SAME Program3D be re-uploaded with new bytecode
   // (Program3D.upload), which must recompile rather than silently reuse the stale
@@ -2454,6 +2724,8 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
       c->live = idx;
       c->progs[idx].stamp = ++c->progstamp;
       c->progs[idx].ncolor = ncol;
+      c->progs[idx].srcVsPtr = vs_hlsl;
+      c->progs[idx].srcFsPtr = fs_hlsl;
       return 1;
     }
     if (idx < 0) {
@@ -2469,6 +2741,8 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
     c->progs[idx].used = 1;
     c->progs[idx].key = key;
     c->progs[idx].srcHash = h;
+    c->progs[idx].srcVsPtr = vs_hlsl;
+    c->progs[idx].srcFsPtr = fs_hlsl;
     c->progs[idx].stamp = ++c->progstamp;
     pr = &c->progs[idx];
     c->live = idx;
@@ -3006,15 +3280,15 @@ int s3d_draw(void* ctx, int numTriangles) {
   // so an unused root parameter is never touched and a declared one is never left
   // unbound. An upload made for another program does not count -- that program's bytes
   // are a stranger to this shader, and the alternative is binding zeros.
-  if (c->nblkn[0] > 0 || c->nblkn[1] > 0) {
+  if (c->nr != NULL && (c->nr->blkn[0] > 0 || c->nr->blkn[1] > 0)) {
     const S3DProg* live = s3d_live_prog(c);
     ID3D12Resource* bb = c->bcBuf[c->slot];
     if (c->zeroBuf == NULL) s3d_ensure_zero_buf(c);
     const D3D12_GPU_VIRTUAL_ADDRESS zeroVa =
         c->zeroBuf != NULL ? c->zeroBuf->GetGPUVirtualAddress() : 0;
     for (int st = 0; st < 2; st++) {
-      for (int k = 0; k < c->nblkn[st]; k++) {
-        const int idx = (int)c->nblk[st][k].reg - S3D_BLOCK_REG_BASE;
+      for (int k = 0; k < c->nr->blkn[st]; k++) {
+        const int idx = (int)c->nr->blk[st][k].reg - S3D_BLOCK_REG_BASE;
         if (idx < 0 || idx >= S3D_MAX_BLOCKS) continue;
         const int rootIdx = 4 + (st == 0 ? 0 : S3D_MAX_BLOCKS) + idx;
         D3D12_GPU_VIRTUAL_ADDRESS va = zeroVa;
@@ -3087,10 +3361,10 @@ int s3d_bind_texture(void* ctx, int unit, void* tex, int hasChain);
 static int s3d_readback_into_bpp(S3DContext* c, S3DTexture* src, uint8_t* out, int bpp);
 static int s3d_readback_into(S3DContext* c, S3DTexture* src, uint8_t* out);
 
-static void s3d_native_reflect_stage(S3DContext* c, ID3DBlob* blob, int stage) {
-  c->nrvn[stage] = 0;
-  c->nblkn[stage] = 0;
-  c->nglobalsSize[stage] = 0;
+static void s3d_native_reflect_stage(S3DNativeProg* np, ID3DBlob* blob, int stage) {
+  np->rvn[stage] = 0;
+  np->blkn[stage] = 0;
+  np->globalsSize[stage] = 0;
   if (blob == NULL) return;
   ID3D12ShaderReflection* refl = NULL;
   const HRESULT hr = D3DReflect(blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -3129,30 +3403,30 @@ static void s3d_native_reflect_stage(S3DContext* c, ID3DBlob* blob, int stage) {
         fflush(stderr);
         continue;
       }
-      if (c->nblkn[stage] >= S3D_MAX_BLOCKS) {
+      if (np->blkn[stage] >= S3D_MAX_BLOCKS) {
         fprintf(stderr, "stage3d_d3d: native %s stage declares more than %d uniform blocks\n",
                 stage == 0 ? "vertex" : "fragment", S3D_MAX_BLOCKS);
         fflush(stderr);
         continue;
       }
-      S3DNativeBlock* nb = &c->nblk[stage][c->nblkn[stage]++];
+      S3DNativeBlock* nb = &np->blk[stage][np->blkn[stage]++];
       snprintf(nb->name, sizeof nb->name, "%s", bd.Name);
       nb->reg = reg;
       nb->bytes = bd.Size;
       continue;
     }
-    c->nglobalsSize[stage] = bd.Size;
+    np->globalsSize[stage] = bd.Size;
     if (bd.Size > (UINT)S3D_CB_REGION) {
       fprintf(stderr, "stage3d_d3d: native %s stage `$Globals` is %u bytes but one constant "
                       "region holds %u -- uniforms past the limit read garbage\n",
               stage == 0 ? "vertex" : "fragment", (unsigned)bd.Size, (unsigned)S3D_CB_REGION);
       fflush(stderr);
     }
-    for (UINT v = 0; v < bd.Variables && c->nrvn[stage] < S3D_MAX_NRV; v++) {
+    for (UINT v = 0; v < bd.Variables && np->rvn[stage] < S3D_MAX_NRV; v++) {
       ID3D12ShaderReflectionVariable* rv = cb->GetVariableByIndex(v);
       D3D12_SHADER_VARIABLE_DESC vd = {};
       if (rv == NULL || FAILED(rv->GetDesc(&vd)) || vd.Name == NULL) continue;
-      S3DNativeRVar* dst = &c->nrv[stage][c->nrvn[stage]++];
+      S3DNativeRVar* dst = &np->rv[stage][np->rvn[stage]++];
       snprintf(dst->name, sizeof dst->name, "%s", vd.Name);
       dst->offset = vd.StartOffset;
       dst->bytes = vd.Size;
@@ -3167,23 +3441,24 @@ static void s3d_native_reflect_stage(S3DContext* c, ID3DBlob* blob, int stage) {
   refl->Release();
 }
 
-// Join the shim's declared slots with the reflected offsets. Called from both entry
-// points (the emitted code declares the layout BEFORE it calls s3d_native_use), so
-// either order ends up with resolved offsets.
-static void s3d_native_resolve(S3DContext* c) {
-  for (int i = 0; i < c->nnvar; i++) {
-    S3DNativeVar* v = &c->nvar[i];
+// Join the caller's declared slots with the reflected offsets. Runs once per
+// program: both the layout and the reflection are properties of the program, so
+// the result is cached in its S3DNativeProg.
+static void s3d_native_resolve(S3DNativeProg* np) {
+  for (int i = 0; i < np->nvar; i++) {
+    S3DNativeVar* v = &np->var[i];
     v->found = 0;
     if (v->kind != 1) continue;
     const int st = (v->stage == 0) ? 0 : 1;
-    for (int k = 0; k < c->nrvn[st]; k++) {
-      if (!s3d_streq(c->nrv[st][k].name, v->name)) continue;
-      v->offset = c->nrv[st][k].offset;
-      v->bytes = c->nrv[st][k].bytes;
+    for (int k = 0; k < np->rvn[st]; k++) {
+      if (!s3d_streq(np->rv[st][k].name, v->name)) continue;
+      v->offset = np->rv[st][k].offset;
+      v->bytes = np->rv[st][k].bytes;
       v->found = 1;
       break;
     }
   }
+  np->resolved = 1;
 }
 
 void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
@@ -3195,6 +3470,13 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
   // shim needs for its own ABI; the byte layout here comes from D3DReflect, so
   // those three are deliberately unused rather than a second source of truth.
   (void)base_types; (void)components; (void)sizes;
+  S3DNativeProg* np = c->nr;
+  if (np == NULL) return;
+  // The emitted code declares the SAME layout after every useProgram of a program --
+  // the table mirrors that program's reflection, and the reflection lives here, so a
+  // second declaration for the same compiled program cannot differ. Skip it (and the
+  // resolve strcmp pass it would redo).
+  if (np->layout) return;
   // Called from the emitted code before EVERY draw, so this reports once: a
   // truncated table is a property of the program, not of the frame, and per-draw
   // fprintf+fflush on 31 materials measured 1.5 fps.
@@ -3208,16 +3490,21 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
     }
     count = S3D_MAX_NVAR;
   }
-  c->nnvar = 0;
+  np->nvar = 0;
   for (int i = 0; i < count; i++) {
-    S3DNativeVar* v = &c->nvar[c->nnvar++];
+    S3DNativeVar* v = &np->var[np->nvar++];
     memset(v, 0, sizeof *v);
-    snprintf(v->name, sizeof v->name, "%s", (names && names[i]) ? names[i] : "");
+    const char* nm = (names && names[i]) ? names[i] : "";
+    size_t ln = strlen(nm);
+    if (ln >= sizeof v->name) ln = sizeof v->name - 1;
+    memcpy(v->name, nm, ln);
+    v->name[ln] = 0;
     v->kind = kinds ? kinds[i] : 0;
     v->stage = (stages && stages[i] == 0) ? 0 : 1;
     v->slot = slots ? slots[i] : 0;
   }
-  s3d_native_resolve(c);
+  np->layout = 1;
+  s3d_native_resolve(np);
 }
 
 int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor,
@@ -3246,21 +3533,32 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor,
   c->nativeMode = 1;
   c->nativeProgNColor = ncolor;
   S3DProg* pr = s3d_live_prog(c);
-  if (pr != NULL) {
-    s3d_native_reflect_stage(c, pr->vs, 0);
-    s3d_native_reflect_stage(c, pr->ps, 1);
+  if (pr == NULL) {
+    if (err && errcap > 0) snprintf(err, errcap, "stage3d_d3d: no live program after compile");
+    return 0;
   }
-  s3d_native_resolve(c);
+  if (pr->native == NULL) {
+    // First use of this compiled program: reflect both stages once and keep it.
+    S3DNativeProg* np = (S3DNativeProg*)calloc(1, sizeof(S3DNativeProg));
+    if (np == NULL) {
+      if (err && errcap > 0) snprintf(err, errcap, "stage3d_d3d: out of memory caching the program reflection");
+      return 0;
+    }
+    s3d_native_reflect_stage(np, pr->vs, 0);
+    s3d_native_reflect_stage(np, pr->ps, 1);
+    pr->native = np;
+  }
+  c->nr = pr->native;
   // A fresh program starts with a zeroed block: a uniform the caller never sets
   // reads zeros, exactly like AGAL's register file.
   memset(c->nstage, 0, sizeof c->nstage);
   if (s3d_env("ASC_S3D_DUMP")) {
     fprintf(stderr, "S3DNAT(d3d) globals=%u/%u slots=%d\n",
-            (unsigned)c->nglobalsSize[0], (unsigned)c->nglobalsSize[1], c->nnvar);
-    for (int i = 0; i < c->nnvar; i++)
+            (unsigned)c->nr->globalsSize[0], (unsigned)c->nr->globalsSize[1], c->nr->nvar);
+    for (int i = 0; i < c->nr->nvar; i++)
       fprintf(stderr, "  %-24s kind=%d stage=%d slot=%d off=%u bytes=%u found=%d\n",
-              c->nvar[i].name, c->nvar[i].kind, c->nvar[i].stage, c->nvar[i].slot,
-              (unsigned)c->nvar[i].offset, (unsigned)c->nvar[i].bytes, c->nvar[i].found);
+              c->nr->var[i].name, c->nr->var[i].kind, c->nr->var[i].stage, c->nr->var[i].slot,
+              (unsigned)c->nr->var[i].offset, (unsigned)c->nr->var[i].bytes, c->nr->var[i].found);
     fflush(stderr);
   }
   return 1;
@@ -3416,9 +3714,10 @@ int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbyt
   // useProgram BEFORE the block uploads, so the live program is the one about to draw.
   UINT declBytes = 0;
   int declared = 0;
-  for (int k = 0; k < c->nblkn[stage]; k++) {
-    if (c->nblk[stage][k].reg != (UINT)slot) continue;
-    declBytes = c->nblk[stage][k].bytes;
+  const S3DNativeProg* np = c->nr;
+  for (int k = 0; np != NULL && k < np->blkn[stage]; k++) {
+    if (np->blk[stage][k].reg != (UINT)slot) continue;
+    declBytes = np->blk[stage][k].bytes;
     declared = 1;
     break;
   }
@@ -3495,9 +3794,10 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
     return 0;
   }
   S3DNativeVar* v = NULL;
-  for (int i = 0; i < c->nnvar; i++) {
-    if (c->nvar[i].kind == 1 && c->nvar[i].stage == st && c->nvar[i].slot == slot) {
-      v = &c->nvar[i];
+  S3DNativeProg* np = c->nr;
+  for (int i = 0; np != NULL && i < np->nvar; i++) {
+    if (np->var[i].kind == 1 && np->var[i].stage == st && np->var[i].slot == slot) {
+      v = &np->var[i];
       break;
     }
   }
@@ -3799,12 +4099,241 @@ static void s3d_generate_mips_generic(S3DContext* c, S3DTexture* t, int bpp, int
   free(src);
 }
 
+// ---- GPU mip-chain generation -------------------------------------------------------
+// D3D12 has no blit-style mip generation (D3D11's GenerateMips helper was dropped), so
+// each level is produced by a fullscreen pass that samples the level above with a
+// bilinear filter -- a 2x box filter when the destination is half the source, because
+// every destination texel centre lands between four source texels. This replaced the
+// CPU path for colour render targets: a readback plus a CreateCommittedResource plus a
+// blocking submit PER LEVEL measured 3-4 ms for one 256x256 RGBA16F chain, and the
+// ocean's FFT generates eight chains per frame (23-33 ms of a 70 ms frame).
+#define S3D_BLIT_MAX_MIPS 16
+static const char* S3D_BLIT_HLSL =
+    "Texture2D<float4> tex : register(t0);\n"
+    "SamplerState smp : register(s0);\n"
+    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VSOut vs_main(uint id : SV_VertexID) {\n"
+    "  VSOut o;\n"
+    "  float2 p = float2((id << 1) & 2, id & 2);\n"
+    "  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "  o.uv = float2(p.x, 1.0 - p.y);\n"
+    "  return o;\n"
+    "}\n"
+    "float4 fs_main(VSOut i) : SV_Target { return tex.SampleLevel(smp, i.uv, 0); }\n";
+
+static D3D12_CPU_DESCRIPTOR_HANDLE s3d_srv_cpu(S3DContext* c, UINT index) {
+  D3D12_CPU_DESCRIPTOR_HANDLE h = c->srvHeap->GetCPUDescriptorHandleForHeapStart();
+  h.ptr += (SIZE_T)index * c->srvInc;
+  return h;
+}
+
+// Lazily build the shared root signature / shaders / RTV heap and the pipeline for
+// one target format. Returns 0 when the format cannot be a blit target (the caller
+// then keeps the CPU path).
+static int s3d_blit_ensure(S3DContext* c, DXGI_FORMAT fmt) {
+  if (c->blitSig == NULL) {
+    D3D12_DESCRIPTOR_RANGE r = {};
+    r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    r.NumDescriptors = 1;
+    r.BaseShaderRegister = 0;
+    r.RegisterSpace = 0;
+    r.OffsetInDescriptorsFromTableStart = 0;
+    D3D12_ROOT_PARAMETER p = {};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p.DescriptorTable.NumDescriptorRanges = 1;
+    p.DescriptorTable.pDescriptorRanges = &r;
+    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC sm = {};
+    sm.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sm.AddressU = sm.AddressV = sm.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sm.MipLODBias = 0.0f;
+    sm.MaxAnisotropy = 1;
+    sm.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sm.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    sm.MinLOD = 0.0f;
+    sm.MaxLOD = D3D12_FLOAT32_MAX;
+    sm.ShaderRegister = 0;
+    sm.RegisterSpace = 0;
+    sm.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rd = {};
+    rd.NumParameters = 1;
+    rd.pParameters = &p;
+    rd.NumStaticSamplers = 1;
+    rd.pStaticSamplers = &sm;
+    rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    ID3DBlob* sig = NULL;
+    ID3DBlob* serr = NULL;
+    HRESULT hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &serr);
+    if (FAILED(hr) || sig == NULL) {
+      fprintf(stderr, "stage3d_d3d: mip blit root signature serialization failed (0x%08lx)\n", (unsigned long)hr);
+      fflush(stderr);
+      if (serr) serr->Release();
+      if (sig) sig->Release();
+      return 0;
+    }
+    hr = c->device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                        __uuidof(ID3D12RootSignature), (void**)&c->blitSig);
+    sig->Release();
+    if (serr) serr->Release();
+    if (FAILED(hr) || c->blitSig == NULL) {
+      fprintf(stderr, "stage3d_d3d: mip blit root signature creation failed (0x%08lx)\n", (unsigned long)hr);
+      fflush(stderr);
+      return 0;
+    }
+    char eb[256];
+    eb[0] = 0;
+    if (!s3d_compile_stage(S3D_BLIT_HLSL, "vs_main", "vs_5_1", &c->blitVs, eb, (int)sizeof eb) ||
+        !s3d_compile_stage(S3D_BLIT_HLSL, "fs_main", "ps_5_1", &c->blitPs, eb, (int)sizeof eb)) {
+      fprintf(stderr, "stage3d_d3d: mip blit shader failed to compile: %s\n", eb);
+      fflush(stderr);
+      return 0;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = S3D_BLIT_MAX_MIPS;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    hr = c->device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)&c->blitRtvHeap);
+    if (FAILED(hr) || c->blitRtvHeap == NULL) {
+      fprintf(stderr, "stage3d_d3d: mip blit RTV heap creation failed (0x%08lx)\n", (unsigned long)hr);
+      fflush(stderr);
+      return 0;
+    }
+    c->blitRtvInc = c->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+  }
+  for (int i = 0; i < c->nblitPso; i++) if (c->blitFmt[i] == fmt) return 1;
+  if (c->nblitPso >= (int)(sizeof c->blitPso / sizeof c->blitPso[0])) return 0;
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = c->blitSig;
+  pd.VS.pShaderBytecode = c->blitVs->GetBufferPointer();
+  pd.VS.BytecodeLength = c->blitVs->GetBufferSize();
+  pd.PS.pShaderBytecode = c->blitPs->GetBufferPointer();
+  pd.PS.BytecodeLength = c->blitPs->GetBufferSize();
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pd.SampleMask = 0xFFFFFFFFu;
+  pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pd.RasterizerState.DepthClipEnable = TRUE;
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pd.NumRenderTargets = 1;
+  pd.RTVFormats[0] = fmt;
+  pd.SampleDesc.Count = 1;
+  pd.DSVFormat = DXGI_FORMAT_UNKNOWN;
+  ID3D12PipelineState* pso = NULL;
+  const HRESULT hr = c->device->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&pso);
+  if (FAILED(hr) || pso == NULL) {
+    fprintf(stderr, "stage3d_d3d: mip blit PSO for format %d failed (0x%08lx); the CPU mip path stays in use\n",
+            (int)fmt, (unsigned long)hr);
+    fflush(stderr);
+    return 0;
+  }
+  c->blitPso[c->nblitPso] = pso;
+  c->blitFmt[c->nblitPso] = fmt;
+  c->nblitPso++;
+  return 1;
+}
+
+// Build levels 1..mips-1 of a colour render target on the GPU. Returns 1 when the
+// chain was produced (the texture is back in PIXEL_SHADER_RESOURCE for all levels).
+static int s3d_generate_mips_gpu(S3DContext* c, S3DTexture* t) {
+  if (t->isDepth || t->faces != 1 || t->mips <= 1) return 0;
+  int mips = t->mips;
+  if (mips > S3D_BLIT_MAX_MIPS) mips = S3D_BLIT_MAX_MIPS;
+  if (!s3d_blit_ensure(c, t->format)) return 0;
+  ID3D12PipelineState* pso = NULL;
+  for (int i = 0; i < c->nblitPso; i++) if (c->blitFmt[i] == t->format) { pso = c->blitPso[i]; break; }
+  if (pso == NULL) return 0;
+  // The open batch may hold the draws that produced level 0: retire it (a blocking
+  // flush) BEFORE the blit reads it. One wait per chain is the whole point -- the CPU
+  // path paid one per level.
+  s3d_batch_end(c, 1);
+  if (FAILED(c->upAlloc->Reset())) return 0;
+  if (FAILED(c->upList->Reset(c->upAlloc, NULL))) return 0;
+  ID3D12GraphicsCommandList* L = c->upList;
+  ID3D12DescriptorHeap* heaps[2] = { c->srvHeap, c->smpHeap };
+  L->SetDescriptorHeaps(2, heaps);
+  L->SetGraphicsRootSignature(c->blitSig);
+  L->SetPipelineState(pso);
+  L->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  // Whole texture to PIXEL_SHADER_RESOURCE first: level 0 is read as an SRV and every
+  // level is returned to that state after being written (the texture-level state the
+  // rest of the backend tracks stays PIXEL_SHADER_RESOURCE, as s3d_batch_end leaves a
+  // just-rendered target).
+  if (t->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = t->res;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = t->state;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    L->ResourceBarrier(1, &b);
+    t->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  }
+  // One SRV descriptor per source level (slot lv-1) from the frame arena. The GPU is
+  // idle here (s3d_batch_end above waited), so writing the descriptors now is safe.
+  const UINT srvBase = s3d_srv_block_n(c, (UINT)(mips - 1));
+  D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = c->srvHeap->GetGPUDescriptorHandleForHeapStart();
+  gpuBase.ptr += (SIZE_T)srvBase * c->srvInc;
+  for (int lv = 1; lv < mips; lv++) {
+    const UINT sw = (UINT)(t->width >> (lv - 1));
+    const UINT sh = (UINT)(t->height >> (lv - 1));
+    const UINT dw = sw > 1 ? sw / 2 : 1;
+    const UINT dh = sh > 1 ? sh / 2 : 1;
+    D3D12_RENDER_TARGET_VIEW_DESC rd = {};
+    rd.Format = t->format;
+    rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    rd.Texture2D.MipSlice = (UINT)lv;
+    rd.Texture2D.PlaneSlice = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = c->blitRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += (SIZE_T)(lv - 1) * c->blitRtvInc;
+    c->device->CreateRenderTargetView(t->res, &rd, rtv);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sd.Format = t->format;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = (UINT)(lv - 1);
+    sd.Texture2D.MipLevels = 1;
+    sd.Texture2D.PlaneSlice = 0;
+    c->device->CreateShaderResourceView(t->res, &sd, s3d_srv_cpu(c, srvBase + (UINT)(lv - 1)));
+    // Subresource lv: PIXEL_SHADER_RESOURCE -> RENDER_TARGET -> back.
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = t->res;
+    b.Transition.Subresource = (UINT)lv;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    L->ResourceBarrier(1, &b);
+    L->OMSetRenderTargets(1, &rtv, FALSE, NULL);
+    D3D12_VIEWPORT vp = {};
+    vp.Width = (FLOAT)dw;
+    vp.Height = (FLOAT)dh;
+    vp.MaxDepth = 1.0f;
+    L->RSSetViewports(1, &vp);
+    D3D12_RECT rc = {};
+    rc.right = (LONG)dw;
+    rc.bottom = (LONG)dh;
+    L->RSSetScissorRects(1, &rc);
+    D3D12_GPU_DESCRIPTOR_HANDLE gh = gpuBase;
+    gh.ptr += (SIZE_T)(lv - 1) * c->srvInc;
+    L->SetGraphicsRootDescriptorTable(0, gh);
+    L->DrawInstanced(3, 1, 0, 0);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    L->ResourceBarrier(1, &b);
+  }
+  return s3d_run_immediate(c);
+}
+
 void s3d_generate_mips(void* ctx, void* tex) {
   if (ctx == NULL || tex == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
   S3DTexture* t = (S3DTexture*)tex;
   if (t->mips <= 1) return;
   if (!s3d_revive_texture(c, t)) return;
+  // Colour render targets: GPU downsample pass (see s3d_generate_mips_gpu). Anything
+  // else (upload-only textures, cubes, depth) keeps the CPU path below.
+  if (t->isRT && t->faces == 1 && !t->isDepth) {
+    if (s3d_generate_mips_gpu(c, t)) return;
+  }
   if (t->format != DXGI_FORMAT_B8G8R8A8_UNORM) {
     int bpp = 0, kind = 0, comps = 0;
     if (!s3d_mip_format(t->format, &bpp, &kind, &comps)) {
@@ -4095,10 +4624,15 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
       if (c->rtDepth != NULL && old != NULL) s3d_free_texture(c, old);
     }
   }
-  // A batch may still be rendering into the CURRENT override (and a draw into it
-  // may be unsubmitted): retire the batch before the binding changes, so the two
-  // targets' barriers never interleave inside one command list.
-  if (c->renderOverride != (S3DTexture*)tex && c->boundRT != NULL) s3d_batch_end(c, 1);
+  // No batch retirement here: the open command list records the switch at the next
+  // draw's s3d_bind_target, which transitions the bound attachment out to
+  // PIXEL_SHADER_RESOURCE and the new one in -- the same per-draw transition the
+  // MRT path has always used, in list order. The old s3d_batch_end(c, 1) closed,
+  // submitted and WAITED for every target switch, so a render-target ping-pong paid
+  // a full GPU round trip per pass (the ocean's FFT is 72 passes per frame: 45 ms
+  // of a 70 ms frame, measured). Paths that read or overwrite a resource from the
+  // CPU (readback, texture upload) retire the batch themselves at their own
+  // s3d_batch_end(c, 1).
   c->renderOverride = (S3DTexture*)tex;
   c->rtSlots[0] = (S3DTexture*)tex;
   int hi = 0;
@@ -4126,7 +4660,7 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
       return;
     }
   }
-  if (c->rtSlots[colorIndex] != (S3DTexture*)tex && c->boundRT != NULL) s3d_batch_end(c, 1);
+  // Same as s3d_set_render_target: the switch is recorded by the next draw's bind.
   c->rtSlots[colorIndex] = (S3DTexture*)tex;
   int hi = 0;
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != NULL) hi = i + 1;
