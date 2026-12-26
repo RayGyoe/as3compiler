@@ -569,12 +569,15 @@ FBOs, and `s3d_native_reflect` replaces `asc_shader_translate` while filling the
    `S3D_MAX_TEX` (8, AGAL's texture-register ceiling) while native programs allow 16 samplers and
    `ocean-m32`'s water program declares 10 — the extra slots were silently skipped every time, so the
    displacement map read back as a constant (a glassy surface, spread 0/255).
-3. **Front face must be flipped, not completed with cull modes.** AGAL's GLSL vertex-level negates clip-space
-   Y, so `GL_CCW` happens to equal Stage3D's front; a native program writes `gl_Position` itself, without that
-   negation, so the same triangles look reversed to GL. **Completing the cull modes fixes dM30's quad, but
-   `gl_FrontFacing` is still inverted** — `ocean-m34`'s water pass then judged every fragment "underside"
-   (49.9% underside / 0.2% top side, self-check red). The fix is one line:
-   `glFrontFace(c->nativeMode ? GL_CW : GL_CCW)`.
+3. **Front face must be flipped, not completed with cull modes** (stage 494 corrected the root cause, §6.21).
+   AGAL's GLSL vertex-level negates clip-space Y, so `GL_CCW` happens to equal Stage3D's front; a native
+   program writes `gl_Position` itself, without that negation, so the same triangles look reversed to GL.
+   **Completing the cull modes fixes dM30's quad, but `gl_FrontFacing` is still inverted** — `ocean-m34`'s
+   water pass then judged every fragment "underside" (49.9% underside / 0.2% top side, self-check red), and the
+   one-line fix was `glFrontFace(c->nativeMode ? GL_CW : GL_CCW)`. **That line fixed the winding only**: what
+   the native arm lacked was the same clip-space Y negation, so the image was still upside down
+   (measured on nyc-m36's web build). `s3d_flip_clip_y` now injects the same line into the native vertex
+   source and `glFrontFace` is `GL_CCW` for both arms (§6.21).
 
 **Acceptance**: all five demos are green in a real browser — `shader-m30` (`#version 300 es` passthrough,
 centre pixel `#804020`), `shader-m31` (float32/half/MRT/depth/texelFetch/uint), `shader-m33` (helpers /
@@ -777,6 +780,53 @@ than are written is legal (§6.15), writing more than are bound is not. Pin: `te
 (47 749 drop lines) and the `ASC_GPU_DUMP` frame 74 KB (sky and panel only); after it, log 1190 B, 0 drops, dump
 7 706 454 B, the city draws. `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` -> 5/5.
 This is what unblocked the appearance pass recorded in `asaot3d/apps/nyc-m36/README.md`.
+
+### 6.21 The WebGL2 native arm's clip-space Y negation: the whole 3D layer was mirrored (stage 494, v0.4.475 -> v0.4.476)
+
+**Defect**: `asaot3d`'s `apps/nyc-m36` came out **vertically flipped in its web build** -- the entire 3D
+layer upside down (buildings growing down from the top edge, sky at the bottom) while the Skia panel over it
+(control panel, HUD text) stayed upright. The root cause is **an asymmetry between the two arms**, not a demo
+drawing it wrong: every render target on this backend (including the back buffer Skia borrows as
+`kTopLeft_GrSurfaceOrigin`, `skia_glue.cc`'s `sk_gl_draw_texture`) is laid out **top row first** (the
+AS3 / Metal / D3D12 convention; GL's native layout is bottom row first), and that holds only because the AGAL
+translator appends `gl_Position.y = -gl_Position.y` in the vertex stage (`src/runtime.ts`'s GLSL branch).
+The native arm compiles the **author's** GLSL ES 3.00 -- written for the Metal / D3D12 arms, where NDC +Y
+already is the top row -- and WebGL2 passes it through as written, without that negation, so it lands on GL's
+bottom-first side. Two same-root side effects: `gl_FragCoord.y` ran the other way (nyc-m36's screen-space
+reflection/shadow lookups sample at `gl_FragCoord.xy / uResolution`), and `gl_FrontFacing` needed the
+separate `glFrontFace(nativeMode ? GL_CW : GL_CCW)` line of §6.11 item 3.
+
+Evidence before the fix (`temp/web-shots/nyc-m36.png`): the light-blue band along the **top** of each window
+pane in the facade texture (`CityTextures` paints the sky reflection at the top 30% from y0) landed at the
+**bottom** of every pane. The same build's `ocean-m34` had been upside down all along too (an ocean scene is
+nearly symmetric vertically, so the eye missed it; its self-checks are all symmetric numeric ranges).
+
+**Fix** (`vendor/stage3d_webgl.cc`):
+
+- New `s3d_flip_clip_y()` (inside `#ifdef ASC_USE_NATIVE_SHADER`): renames every standalone `main` identifier
+  to `s3d_user_main` and appends
+  `void main() { s3d_user_main(); gl_Position.y = -gl_Position.y; }`. GLSL ES has no string literals, so
+  renaming standalone identifiers cannot hurt comments or macros, and renaming **all** of them keeps a local
+  variable of that name consistent. A source with no `main` returns `NULL`, which
+  `s3d_native_reflect` reports as a clear error (refused, not silent).
+- `s3d_native_reflect` calls it right after `s3d_es3_source(vs, "vertex", ...)` and BEFORE compiling --
+  `s3d_native_use` re-compiles `vertex_source` verbatim, so the text compiled, the text reflection scans
+  and the text `getTranslatedSource` reports must be one and the same.
+- `glFrontFace` goes back to `GL_CCW` for both arms: with the negation injected the native arm's winding is
+  already the AGAL arm's, and the old `nativeMode ? GL_CW` would now cull every face the author calls front.
+- **No** app-side compensation: the same shader source has to stay upright on Metal and D3D12.
+
+**Acceptance** (`asaot3d`, all 31 web demos rebuilt with the new engine): `node tools/verify-web.cjs --shots`
+-> **31/31 PASS**. nyc-m36's street view is upright (buildings up, road at the bottom, trees up); ocean-m34 is
+upright again (sky on top, horizon and sunset reflection below) with its self-checks still green
+(`water tag: 46.7% top side, 1.7% underside`, all PASS); shader-m30's orientation-sensitive assertions
+(`the gradient follows vUV (right is brighter)`, centre `#804020`) still PASS; shader-m33's
+`256x1024 atlas keeps both axes` still PASS (`gl_FragCoord.y` and the texel row index are both in GL window
+coordinates, unaffected by the flip). Pin: new group `native-shader/webgl-orientation` in
+`test/unit/native-shader.ts` (helper exists and stays inside the feature guard; the wrapper text is that
+negation; `s3d_native_reflect` calls it before compiling the vertex shader; `glFrontFace` is `GL_CCW` and
+no longer branches on `nativeMode`; `src/runtime.ts`'s AGAL line is still there -- plus three negative
+self-tests). `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` -> 6/6.
 
 ---
 

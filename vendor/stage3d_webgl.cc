@@ -27,7 +27,9 @@
 //    Metal's, texture sampling stays consistent, and glReadPixels rows line up
 //    with Skia's top-down canvas. The negation flips triangle winding, which is
 //    why front faces are GL's default CCW here (Metal needed CW for the same
-//    reason).
+//    reason). Native programs get the SAME negation injected (s3d_flip_clip_y):
+//    their source is written for the Metal/D3D12 arms, where NDC +Y already is
+//    the top row, and compiled as written by WebGL2 it would land mirrored.
 //
 //  * Blending. Metal bakes blend state into MTLRenderPipelineState and caches one
 //    pipeline per blend-factor pair; GL has per-draw blend state, so this file
@@ -1379,6 +1381,64 @@ static char* s3d_es3_source(const char* src, const char* stage, char* err, int e
   return out;
 }
 
+// ---- clip-space Y negation for the native arm ----------------------------------
+//
+// The native arm compiles the AUTHOR's GLSL ES 3.00 as written, and that source was
+// written for the Metal and D3D12 arms, where NDC +Y already is the top row of the
+// render target. On GL the same shader lands upside down: AS3 stores render-target
+// row 0 at the TOP, GL stores it at the bottom, so the AGAL arm's GLSL ends every
+// vertex program with `gl_Position.y = -gl_Position.y` (src/runtime.ts's GLSL
+// branch) -- and every target in this backend, including the back buffer Skia
+// borrows as kTopLeft_GrSurfaceOrigin (skia_glue.cc's sk_gl_draw_texture), is laid
+// out top-down because of it. Measured on apps/nyc-m36's web build: the whole 3D
+// layer rendered mirrored (the window texture's top band at the bottom of every
+// pane) while the Skia panel over it was upright, and gl_FragCoord.y ran the other
+// way (its screen-space reflection/shadow lookups sample at
+// gl_FragCoord.xy / uResolution).
+//
+// Compensating in the app is not an option -- the same source has to stay upright on
+// the other three arms -- so the file appends the SAME one-line negation to the
+// native vertex source instead of asking the author to write it. The author's
+// `main` is renamed and a wrapper calls it and then negates.
+static int s3d_ident_char(char ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+static char* s3d_flip_clip_y(const char* src) {
+  static const char kTo[] = "s3d_user_main";
+  static const char kPost[] = "\nvoid main() { s3d_user_main(); gl_Position.y = -gl_Position.y; }\n";
+  size_t n = strlen(src), hits = 0;
+  for (size_t i = 0; i + 4 <= n; i++) {
+    if (memcmp(src + i, "main", 4) != 0) continue;
+    if (i > 0 && s3d_ident_char(src[i - 1])) continue;
+    if (i + 4 < n && s3d_ident_char(src[i + 4])) continue;
+    hits++;
+  }
+  if (hits == 0) return NULL;   // no entry point to wrap: not a compilable vertex shader
+  // GLSL ES has no string literals, so every standalone `main` is an identifier: one
+  // inside a comment is renamed harmlessly in place, and renaming ALL of them keeps a
+  // local variable that happens to be called `main` consistent with the definition.
+  size_t add = strlen(kPost), rep = strlen(kTo) - 4;
+  char* out = (char*)malloc(n + hits * rep + add + 1);
+  if (out == NULL) return NULL;
+  size_t o = 0;
+  for (size_t i = 0; i < n; ) {
+    if (i + 4 <= n && memcmp(src + i, "main", 4) == 0 &&
+        !(i > 0 && s3d_ident_char(src[i - 1])) &&
+        !(i + 4 < n && s3d_ident_char(src[i + 4]))) {
+      memcpy(out + o, kTo, strlen(kTo));
+      o += strlen(kTo);
+      i += 4;
+    } else {
+      out[o++] = src[i++];
+    }
+  }
+  memcpy(out + o, kPost, add);
+  o += add;
+  out[o] = 0;
+  return out;
+}
+
 // glGetActiveUniform / glGetActiveAttrib type -> (kind, base type, scalars per element).
 // The base type is not cosmetic: setUniformInts hands over INT BITS in a float
 // payload, so an `int` uniform must go through glUniform*iv and a float one through
@@ -1638,6 +1698,19 @@ int s3d_native_reflect(void* ctx, const char* vs, const char* fs, asc_shader_pro
   e[0] = 0;
   char* v3 = s3d_es3_source(vs, "vertex", e, (int)sizeof e);
   if (v3 == NULL) { snprintf(out->error, sizeof out->error, "%s", e); return 0; }
+  {
+    // Orientation: the same clip-space Y negation the AGAL arm's GLSL carries (see
+    // s3d_flip_clip_y). Done BEFORE the compile below so the text that is compiled,
+    // the text reflection scans and the text getTranslatedSource reports are one and
+    // the same (s3d_native_use re-compiles this stored text verbatim).
+    char* vflip = s3d_flip_clip_y(v3);
+    free(v3);
+    if (vflip == NULL) {
+      snprintf(out->error, sizeof out->error, "native vertex shader: no main() to wrap (cannot apply the clip-space Y flip)");
+      return 0;
+    }
+    v3 = vflip;
+  }
   char* f3 = s3d_es3_source(fs, "fragment", e, (int)sizeof e);
   if (f3 == NULL) { free(v3); snprintf(out->error, sizeof out->error, "%s", e); return 0; }
 
@@ -2585,20 +2658,19 @@ int s3d_draw(void* ctx, int numTriangles) {
   }
 
   // Culling. Stage3D's "frontAndBack" is its "do not cull" default (Starling
-  // renders with it), NOT GL's cull-everything. Front faces are CCW because the
-  // AGAL GLSL vertex stage negates clip-space Y (see the header): Stage3D's front
-  // face is CW on Metal, which does not flip.
+  // renders with it), NOT GL's cull-everything. Front faces are GL's default CCW in
+  // BOTH arms because BOTH negate clip-space Y: the AGAL GLSL vertex stage in the
+  // translator (see the header) and the native arm through s3d_flip_clip_y. Stage3D's
+  // front face is CW on Metal, which does not flip.
   //
-  // A NATIVE program gets no such help -- it writes gl_Position itself, with no Y
-  // negation -- so GL judges the SAME geometry with the opposite winding. The fix is to
-  // flip the FRONT-FACE WINDING for native draws rather than to complement the cull mode:
-  // complementing the cull mode does put the same triangles on screen, but it leaves
-  // gl_FrontFacing inverted, and that is a second, silent difference. Without either fix
-  // a FrontSide quad (shader-m30 has exactly that) is culled away -- uniforms and
-  // attributes all resolve, glError stays 0, and the screen is the clear colour; with
-  // only the cull complement the ocean's surface pass classified every fragment as the
-  // UNDERSIDE of the water (49.9% underside / 0.2% top side) for the same reason.
-  glFrontFace(c->nativeMode ? GL_CW : GL_CCW);
+  // A native program used to get no such help -- it writes gl_Position itself, with
+  // no Y negation -- and this line was `nativeMode ? GL_CW : GL_CCW` to compensate.
+  // That fixed the winding only: the image was still upside down (measured on
+  // nyc-m36's web build) and gl_FrontFacing/gl_FragCoord.y still disagreed with the
+  // other arms. With the negation injected into the native vertex source the winding
+  // is already the AGAL arm's, so one setting serves both; GL_CW here would now cull
+  // every face the author calls front-facing.
+  glFrontFace(GL_CCW);
   {
     const char* cull = c->cullMode;
     if (cull != NULL && !strcmp(cull, "back")) {

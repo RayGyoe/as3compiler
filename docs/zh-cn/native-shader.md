@@ -558,11 +558,13 @@ wasm 不链 `glslang`/`SPIRV-Cross`、native 在有档案时仍编 shim。
    整片海洋渲染成**黑色且 `glError == 0`**。同一处还有第二个上限：绑定循环遍历的是 `S3D_MAX_TEX`（8，
    AGAL 的纹理寄存器上限），而原生程序的采样器上限是 16，`ocean-m32` 的水面程序声明 10 个 —— 超出的
    slot 每次都被静默跳过，读到的位移图是「常数」（画面是平静水面、读回极差 0/255）。
-3. **正面朝向（front face）要翻转，而不是补全剔除模式**。AGAL 的 GLSL 顶点级会把裁剪空间 Y 取反，所以
-   `GL_CCW` 恰好等于 Stage3D 的正面；原生程序自己写 `gl_Position`、没有那次取反，同一批三角形在 GL 眼里
-   绕序相反。**补全 cull 模式能救回 dM30 的四边形，但 `gl_FrontFacing` 仍是反的** —— ocean-m34 的水面
-   pass 于是把每个片元判成「水面下侧」（49.9% underside / 0.2% top side，自检红），改法是一行：
-   `glFrontFace(c->nativeMode ? GL_CW : GL_CCW)`。
+3. **正面朝向（front face）要翻转，而不是补全剔除模式**（阶段四百九十四 订正了根因，见 §6.21）。AGAL 的
+   GLSL 顶点级会把裁剪空间 Y 取反，所以 `GL_CCW` 恰好等于 Stage3D 的正面；原生程序自己写
+   `gl_Position`、没有那次取反，同一批三角形在 GL 眼里绕序相反。**补全 cull 模式能救回 dM30 的四边形，但
+   `gl_FrontFacing` 仍是反的** —— ocean-m34 的水面 pass 于是把每个片元判成「水面下侧」（49.9% underside /
+   0.2% top side，自检红），当时改了一行 `glFrontFace(c->nativeMode ? GL_CW : GL_CCW)`。**那行只修了
+   绕序**：原生臂缺的是同一次裁剪空间 Y 取反，画面仍是整幅上下颠倒的（nyc-m36 的 web 构建实测）。现在
+   `s3d_flip_clip_y` 把同一句取反注入原生顶点源，两臂的 `glFrontFace` 都是 `GL_CCW`（§6.21）。
 
 **验收**：五个 demo 全部在真浏览器里自检绿 —— `shader-m30`（`#version 300 es` 直通、中心像素
 `#804020`）、`shader-m31`（float32/half/MRT/depth/texelFetch/uint）、`shader-m33`（helpers/导数/混合/
@@ -806,6 +808,44 @@ Metal / WebGL2 两臂在阶段 480 已补同一个初值（§6.18）——D3D12 
 `ASC_GPU_DUMP` 帧 74 KB（只有天空与面板）；修后日志 1190 B、drop 0 条、dump 7 706 454 B，整城正常出图。
 `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` → 5/5。
 `asaot3d` 侧因此才能做 nyc-m36 的观感补齐（`apps/nyc-m36/README.md` 「观感缺口：第三批」）。
+
+### 6.21 WebGL2 原生臂的裁剪空间 Y 取反：整个 3D 层镜像（阶段四百九十四，v0.4.475 → v0.4.476）
+
+**缺陷**：`asaot3d` 的 `apps/nyc-m36` 在 web 构建里**整幅 3D 层上下颠倒**（楼从画面上沿往下长、天空在底部），
+压在它上面的 Skia 面板（控制面板、HUD 文字）却是正的。根因是**两臂的朝向约定不对称**，不是某个 demo 画错：
+本后端所有渲染目标（含 Skia 以 `kTopLeft_GrSurfaceOrigin` 借走的后台缓冲，`skia_glue.cc` 的
+`sk_gl_draw_texture`）都是**顶行在前**（AS3 / Metal / D3D12 的约定，GL 原生是底行在前），这件事完全靠
+AGAL 翻译器在顶点级补的 `gl_Position.y = -gl_Position.y`（`src/runtime.ts` 的 GLSL 分支）。原生臂编译的
+是**作者的** GLSL ES 3.00——那是写给 Metal / D3D12 的，在那边 NDC +Y 本来就是顶行——WebGL2 按源码直通，
+没有那次取反 ⇒ 落在 GL 底行在前的那一侧。夹带的两个同源偏差：`gl_FragCoord.y` 方向反了（nyc-m36 的
+屏幕空间反射/阴影按 `gl_FragCoord.xy / uResolution` 取样，会跟着错位），`gl_FrontFacing` 也需要当时
+`glFrontFace(nativeMode ? GL_CW : GL_CCW)` 那行单独兜（§6.11 第 3 条）。
+
+实测证据（修前 `temp/web-shots/nyc-m36.png`）：左楼窗玻璃贴图**上沿**那条浅蓝（`CityTextures` 把
+「天空反光」画在窗格 y0 起 30% 处）落在每个窗格的**底部**。同一份构建的 `ocean-m34` 也一直是颠倒的
+（海面场景上下对称性高，没被肉眼抓住；它的自检全是对称的数值区间）。
+
+**改法**（`vendor/stage3d_webgl.cc`）：
+
+- 新增 `s3d_flip_clip_y()`（在 `#ifdef ASC_USE_NATIVE_SHADER` 内）：把源里所有独立的 `main` 标识符改名成
+  `s3d_user_main`，末尾接 `void main() { s3d_user_main(); gl_Position.y = -gl_Position.y; }`。GLSL ES 没有
+  字符串字面量，所以「独立标识符即改名」不会伤到注释或宏；改名**全部**出现处也保证局部变量同名时仍然一致。
+  源里找不到 `main` 时返回 `NULL`，`s3d_native_reflect` 把它报成一句明确的错（拒绝，不静默）。
+- `s3d_native_reflect` 在 `s3d_es3_source(vs, "vertex", …)` 之后、编译之前调用它——`s3d_native_use` 是拿
+  `vertex_source` 原文再编译一次，所以编译的、反射扫描的、`getTranslatedSource` 报的必须是同一份文本。
+- `glFrontFace` 回到两臂统一的 `GL_CCW`：注入取反之后原生臂的绕序已经是 AGAL 臂的绕序，旧的
+  `nativeMode ? GL_CW` 现在会把作者认为的正面全剔掉。
+- **不做**应用侧补偿：同一份着色器源要在 Metal / D3D12 上保持正立。
+
+**验收**（`asaot3d`，全部用新引擎重编 31 个 web demo）：`node tools/verify-web.cjs --shots` → **31/31 PASS**。
+nyc-m36 街面正立（楼向上、路面在下、行道树向上）；ocean-m34 恢复正立（天空在上、地平线与落日倒影在下），
+自检仍全绿（`water tag: 46.7% top side, 1.7% underside`，全部 PASS）；shader-m30 的朝向敏感断言
+（`the gradient follows vUV (right is brighter)`、中心 `#804020`）仍 PASS；shader-m33 的
+`256x1024 atlas keeps both axes` 仍 PASS（`gl_FragCoord.y` 与纹素行号都按 GL 窗口坐标，与取反无关）。
+钉子：`test/unit/native-shader.ts` 新组 `native-shader/webgl-orientation`（取反助手存在且在闸门内、包装器
+文本就是那句取反、`s3d_native_reflect` 在编译顶点着色器之前调用它、`glFrontFace` 是 `GL_CCW` 且不再
+按 `nativeMode` 分支、`src/runtime.ts` 的 AGAL 那句仍在；并带三条自检负例）。
+`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` → 6/6。
 
 ---
 

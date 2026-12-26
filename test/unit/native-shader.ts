@@ -512,3 +512,110 @@ export function checkNativeShaderWebglGate(): string[] {
 }
 
 registerGroup('native-shader/webgl-gate', checkNativeShaderWebglGate);
+
+// WebGL2 orientation: the native arm must carry the SAME clip-space Y negation the
+// AGAL arm's GLSL does.
+//
+// GL stores a render-target row 0 at the bottom while AS3 (and Metal, and D3D12) put
+// it at the TOP, so every render target on this backend is laid out top-down only
+// because the vertex stage negates clip-space Y: the AGAL translator emits that line
+// (src/runtime.ts), and the back buffer Skia borrows as kTopLeft_GrSurfaceOrigin
+// (skia_glue.cc's sk_gl_draw_texture) depends on it.
+//
+// The native arm compiles the AUTHOR's GLSL ES 3.00 as written, written for the
+// Metal/D3D12 arms where NDC +Y already is the top row. Without the injection the
+// whole 3D layer renders mirrored on the web build -- measured on apps/nyc-m36 (the
+// window texture's top band landed at the bottom of every pane while the Skia panel
+// over it stayed upright), and gl_FragCoord.y ran the other way. An earlier attempt
+// compensated with glFrontFace(GL_CW) for native draws; that fixed the winding and
+// gl_FrontFacing only, never the orientation.
+function webglOrientationIssues(web: string, runtime: string, guards: Map<string, string[]>): string[] {
+  const bad: string[] = [];
+  // 1. The AGAL arm's line is the reference. If it ever moves, the native injector has
+  //    to be re-derived, or the two arms disagree about which way is up.
+  if (!runtime.includes('gl_Position.y = -gl_Position.y;')) {
+    bad.push('src/runtime.ts: the AGAL GLSL vertex stage no longer negates clip-space Y -- the native arm mirrors that line, so the two must change together');
+  }
+  // 2. The injector exists, inside the feature guard, and appends a wrapper that calls
+  //    the renamed author entry point and then negates.
+  if (!/static char\*\s+s3d_flip_clip_y\s*\(/.test(web)) {
+    bad.push('stage3d_webgl.cc: s3d_flip_clip_y() is missing -- the native vertex source would compile as written and render upside down on WebGL2');
+  }
+  if (!web.includes('void main() { s3d_user_main(); gl_Position.y = -gl_Position.y; }')) {
+    bad.push('stage3d_webgl.cc: the injected wrapper is missing or no longer negates gl_Position.y');
+  }
+  if (/void main\(\)\s*\{\s*main\(\)\s*;/.test(web)) {
+    bad.push('stage3d_webgl.cc: the injected wrapper calls main() again instead of the renamed body');
+  }
+  const g = guards.get('s3d_flip_clip_y');
+  if (g !== undefined && !g.includes('ASC_USE_NATIVE_SHADER')) {
+    bad.push('stage3d_webgl.cc: s3d_flip_clip_y() must stay inside #ifdef ASC_USE_NATIVE_SHADER (it is only called from the channel)');
+  }
+  // 3. It is wired into the reflect step, before the vertex shader is compiled -- that
+  //    text is what s3d_native_use re-compiles verbatim and what getTranslatedSource
+  //    reports, so the flip cannot live anywhere downstream.
+  const refAt = web.indexOf('int s3d_native_reflect(');
+  const useAt = web.indexOf('int s3d_native_use(');
+  if (refAt < 0) {
+    bad.push('stage3d_webgl.cc: s3d_native_reflect() not found');
+  } else {
+    const body = web.slice(refAt, useAt > refAt ? useAt : web.length);
+    const callAt = body.indexOf('s3d_flip_clip_y(v3)');
+    const compileAt = body.indexOf('s3d_compile_stage(GL_VERTEX_SHADER');
+    if (callAt < 0) bad.push('stage3d_webgl.cc: s3d_native_reflect() never calls s3d_flip_clip_y(-- the flip is defined but never applied)');
+    else if (compileAt >= 0 && callAt > compileAt) bad.push('stage3d_webgl.cc: s3d_flip_clip_y() must run before the vertex shader is compiled');
+  }
+  // 4. Front faces are GL's default CCW for BOTH arms now: the flipped native winding
+  //    is the AGAL arm's, and the old per-arm special case would cull the wrong side.
+  if (!web.includes('glFrontFace(GL_CCW);')) {
+    bad.push('stage3d_webgl.cc: glFrontFace(GL_CCW) is missing -- both arms negate clip-space Y, so both want CCW front faces');
+  }
+  if (/glFrontFace\s*\(\s*c->nativeMode/.test(web)) {
+    bad.push('stage3d_webgl.cc: glFrontFace is conditional on nativeMode again -- with the Y flip injected into the native vertex source the winding already matches the AGAL arm');
+  }
+  return bad;
+}
+
+export function checkNativeShaderWebglOrientation(): string[] {
+  const bad: string[] = [];
+  const web = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const { defs } = scanGateUses(web);
+  for (const m of webglOrientationIssues(web, runtime, defs)) bad.push(m);
+
+  // Self-test: the pin must be able to fail, and a source that satisfies it must pass.
+  const goodWeb = [
+    '#ifdef ASC_USE_NATIVE_SHADER',
+    'static char* s3d_flip_clip_y(const char* src) {',
+    '  static const char kPost[] = "\\nvoid main() { s3d_user_main(); gl_Position.y = -gl_Position.y; }\\n";',
+    '  return 0;',
+    '}',
+    'int s3d_native_reflect(void* ctx, const char* vs) {',
+    '  char* v3 = s3d_flip_clip_y(v3);',
+    '  s3d_compile_stage(GL_VERTEX_SHADER, v3);',
+    '}',
+    'int s3d_native_use(void* ctx) { return s3d_compile(ctx, 0, 0, 0, 0, 0); }',
+    'void s3d_draw(void* ctx) { glFrontFace(GL_CCW); }',
+    '#endif',
+  ].join('\n');
+  const goodRuntime = 'gl_Position.y = -gl_Position.y;';
+  const goodGuards = scanGateUses(goodWeb).defs;
+  if (webglOrientationIssues(goodWeb, goodRuntime, goodGuards).length !== 0) {
+    bad.push('webgl-orientation self-test: a source that carries the flip must pass the pin');
+  }
+  const noCall = goodWeb.replace('  char* v3 = s3d_flip_clip_y(v3);\n', '');
+  if (webglOrientationIssues(noCall, goodRuntime, scanGateUses(noCall).defs).length === 0) {
+    bad.push('webgl-orientation self-test: removing the s3d_flip_clip_y() call from s3d_native_reflect must be reported');
+  }
+  const cw = goodWeb.replace('glFrontFace(GL_CCW);', 'glFrontFace(c->nativeMode ? GL_CW : GL_CCW);');
+  if (webglOrientationIssues(cw, goodRuntime, scanGateUses(cw).defs).length === 0) {
+    bad.push('webgl-orientation self-test: the old nativeMode ? GL_CW : GL_CCW special case must be reported');
+  }
+  const noAgal = webglOrientationIssues(goodWeb, '', goodGuards);
+  if (!noAgal.some((m) => m.startsWith('src/runtime.ts'))) {
+    bad.push('webgl-orientation self-test: losing the AGAL arm line must be reported');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/webgl-orientation', checkNativeShaderWebglOrientation);
