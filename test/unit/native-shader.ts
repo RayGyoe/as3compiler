@@ -343,7 +343,9 @@ registerGroup('native-shader/uniform-blocks', checkNativeShaderUniformBlocks);
 //     setRenderTargets/setBackBuffer must still start from nativeNColor == 1. A
 //     zero-initialised field made the gate drop EVERY draw of a 1-output program --
 //     a black frame with no other symptom (measured in apps/shader-m30 on Metal and
-//     WebGL2, and in neither of them on D3D12, whose back-buffer branch sets 1);
+//     WebGL2, and later in apps/nyc-m36 on D3D12 too: its back-buffer branch lives
+//     in s3d_native_set_targets, which a program that never calls it never runs, so
+//     stage 493 added the same init to stage3d_d3d.cc's s3d_create);
 //   * "binding more targets than the program writes keeps their contents" has to mean
 //     the same thing on every backend, which needs a new texture to start from a
 //     defined value: Metal leaves it UNDEFINED while D3D12 zero-initialises a
@@ -352,8 +354,11 @@ export function checkNativeShaderTargetInit(): string[] {
   const bad: string[] = [];
   const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
   const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
 
-  for (const [name, src] of [['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl]] as const) {
+  for (const [name, src] of [
+    ['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl], ['stage3d_d3d.cc', d3d],
+  ] as const) {
     const create = src.slice(src.indexOf('void* s3d_create('));
     const createBody = create.slice(0, create.indexOf('\n}\n'));
     if (!/c->nativeNColor = 1;/.test(createBody)) {

@@ -25747,3 +25747,46 @@ stage 停在旧帧」在无头下同样成立；这类钉子必须**验牙齿**�
 `examples/lottie-window/` 下的 `lottie-window.build.json` 是生成物、不入库；探针 `temp/lottie-probe/` 不入库。本轮追加实测另发现两处**平台口径**问题（均**未修**，详见 `lottie.md` §6.9）：① 标点键（`[` / `]` 等 11 个）平台侧只给 `charCode`、`keyCode` 为 0，而 `src/symbols.ts` 已按 AIR 全表声明 `Keyboard.LEFTBRACKET = 219` 等常量 ⇒ demo 改用 `↑` / `↓` 而不用 `[` / `]`；补映射前需 `adl` 复核。② 描述符 480×360 含边框、客户区 464×321，而 `stage.stageWidth/Height` 仍报 480×360 ⇒ 内容等比缩放后左上对齐、右侧余约 36 px 纯白（CPU / GPU 两端一致，非 GPU 回归）。两条已登记进 `### 遗留待开发` 主表（93 → 95 行，均 `未开始`）。
 
 **状态**：本地改动已完成；**提交与推送需另行批准**。
+
+
+### 阶段四百九十二：D3D12 采样器表 8 → 16（asaot3d M38 岸线波浪的水面 pass，v0.4.473 → v0.4.474）✅ 已完成
+
+**为什么**：asaot3d 的 M38（海洋岸线波浪）给 `ocean-m34` 的水面程序加了第 10 个片元采样器（岸线行程时间图），
+在 Windows / D3D12 上打出的日志是 `native sampler stage 1 unit 8 is outside this seam's range (stage 0..1,
+unit 0..7); not applied` + `native texture stage 1 slot 8 ... not bound` + `CreateGraphicsPipelineState
+failed: 0x80070057` —— 水面 pass 整笔丢。根因不在 demo：D3D12 臂的 `S3D_MAX_TEX` 仍是 AGAL 的 8 个纹理寄存器，
+而 Metal 臂一直是 16（`stage3d_glue.mm`）；M34 的水面程序早就声明 10 个采样器，即 **M34 的反射（t8）在
+Windows 上从未真正绑上过**，只是当时没人把日志读全。
+
+**做了什么**：`vendor/stage3d_d3d.cc` 的 `S3D_MAX_TEX 8 → 16`。采样器堆是硬上限（`D3D12_MAX_SHADER_VISIBLE_
+SAMPLER_HEAP_SIZE` = 2048 描述符），每块状态块 `2 * S3D_MAX_TEX` 个描述符，故 `S3D_MAX_SMPLCFG 128 → 64`
+（`64 * 2 * 16 = 2048`）并加 `static_assert(S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX <= 2048)` 钉住；`S3D_DESCS_PER_FRAME`
+由宏推导随之 8192 → 16384。钉子：`test/unit/stage3d.ts` 新增「D3D12 gives the native channel 16 texture units
+within the sampler-heap budget」（同时断言 Metal 也是 16）。文档：`docs/zh-cn/native-shader.md` §6.14 表与新增 §6.19、
+`docs/en/native-shader.md` §6.19 与上限表、`docs/{zh-cn,en}/display3d.md` 描述符堆两行（原写 `512*8` 与
+`S3D_MAX_SMPLCFG 256`，都是旧值）。
+
+**验收**：`node --test --test-name-pattern='stage3d/' test/unit/stage3d.ts` → 29/29（含新钉）；`asaot3d` 的
+`ocean-m34` 重编（D3D12）后日志无 `outside this seam's range` / `CreateGraphicsPipelineState failed`，自检
+全 PASS（含新增的岸线波浪 A/B）；web 臂 `build-web.cjs --only ocean-m34` + `verify-web.cjs --only ocean-m34
+--shots` PASS。**状态**：本地改动已完成；**提交与推送需另行批准**。
+
+
+### 阶段四百九十三：D3D12 原生通道 `nativeNColor` 初值（`asaot3d` nyc-m36 整城缺失，v0.4.474 → v0.4.475）✅ 已完成
+
+**为什么**：`asaot3d` 做 nyc-m36 的观感补齐时发现 15:30 街面在 Windows / D3D12 上**只有天空**：20 s 日志 5 010 001 B、
+47 749 条 `stage3d_d3d: native program writes 1 colour attachments but the target set binds 0; the draw is dropped`，
+`ASC_GPU_DUMP` 帧 74 KB。根因在 `vendor/stage3d_d3d.cc`：`s3d_create` 让 `nativeNColor` 停在 `calloc` 的 0，
+而写 1 的那个分支在 `s3d_native_set_targets` 里——只在应用**调过** `setRenderToTargets`/`setRenderTargets` 后才跑。
+nyc-m36 走 `AGALRenderer.setRenderToBackBuffer` 直画、从不调它 ⇒ 闸门 `nativeProgNColor > nativeNColor` 把每一笔
+1 输出 draw 丢掉（HUD 仍然 `calls 0 tris 0` / 22 fps，看不出异常）。Metal / WebGL2 在阶段 480 已补同一初值，
+D3D12 当时被「后台缓冲分支已在写 1」误判为覆盖。
+
+**做了什么**：`s3d_create` 在 `colorMask*` 之后加 `c->nativeNColor = 1;`（含注释）；`test/unit/native-shader.ts`
+的 `native-shader/target-init` 检查表从两臂扩到三臂（`stage3d_glue.mm` / `stage3d_webgl.cc` / `stage3d_d3d.cc`）。
+文档：`docs/zh-cn/native-shader.md` 新增 §6.20、`docs/en/native-shader.md` 新增 §6.20。闸门方向不动（绑得多合法，
+写得多才丢）。
+
+**验收**：`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` → 5/5；`nyc-m36` 重编后日志
+1190 B、drop 0 条、dump 7 706 454 B、整城正常（`asaot3d` 侧观感补齐的记录在 `apps/nyc-m36/README.md`）。
+**状态**：本地改动已完成；**提交与推送需另行批准**。

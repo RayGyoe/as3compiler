@@ -1027,9 +1027,11 @@ Metal 的 `MTLCommandBuffer` 天然是「提交即对象化」，D3D12 那边一
 - **延迟释放队列**（`S3DRelease rel[4096]`，每条带一个 fence 值；`s3d_defer_release` 按
   `fence->GetCompletedValue()` 排空）——D3D12 没有"命令缓冲释放时自动降引用"这回事，任何换掉的
   资源都必须等其最后一帧真的跑完再 `Release()`。
-- **描述符堆**：CBV_SRV_UAV 按帧槽一个大 arena（`S3D_DESCS_PER_FRAME = 512*8`）、RTV（64）、DSV（16）。
+- **描述符堆**：CBV_SRV_UAV 按帧槽一个大 arena（`S3D_DESCS_PER_FRAME = S3D_DRAWS_PER_FRAME * S3D_MAX_TEX * 2`
+  = 16384，`S3D_MAX_TEX` 16）、RTV（64）、DSV（16）。
   **采样器堆另算**：一开始想做"每帧一个采样器 arena"，但 D3D12 的采样器堆**上限 2048 个描述符**
-  （`12288` 直接 `E_INVALIDARG`）；改为**按采样器状态向量缓存不可变块**（`S3D_MAX_SMPLCFG 256` × `S3D_MAX_TEX`），
+  （`12288` 直接 `E_INVALIDARG`）；改为**按采样器状态向量缓存不可变块**（`S3D_MAX_SMPLCFG 64` × `2 * S3D_MAX_TEX`
+  = `64 × 32 = 2048`，`static_assert` 钉住；阶段四百九十二把 `S3D_MAX_TEX` 从 8 拉到 16 时缓存数从 128 减半），
   同一组 STATE 重复命中，故实际占用是个位数块。
 
 ### 10.2 PSO 缓存：键是**整个绘制状态**

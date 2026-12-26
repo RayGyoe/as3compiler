@@ -2113,6 +2113,16 @@ function checkStage3dVertexTexture(): string[] {
     && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SRV_FS, c->lastNativeSrv\[1\]\);/.test(d3d)
     && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SMP_VS, c->lastNativeSmp\[0\]\);/.test(d3d)
     && /SetGraphicsRootDescriptorTable\(S3D_ROOT_SMP_FS, c->lastNativeSmp\[1\]\);/.test(d3d));
+  // M38 (asaot3d): the D3D12 seam was still on AGAL’s eight texture registers while
+  // Metal has always had 16, so ocean-m34’s water program (10 samplers) could not bind
+  // its reflection (t8) or its shore map (t9): s3d_native_bind_texture refused, and
+  // CreateGraphicsPipelineState then failed, so the pass drew nothing. The table is 16
+  // now and the sampler heap keeps its 2048-descriptor budget by halving the state cache.
+  check('D3D12 gives the native channel 16 texture units within the sampler-heap budget',
+    /#define S3D_MAX_TEX 16/.test(d3d)
+    && /#define S3D_MAX_SMPLCFG 64/.test(d3d)
+    && /static_assert\(S3D_MAX_SMPLCFG \* 2 \* S3D_MAX_TEX <= 2048/.test(d3d)
+    && /#define S3D_MAX_TEX 16/.test(metal));
   // 阶段四百七十九：非 BGRA8 的 mip 链。读回与上传的 stride 按 bpp 参数化（此前两处都
   // 硬编码 4 字节/像素，半浮点会按一半步长读写），filter 走浮点；BGRA8 的整数路径原样
   // 保留，因为现有示例量的就是它的截断舍入。

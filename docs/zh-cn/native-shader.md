@@ -697,7 +697,7 @@ kind/字节数、未知名字、短载荷、无后端四种表现）。D3D12 的
 |---|---|---|---|
 | 松散 uniform | 32 | 256 字节（64 字） | `S3D_MAX_NATIVE_UNIFORM` / `S3D_MAX_NATIVE_PAYLOAD`；`setUniformFloats/Ints` 上限同步为 64 |
 | uniform block | 8 | block 自身的字节数 | 见 §6.13；D3D12 落在 b8..b15（`S3D_MAX_BLOCKS 8`/stage） |
-| 采样器 | Metal 16 / WebGL2 16（两 stage **共享** 16 个 GL unit） | — | WebGL2 按 stage 首尾相接铺开，超 16 报一次 |
+| 采样器 | Metal 16 / D3D12 16 / WebGL2 16（两 stage **共享** 16 个 GL unit） | — | WebGL2 按 stage 首尾相接铺开，超 16 报一次；D3D12 每 stage 一张 16 项的表，采样器堆 `64 × 2 × 16 = 2048` 描述符（阶段四百九十二把它从 8 拉到 16，见 §6.19） |
 
 Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23`）：顶点松散 uniform 只允许
 0..22，片元 0..30；越界**报错**（`s3d_native_uniform` 返回 0，AS3 层抛异常）——早期版本「slot > 15
@@ -760,6 +760,54 @@ Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23
 **实测**：`examples/s3d-native-mrt.as` 在 Metal 上 6 项全过（修复前第 4 项 FAIL，第 5/6 项本来就 PASS）；`apps/shader-m30` 在 Metal 与 WebGL2 均恢复；全量回归 773 项 / 771 通过，剩余 2 项为既有红（`platform/WindowSystemLimitsAndGestures`、`stage3d/d3d-glue`）。钉子在 `test/unit/native-shader.ts` 的 `native-shader/target-init`。
 
 **仍待**：WebGL2 臂的其余两项既有失败不在本次范围 —— `ocean-m34` 首帧 `memory access out of bounds`（早于 477），以及 `nyc-m36` 的资产 `ioError`（`tools/build-web.cjs` 的静态裁剪漏文件）。
+
+### 6.19 D3D12 采样器表 8 → 16：M38 的 FFT 海洋水面 pass（阶段四百九十二，v0.4.473 → v0.4.474）
+
+**缺陷**：D3D12 臂的 `S3D_MAX_TEX` 仍是 AGAL 的 8 个纹理寄存器，而 Metal 臂一直是 16。`ocean-m34` 的水面程序
+声明 **10 个片元采样器**（位移图 3 + 斜率图 4 + 不透明 + 反射 + 岸线图），于是 `t8`（反射）与 `t9`（岸线图）
+在 `s3d_native_bind_texture` 被拒（日志 `native sampler stage 1 unit 8 is outside this seam's range
+(stage 0..1, unit 0..7); not applied` 与 `native texture stage 1 slot 8 ... not bound`），随后
+`CreateGraphicsPipelineState` 以 `0x80070057`（E_INVALIDARG）失败，**水面 pass 整笔丢弃** —— 而同一份
+`ocean-m34` 在 Metal 上一直正常，所以这个缺口只在 Windows 上露出来。
+
+**改法**：`S3D_MAX_TEX 8 → 16`。采样器堆是 D3D12 的硬上限（`D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE`
+= 2048 个描述符，堆建大了直接 E_INVALIDARG）；每块不可变状态块是 `2 * S3D_MAX_TEX` 个描述符（0..15 是
+AGAL 臂的共享表 + 原生顶点 stage，16..31 是原生片元 stage），所以 distinct-state 缓存 `S3D_MAX_SMPLCFG`
+从 128 降到 **64**（`64 * 2 * 16 = 2048`），并加 `static_assert(S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX <= 2048)`
+钉住预算。预算不变、缓存的状态向量数减半；状态向量是整张 per-unit filter/wrap/mip 表，一个帧只产生个位数个，
+64 仍有余量。`S3D_DESCS_PER_FRAME` 由宏推导（`S3D_DRAWS_PER_FRAME * S3D_MAX_TEX * 2`），随之 8192 → 16384。
+钉子：`test/unit/stage3d.ts` 的「D3D12 gives the native channel 16 texture units within the sampler-heap
+budget」（同时断言 Metal 臂也是 16）。
+
+**实测**（Windows x64 / D3D12）`ocean-m34`：修前日志 `native sampler stage 1 unit 8 ... not applied` +
+`CreateGraphicsPipelineState failed: 0x80070057`，水面整笔缺失；修后 pipeline-fail 行 0，全部自检 PASS。
+WebGL2 臂不受影响（本来就是 16 unit），`node tools/verify-web.cjs --only ocean-m34 --shots` 仍 PASS。
+
+### 6.20 D3D12 的 `nativeNColor` 初值：直画后台缓冲的原生程序整帧被丢（阶段四百九十三，v0.4.474 → v0.4.475）
+
+**缺陷**：`s3d_create` 让 `nativeNColor` 停在 `calloc` 的 0。`s3d_draw` 的闸门是
+`nativeProgNColor > nativeNColor`（「程序写的颜色附件比当前绑定的多 ⇒ 丢笔」），所以凡是**输出 1 个
+颜色附件、直接画后台缓冲**的原生程序，每一笔都被丢：
+`stage3d_d3d: native program writes 1 colour attachments but the target set binds 0; the draw is dropped`。
+`s3d_native_set_targets` 里确实有「绑到后台缓冲就把 `nativeNColor` 写 1」的分支，但它只在应用**调过**
+`setRenderToTargets` / `setRenderTargets` 之后才成立；走 `AGALRenderer.setRenderToBackBuffer` 直画的
+应用（`asaot3d` 的 `apps/nyc-m36`）从不调它，字段始终是 0 ⇒ **整城缺失，帧里只剩清屏色**。HUD 照旧显示
+`calls 0 tris 0` 与 22 fps，看不出半点异常，所以从阶段 477 起这个 demo 在 Windows 上其实一直只有天空。
+Metal / WebGL2 两臂在阶段 480 已补同一个初值（§6.18）——D3D12 当时被「后台缓冲分支已经在写 1」兜住了，
+而那只对**调用过 target 设置**的程序成立。
+
+**改法**：`vendor/stage3d_d3d.cc` 的 `s3d_create` 在 `colorMask*` 之后加 `c->nativeNColor = 1;`
+（后台缓冲本身就是原生通道的一个颜色附件）。闸门方向不动——绑得比写得多合法（见 §6.15），写得比绑得多才丢。
+钉子：`test/unit/native-shader.ts` 的 `native-shader/target-init` 检查表从 Metal / WebGL2 两臂扩到三臂
+（`stage3d_glue.mm`、`stage3d_webgl.cc`、`stage3d_d3d.cc`，各自在 `s3d_create` 函数体里找
+`c->nativeNColor = 1;`）。
+
+**实测**（Windows x64 / D3D12）`apps/nyc-m36` 街面 15:30：修前 20 s 日志 5 010 001 B（47749 条 drop）、
+`ASC_GPU_DUMP` 帧 74 KB（只有天空与面板）；修后日志 1190 B、drop 0 条、dump 7 706 454 B，整城正常出图。
+`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` → 5/5。
+`asaot3d` 侧因此才能做 nyc-m36 的观感补齐（`apps/nyc-m36/README.md` 「观感缺口：第三批」）。
+
+---
 
 ## 7. AS 侧（asaot3d）要动的清单
 

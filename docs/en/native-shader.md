@@ -542,7 +542,7 @@ language — translating it to MSL and then running it in a browser is a trip ar
 | Linked tool libs | links `vendor/glslang`, `vendor/SPIRV-Cross` (host archives) | **not linked** (`shader_compiler.cc` is not built; there is no SPIRV-Cross in wasm) |
 | Reflection source | SPIRV-Cross's `spvc_*` resource list | **the driver**: `glGetActiveUniform` / `glGetActiveAttrib` on the linked program |
 | Slot semantics | `spvc_compiler_msl_get_automatic_resource_binding`: `[[buffer(N)]]` / `[[texture(N)]]` | the same semantics: **numbered from 0 per (kind, stage)** (see below) |
-| Limits | the host's own staging table: **32 loose-uniform slots x 256 bytes per stage**, 8 blocks per stage, 16 samplers on Metal. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity -- see the zh 6.14 | 16 texture units (both stages **share** one global unit namespace) |
+| Limits | the host's own staging table: **32 loose-uniform slots x 256 bytes per stage**, 8 blocks per stage, 16 samplers per stage on Metal and D3D12. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity -- see the zh 6.14 | 16 texture units (both stages **share** one global unit namespace) |
 
 `test/unit/native-shader.ts` pins this contract in four assertions: wasm accepts the feature, wasm does not
 build `shader_compiler.cc`, wasm does not link `glslang`/`SPIRV-Cross`, and native still builds the shim when
@@ -727,6 +727,58 @@ Stages 477-479 were done on Windows, so both arms were left at "source level plu
 **Measured**: `examples/s3d-native-mrt.as` passes all 6 cases on Metal (case 4 failed before the fix; 5 and 6 already passed); `apps/shader-m30` is restored on Metal and WebGL2; the full regression is 773 tests / 771 passing, the remaining 2 being pre-existing reds (`platform/WindowSystemLimitsAndGestures`, `stage3d/d3d-glue`). Pinned by `native-shader/target-init` in `test/unit/native-shader.ts`.
 
 **Still open**: the two remaining WebGL2 failures are outside this round -- `ocean-m34`'s first-frame `memory access out of bounds` (predates stage 477) and `nyc-m36`'s asset `ioError` (`tools/build-web.cjs`'s static pruning misses a file).
+
+### 6.19 D3D12 sampler table 8 -> 16: M38's FFT ocean surface pass (stage 492, v0.4.473 -> v0.4.474)
+
+**Defect**: the D3D12 arm's `S3D_MAX_TEX` was still AGAL's eight texture registers while the Metal arm has
+always had 16. `ocean-m34`'s surface program declares **10 fragment samplers** (displacement x3, slopes x4,
+opaque, reflection, shore map), so `t8` (reflection) and `t9` (shore map) were refused by
+`s3d_native_bind_texture` (log: `native sampler stage 1 unit 8 is outside this seam's range (stage 0..1,
+unit 0..7); not applied`, `native texture stage 1 slot 8 ... not bound`) and `CreateGraphicsPipelineState`
+then failed with `0x80070057` (E_INVALIDARG), dropping the whole surface pass -- while the same
+`ocean-m34` ran fine on Metal, which is why the gap only showed on Windows.
+
+**Fix**: `S3D_MAX_TEX 8 -> 16`. The sampler heap is a hard D3D12 ceiling
+(`D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE` = 2048 descriptors; a bigger heap fails with E_INVALIDARG).
+Each immutable state block holds `2 * S3D_MAX_TEX` descriptors (0..15 the AGAL arm's shared table plus the
+native vertex stage, 16..31 the native fragment stage), so the distinct-state cache `S3D_MAX_SMPLCFG` drops
+from 128 to **64** (`64 * 2 * 16 = 2048`), pinned by
+`static_assert(S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX <= 2048)`. The budget is unchanged and the number of cached
+state vectors halves; a state vector is the whole per-unit filter/wrap/mip table and a frame produces only a
+handful, so 64 is ample. `S3D_DESCS_PER_FRAME` is derived from the macro (`S3D_DRAWS_PER_FRAME *
+S3D_MAX_TEX * 2`), so it moved from 8192 to 16384. Pin: `test/unit/stage3d.ts`, "D3D12 gives the native
+channel 16 texture units within the sampler-heap budget" (also asserts Metal is 16).
+
+**Measured** (Windows x64 / D3D12) `ocean-m34`: before the fix the log carried `native sampler stage 1
+unit 8 ... not applied` + `CreateGraphicsPipelineState failed: 0x80070057` and the surface was missing; after
+the fix the pipeline-fail count is 0 and every self-check passes. The WebGL2 arm is unaffected (it always
+had 16 units); `node tools/verify-web.cjs --only ocean-m34 --shots` still passes.
+
+### 6.20 D3D12's `nativeNColor` initial value: native programs that draw straight to the back buffer lose the whole frame (stage 493, v0.4.474 -> v0.4.475)
+
+**Defect**: `s3d_create` left `nativeNColor` at calloc's 0. The gate in `s3d_draw` is
+`nativeProgNColor > nativeNColor` ("the program writes more colour attachments than are bound -> drop the draw"),
+so every native program that writes **one** colour attachment and draws straight to the back buffer had every draw
+dropped: `stage3d_d3d: native program writes 1 colour attachments but the target set binds 0; the draw is dropped`.
+`s3d_native_set_targets` does have a branch that writes `nativeNColor = 1` when targeting the back buffer, but it
+only runs once the app has called `setRenderToTargets` / `setRenderTargets`; an app that renders through
+`AGALRenderer.setRenderToBackBuffer` (`asaot3d`'s `apps/nyc-m36`) never does, the field stays 0, and the **whole
+city is missing -- the frame keeps only its clear colour**. The HUD still read `calls 0 tris 0` at 22 fps, so since
+stage 477 this demo had been showing sky only on Windows. Metal and WebGL2 got the same init in stage 480 (§6.18);
+D3D12 was assumed to be covered by the back-buffer branch, which only holds for programs that do set targets.
+
+**Fix**: `vendor/stage3d_d3d.cc`'s `s3d_create` now sets `c->nativeNColor = 1;` after `colorMask*` (the back
+buffer IS one colour attachment of the native channel). The gate's direction is unchanged -- binding more targets
+than are written is legal (§6.15), writing more than are bound is not. Pin: `test/unit/native-shader.ts`'s
+`native-shader/target-init` table now covers three arms (`stage3d_glue.mm`, `stage3d_webgl.cc`,
+`stage3d_d3d.cc`, each checked inside its `s3d_create` body for `c->nativeNColor = 1;`).
+
+**Measured** (Windows x64 / D3D12) `apps/nyc-m36` street view 15:30: before the fix the 20 s log was 5 010 001 B
+(47 749 drop lines) and the `ASC_GPU_DUMP` frame 74 KB (sky and panel only); after it, log 1190 B, 0 drops, dump
+7 706 454 B, the city draws. `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` -> 5/5.
+This is what unblocked the appearance pass recorded in `asaot3d/apps/nyc-m36/README.md`.
+
+---
 
 ## 7. AS side (asaot3d) work list
 

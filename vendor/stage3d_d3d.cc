@@ -74,7 +74,14 @@ extern "C" {
 // stage3d_glue.mm's; the stream/texture counts are Stage3D's own 8.
 #define S3D_MAX_CTX 4
 #define S3D_MAX_STREAMS 8
-#define S3D_MAX_TEX 8
+// M38 (asaot3d): the FFT ocean's surface program declares 10 fragment samplers
+// (displacement x3, slopes x4, opaque, reflection, shore map). 8 was already one
+// short for M34's water pass: its reflection sat at t8, s3d_native_bind_texture
+// refused the bind and CreateGraphicsPipelineState then failed outright, so the
+// pass drew nothing. Metal has always used 16 units (stage3d_glue.mm
+// S3D_MAX_TEX = 16); the D3D12 seam now matches it (see S3D_MAX_SMPLCFG for the
+// sampler-heap budget that follows from the larger table).
+#define S3D_MAX_TEX 16
 #define S3D_MAX_VIDEO 8   // G-B：同时 attach 的 VideoTexture 流数（桥接条目）
 // Command allocators cannot be reset while a command list using them is in
 // flight, so the frame is triple-buffered: the batch opened for frame N reuses the
@@ -97,13 +104,20 @@ extern "C" {
 #define S3D_MAX_PSOVAR 16
 #define S3D_MAX_RTV 64
 #define S3D_MAX_DSV 16
-// Sampler descriptor blocks: ONE immutable 16-descriptor block per distinct state
-// vector -- descriptors 0..7 are the AGAL arm's shared table (and the native
-// vertex stage), 8..15 are the native fragment stage. 128 x 16 = 2048 is exactly
-// D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, the hard ceiling a D3D12 sampler
-// heap may not exceed (a 12288-descriptor heap is E_INVALIDARG, not a warning),
-// which is why the distinct-state cache halves rather than the block doubling.
-#define S3D_MAX_SMPLCFG 128
+// Sampler descriptor blocks: ONE immutable 2*S3D_MAX_TEX-descriptor block per
+// distinct state vector -- descriptors 0..15 are the AGAL arm's shared table
+// (and the native vertex stage), 16..31 are the native fragment stage. 64 x 32
+// = 2048 is exactly D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, the hard
+// ceiling a D3D12 sampler heap may not exceed (a 12288-descriptor heap is
+// E_INVALIDARG, not a warning), which is why the distinct-state cache halves
+// rather than the block doubling. It was 128 x 16 with the old 8-unit table: the
+// budget did not grow, so the number of cached state vectors halved. A vector is
+// the whole per-unit filter/wrap/mip table at the moment of a draw, and sampler
+// state is sticky per (stage, unit), so a frame produces a handful of vectors,
+// not one per material; 64 of them is still ample.
+#define S3D_MAX_SMPLCFG 64
+// The two must fit one D3D12 sampler heap exactly (see the comment above).
+static_assert(S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX <= 2048, "sampler heap exceeds D3D12 limit");
 // Root parameters of the native channel's per-stage tables, appended after the
 // four the AGAL/loose-uniform path uses and the 2xS3D_MAX_BLOCKS block CBVs.
 // Root parameters 2/3 are the SRV tables, one per stage; the sampler tables follow
@@ -1761,6 +1775,19 @@ void* s3d_create(int width, int height) {
   c->colorMaskG = 1;
   c->colorMaskB = 1;
   c->colorMaskA = 1;
+  // The back buffer IS one colour attachment of the native channel.
+  // s3d_native_set_targets writes this field, but that only runs when the app
+  // actually calls it: a native program that draws straight to the back buffer
+  // (the AGALRenderer setRenderToBackBuffer path, which is what nyc-m36 does) never
+  // touches it and leaves calloc's 0. The draw gate in s3d_draw
+  // (nativeProgNColor > nativeNColor) then drops EVERY draw of a 1-output
+  // program -- the frame keeps only its clear colour, with one stderr line per
+  // draw and nothing else (measured on apps/nyc-m36 on D3D12: the whole city
+  // missing, 47749 lines of "the draw is dropped" in 20 s). Metal and WebGL2 got
+  // this same init in stage 480; the D3D12 arm was assumed to be covered by its
+  // back-buffer branch inside s3d_native_set_targets (native-shader.md 6.20).
+  c->nativeNColor = 1;
+
   for (int i = 0; i < S3D_MAX_TEX; i++) {
     c->samplerFilter[i] = 0;
     c->samplerWrap[i] = 0;

@@ -971,11 +971,13 @@ hand:
 - **Deferred-release queue** (`S3DRelease rel[4096]`, each carrying a fence value; `s3d_defer_release` drains
   by `fence->GetCompletedValue()`) — D3D12 has no "command buffer drops its references on release", so every
   replaced resource must wait until the frame that last used it has really finished before `Release()`.
-- **Descriptor heaps**: CBV_SRV_UAV is one big arena per frame slot (`S3D_DESCS_PER_FRAME = 512*8`), RTV (64),
-  DSV (16). **The sampler heap is separate**: we first tried "one sampler arena per frame", but a D3D12
-  sampler heap has a **2048-descriptor cap** (`12288` fails outright with `E_INVALIDARG`); so instead immutable
-  blocks are cached per sampler-state vector (`S3D_MAX_SMPLCFG 256` × `S3D_MAX_TEX`), the same STATE set hits
-  repeatedly, and the real occupancy is single-digit blocks.
+- **Descriptor heaps**: CBV_SRV_UAV is one big arena per frame slot (`S3D_DESCS_PER_FRAME = S3D_DRAWS_PER_FRAME
+  * S3D_MAX_TEX * 2` = 16384, `S3D_MAX_TEX` 16), RTV (64), DSV (16). **The sampler heap is separate**: we first
+  tried "one sampler arena per frame", but a D3D12 sampler heap has a **2048-descriptor cap** (`12288` fails
+  outright with `E_INVALIDARG`); so instead immutable blocks are cached per sampler-state vector
+  (`S3D_MAX_SMPLCFG 64` × `2 * S3D_MAX_TEX` = `64 x 32 = 2048`, pinned by `static_assert`; stage 492 widened
+  `S3D_MAX_TEX` from 8 to 16 and halved the cache from 128), the same STATE set hits repeatedly, and the real
+  occupancy is single-digit blocks.
 
 ### 10.2 PSO Cache: the Key Is the **Whole Draw State**
 
