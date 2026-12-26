@@ -1,10 +1,11 @@
 # Lottie vector animation (E2 — ✅ implemented, opt-in `--features lottie`)
 
-> **Status: done (stage 475, v0.4.456).** `flash.display.Lottie` is implemented on native, web and
-> iOS: `examples/lottie.as` passes **36 assertions** (macOS hardware), the web arm passes the same
-> **36/36 in a browser with empty stderr**, and the iOS arm passes the same **36/36 on both the
-> Simulator and the device with exit 0**. In a default build **the class does not exist at all**
-> (whole-class gate), so the symbol surface stays byte-for-byte AIR.
+> **Status: done (stage 475, v0.4.456; Windows hardware closure in stage 489).**
+> `flash.display.Lottie` is implemented on native, web and iOS: `examples/lottie.as` passes
+> **36 assertions** (macOS hardware), the web arm passes the same **36/36 in a browser with empty
+> stderr**, the iOS arm passes the same **36/36 on both the Simulator and the device with exit 0**,
+> and Windows x64 hardware passes the same **36/36** (v0.4.471). In a default build **the class does
+> not exist at all** (whole-class gate), so the symbol surface stays byte-for-byte AIR.
 >
 > **The acceptance baseline is not `adl`**: AIR has no vector-animation player, so there is no runtime
 > to reconcile against. The baseline is **Skottie's own rendering**
@@ -149,6 +150,24 @@ assertion/pixel-readback exit.**
 
 `cacheAsBitmap` / auto-bake snapshots live in `DisplayObject._cache_image`. As a DisplayObject, Lottie
 participates in that machinery automatically; **no cache was built for it**.
+
+### 3.4 CPU or GPU: it follows the window backend, Lottie has no switch of its own
+
+`sk_lottie_render()` in `vendor/skia_glue.cc` is a one-line passthrough — `a->render((SkCanvas*)canvas, &dst)`.
+Skottie's vector ops are painted into **whatever canvas the compositor hands it**, so whether rasterisation
+happens on the CPU or the GPU is decided by the **window backend**, not by `--features lottie`:
+
+| Situation | canvas | Where Lottie rasterises |
+|---|---|---|
+| window `<renderMode>cpu</renderMode>` | CPU raster surface + streaming texture | CPU |
+| window `<renderMode>direct</renderMode>` / `gpu` (`ASC_RENDER_WINGPU`: Windows D3D12 / macOS Metal / web WebGL2) | GPU-backed surface (shared `GrDirectContext`) | GPU (Skia's GPU backend) |
+| headless (`stage.render` / `BitmapData.draw` / `lottie.as` / `lottie-stage.as`) | CPU raster surface | CPU |
+| **bake surface** (auto-bake / `cacheAsBitmap`) | **always CPU raster** (§3.1) | CPU |
+
+A playing Lottie **dirties itself every frame** (§6.7), and auto-bake drops an object that moves every frame
+back to live, so a playing animation is painted straight into the window canvas — on the GPU in a GPU build;
+only an explicit `cacheAsBitmap`, or a still animation that got auto-baked, goes through that always-CPU
+bake bitmap. The GPU measurement is in §6.9.
 
 ---
 
@@ -314,12 +333,28 @@ Asset `anim-text.json`: white 24px **Arial**, centred at (100,100).
 | | White glyph pixels | bbox x | bbox y |
 |---|---|---|---|
 | Reference (macOS CoreText) | **263** | 60…139 | 83…99 |
-| Ours, native | **263** | 60…139 | 83…99 |
+| Ours, native (macOS) | **263** | 60…139 | 83…99 |
 | Ours, web (Arial.ttf injected, FreeType) | **259** | **60…139** | **83…99** |
+| Ours, native (Windows x64, GDI primary) | **278** | **60…139** | **83…99** |
+| Reference (Windows x64, Skottie direct + GDI) | **278** | 60…139 | 83…99 |
+| Reference (Windows x64, Skottie direct + DirectWrite) | 275 | 60…139 | 83…99 |
 
-**The bbox is byte-identical on both ends**; the 4-pixel difference is anti-aliasing coverage. So the
-example pins the bbox **exactly** and the pixel count with a **±6** band (both ends fall inside).
-That tolerance was **set from measurement**, not guessed.
+**The bbox is byte-identical on all four ends**; the differing pixels are anti-aliasing coverage, not
+geometry.
+
+Windows' 278 is **not a rendering deviation of ours**: `temp/lottie-probe/ref.cc` drives Skottie
+**directly** on the same machine (GDI font manager — the same primary tier the glue's `SkAirFontMgr`
+uses) and is compared byte-for-byte against our `BitmapData.getPixel32` over 200×200 = 40000 pixels:
+**0 differing bytes** — for the text layer at f0 and for the shape layer at f0/f30/f45/f59.5, all five
+cases. The same comparison against the DirectWrite arm differs in 292 pixels (a different rasterizer,
+not a defect); with **no font manager at all** the text layer disappears entirely (count=0), which is
+exactly pitfall 2 in §6.5.
+
+So the example pins the bbox **exactly** and the pixel count with a **measured span of 250..290**
+(four measured ends: 259 / 263 / 275 / 278). That band was **set from measurement**, not to
+accommodate one machine: a dropped layer (0) or a wrong font (hundreds off) still fails. (It used to be
+`263 ± 6`, which only covered the macOS and web ends; it was re-derived from all four when Windows was
+closed out — see stage 489.)
 
 ### 6.3 Image assets (M2)
 
@@ -349,13 +384,177 @@ Prerequisite: `font-urls` pointing at an injectable TTF (§7.2).
 
 ### 6.6 Cross-backend difference summary
 
-| Item | native | web |
-|---|---|---|
-| Shapes / interpolation / alpha | byte-identical to the reference | byte-identical to the reference |
-| Text bbox | 60…139 / 83…99 | **the same** |
-| Text coverage pixels | 263 | 259 (FreeType vs CoreText anti-aliasing) |
-| Font source | platform font manager (CoreText / GDI+DirectWrite) | **must inject** a TTF (no system fonts in the sandbox) |
-| Archives | already in the link list | rebuilt in this stage + gated |
+| Item | native (macOS) | native (Windows x64) | web |
+|---|---|---|---|
+| Shapes / interpolation / alpha | byte-identical to the reference | **byte-identical** to the reference (0/40000 on all 4 frames) | byte-identical to the reference |
+| Text bbox | 60…139 / 83…99 | **the same** | **the same** |
+| Text coverage pixels | 263 | 278 (GDI; the DirectWrite arm gives 275) | 259 (FreeType vs CoreText anti-aliasing) |
+| Font source | CoreText | GDI primary + DirectWrite per-character fallback (`SkAirFontMgr`) | **must inject** a TTF (no system fonts in the sandbox) |
+| Archives | already in the link list | both sets vendored (no `lib` prefix) | rebuilt in this stage + gated |
+
+### 6.7 The windowed demo and the "nothing moves on stage" defect (stage 490)
+
+`examples/lottie.as` is **headless**: it only draws a `Lottie` into a `BitmapData` for pixel
+assertions and never touches `Stage` / `addChild` / a window. So it **cannot tell** a working
+display-list Lottie from one whose frame number advances while the compositor keeps presenting a stale
+bake. Stage 490 adds `examples/lottie-window/` (`--air-app`, 480×360, x64, CPU raster; click switches
+asset / space pauses / arrow keys step / `R` replays), and it **caught a real defect**.
+
+**Symptom**: the AS3-side `currentFrame` advanced on the wall clock and looped correctly, and the
+object-level `BitmapData.draw(lt)` matched the reference **0/40000** byte-for-byte -- but the stage
+readback at `currentFrame == 0` was identical to the reference's **frame 4.5**, and a consecutive dump,
+the next app frame and an explicit `seekFrame(0)` were all byte-identical to each other. Two real system
+screenshots about a second apart had the static red block in the same place **and the moving green block
+in exactly the same place** (both `bbox=328,364,386,422`); the blue block was absent.
+
+**Root cause**: a Lottie changes its own **pixels** without any field write (`x/y/bitmapData/text`…),
+so no setter ever calls `as_mark_dirty` on its behalf -- and `as_mark_dirty` is precisely the path that
+invalidates the object's own bake and every ancestor's. Stage 475's emission had **not one** such call
+(`Lottie__advance` / `seekFrame` / `seekTime` / `load` / `dispose` only moved the handle), so the
+compositor held on to whatever bake existed when the object was last dirty.
+
+**Fix**: one `as_mark_dirty((DisplayObject*)o)` at each of the five content-changing sites (advance /
+`seekFrame` / `seekTime` / `load` where the content appears / `dispose` where it disappears).
+`as_mark_dirty`, not `as_mark_moved`: the latter invalidates only the ancestors and keeps the object's
+own bake, which is the saving meant for a **pure translation** (content unchanged) -- here the content
+itself changed.
+
+**Measured after the fix** (same machine, same reference baseline, stage frames compared after
+compositing over the background):
+
+| Comparison | Differing pixels |
+|---|---|
+| stage dump f0 vs reference f0 | **0 / 40000** (opaque 4100/4100, clear 35900/35900 byte-identical) |
+| stage dump f30 vs reference f30 | **0 / 40000** |
+| text layer, stage f0 | opaque 4378/4378 and clear 35256/35256 byte-identical; edge 366/366 within ±1 (max channel delta 1) |
+| background outside the box | 0 differences |
+
+Two real system screenshots about a second apart: the moving green block's x went from `437..472` to
+`410..446` (y unchanged) while the static red block's bbox was identical in both -- **the on-screen
+picture really does move**. The dump that used to fit frame 4.5 now fits frame 0 with 0 differences.
+
+**Why the headless example could not see it**: `BitmapData.draw(lt)` repaints directly and never goes
+through the compositor's bake-and-invalidate path, so stage 475's 36 green assertions shipped the defect
+anyway. The windowed demo's automated coverage is **compile + link** (the suite opens no window; it is
+staged in scratch like `touch/`, because `--air-app` regenerates the build.json beside the descriptor,
+and the assets are staged next to the fixture to preserve the `../../lottie-assets` depth); the on-screen
+motion is verified by hand (two screenshots plus a stage-level pixel readback). `unit: lottie/` grew from
+68 to **74 pins** for this (each of the five content-changing sites pinned for render invalidation, and a
+default build must still not emit `Lottie_seekFrame`).
+
+**A compiler gap noted on the way**: `new Assets.anim()` (a cross-file **qualified** `new`) does not pull
+`Assets.as` into `--air-app`'s reachability closure, failing with `unknown class 'Assets.anim'`; the demo
+works around it by keeping the embedded classes in `Class` fields and calling `new c()`. The gap itself is
+**not fixed** and is recorded in `TODO.md`'s `### 遗留待开发`.
+
+(Both were dealt with in stage 491: the qualified-`new` gap is fixed, see §6.8; the demo now runs on GPU
+with five assets and switching keys, see §6.9.)
+
+### 6.8 The headless on-stage regression, the qualified-`new` closure, Windows x86 (stage 491)
+
+**Automating the on-stage invalidation.** §6.7's acceptance was a one-off measurement (stage pixel readback
+plus real screenshots), and a window cannot be opened by the suite, so stage 491 adds
+`examples/lottie-stage.as`: it puts a `Lottie` on a **headless `Stage`**, pumps frames through
+`stage.render(...)` (the only offscreen entry point that runs the per-frame fingerprint pass, and therefore the
+only one that can reach the auto-baked state), and asserts the **composited** stage
+(`BitmapData.draw(stage)` -- the same render walk and the same bakes the window paint uses) after every
+content-changing call:
+
+| Content-changing site | Assertion |
+|---|---|
+| initial (6 static frames ⇒ baked) | f0 red (40,40) / green (40,120) / blue (150,40) byte-identical to the reference geometry |
+| `gotoAndStop(30)` | green moved to (100,120) and (40,120) is no longer green (**the bake must be invalidated**) |
+| `seekTime(1.0)` | the same, through the seconds entry point |
+| `play()` + `tickLotties()` | after the advance the composited pixels differ from the baked frame (2140 pixels changed, measured) |
+| `dispose()` | neither red nor green is painted on the composited stage any more |
+
+**The pin has teeth**: with the five `as_mark_dirty` calls temporarily removed from `src/emit.ts` the example
+goes red on the second assertion (`FAIL f30 green moved = 0 (expected 4278255360)` -- the composited result
+stayed on the frame it was baked at), and it is green again once they are restored.
+
+**`tickLotties()`**: a new headless test hook (same family as `tickTimers` / `tickFrame` / `tickMovieClips`) that
+pumps exactly what the window frame boundary pumps in `Stage_dispatchFrame` (`as_lottie_tick()`). **Feature
+gated**: a default build has neither the class nor the tick, so the name must stay unknown there (pinned: a
+default build compiling `tickLotties()` must report `undefined variable 'tickLotties'`). Without it a headless
+example can never reach the per-frame advance path -- the very path that froze a playing animation on stage.
+
+**The qualified-`new` reachability gap (fixed)**. `new Assets.anim()` reads the **Class VALUE** `Assets.anim`
+holds, so the dotted name is not an FQN: resolving only the whole name finds nothing and the qualified
+`Assets.as` never enters `--air-app`'s compile face (`unknown class 'Assets.anim'`). Fix: the `New` branch now
+also collects **every qualifier prefix** (`Assets.anim` → `Assets`, `a.b.C` → `a.b` + `a`) as reference edges
+(new helper `qualifierPrefixes`, `Vector.<T>` forms skipped); a dotted prefix only ever matches an exact FQN in
+`resolveInto`, so no same-short-name class can be dragged in. Pinned by `unit: reach/qualified-new-member`
+(including attribution: with the `new` line removed and only the `import` left, the qualifier class must drop;
+removing the fix turns the group red). `examples/lottie-window/` is back to a direct `new Assets.anim()`, and a
+real run confirms the stage still animates (two screenshots: the moving layer's x went `441..478` → `419..454`).
+
+**Windows x86 on real hardware**: `examples/lottie.as` compiles, links and runs with `architecture: "32"`
+(`i686-pc-windows-msvc`, the produced binary is `IMAGE_FILE_MACHINE_I386`) at **36/36**; the text layer reads
+`count=278 bbox=60,139,83,99`, byte-identical to x64/GDI. The windowed demo was only run on x64 (the compositor
+path is bit-width independent and was not repeated on x86).
+
+### 6.9 The windowed demo on GPU, five assets and animation switching (stage 491, continued)
+
+**Current demo**: `examples/lottie-window/`'s descriptor now asks for `<renderMode>direct</renderMode>`
+(D3D12 on Windows, Metal on macOS), `Assets.as` embeds **five** assets, and `Main.as` switches between them
+while **scaling the intrinsic box to fit** the stage (the two downloaded assets are 609×812 and 512×512 while
+the stage is 480×360; vector scaling stays crisp, §3.1).
+
+| Key | Action |
+|---|---|
+| click / `↓` | next asset |
+| `↑` | previous asset |
+| `1`–`5` | jump straight to asset N |
+| `space` | play / pause (kept across switches) |
+| `←` / `→` | step one frame (and pause) |
+| `R` | replay from frame 0 |
+
+| # | Asset | Size | fps / frames | Notes |
+|---|---|---|---|---|
+| 1 | `anim.json` | 200×200 | 30 / 60 | three flat layers (static / moving / fading); what `lottie.as` asserts |
+| 2 | `anim-image.json` | 200×200 | 30 / 60 | an embedded base64 image asset |
+| 3 | `anim-text.json` | 200×200 | 30 / 60 | a text layer (needs a font) |
+| 4 | `Confetti Effects Lottie Animation.json` | 609×812 | 60 / 241 | nested **precomps** (3 top-level layers + 5 precomp assets); no fonts / images / expressions / masks |
+| 5 | `Error 404.json` | 512×512 | 60 / 360 | 75 shape layers, no assets |
+
+The last two are downloaded and pure vector: no `fonts` / `chars`, no image asset with a `p`, no `ef`
+expressions and no masks, so neither needs any capability listed as not-done in §9.
+
+**Measured (Windows x64, D3D12)**
+
+- **Build**: all five `[Embed]`s resolve (including the file names with spaces), and the compile line carries
+  `ASC_RENDER_WINGPU=1` + `ASC_RENDER_D3D=1` + `d3d12`.
+- **Switching**: `keybd_event` / `SendKeys` are unreliable on this machine (keys are simply lost when another
+  window holds focus), so keys were posted with `PostMessage(WM_KEYDOWN/WM_KEYUP)` after **one click to give
+  the window keyboard focus**. The log hits every one: `1`→shapes, `2`→image, `3`→text, `4`→confetti
+  (`size=609x812 duration=4.0167 fps=60 frames=241`), `5`→error404 (`size=512x512 duration=6 fps=60
+  frames=360`); `↓` / `↑` page forwards and backwards; `space` pauses (`playing=false`); `R` replays
+  (`playing=true`, frame counting up from 0).
+- **Input probe** (`temp/lottie-probe/keys-probe`, same kind of window as the demo): `↑`38 `↓`40 `←`37 `→`39
+  `space`32 `1`49 … `5`53 all arrive with AIR keyCodes; without focusing first **every** injected key is lost
+  (a focus problem, not a runtime defect).
+- **GPU readback**: `ASC_GPU_DUMP` reads the D3D12 back buffer directly (464×321, which sidesteps desktop
+  screenshots being polluted by another window's shadow) and three assets were checked one by one — shapes:
+  the background column is `(32,32,32)` throughout, the red / green blocks are **100% filled** and solid
+  `(255,0,0)` / `(0,255,0)`, the blue block is alpha-composited; confetti and error404 were confirmed by eye
+  (particles, the "Oops! 404" text and the robot all on screen). **GPU and CPU agree**: the "dark gradient at
+  the bottom of the green block" seen in an earlier screenshot was another window's shadow over the client
+  area — the readback shows a flat green block.
+
+**Two findings reported honestly (neither fixed)**
+
+1. **Punctuation keys report `keyCode` 0**: `[` / `]` only carry a `charCode` (91 / 93).
+   `sk_air_keycode` in `vendor/window_glue.cc` maps `a–z`, `0–9` and the named keys only, while
+   `src/symbols.ts` already declares AIR's full table (`Keyboard.LEFTBRACKET = 219` /
+   `RIGHTBRACKET = 221`, plus `;`=186, `=`=187, `,`=188, `-`=189, `.`=190, `/`=191, `` ` ``=192, `\`=220,
+   `'`=222). The AS3 constants exist and the platform mapping does not — which is why the demo uses `↑` / `↓`
+   instead of `[` / `]`. The mapping should only be filled in after an `adl` check (§2.4).
+2. **Stage vs client size ⇒ a white band on the right**: the descriptor's `<width>480</width><height>360</height>`
+   is the window size **including chrome**; the client area measures 464×321 (the D3D12 swapchain is 464×321
+   too), yet `stage.stageWidth/Height` still report 480×360. Content is scaled by `321/360` and **aligned to
+   the top-left**, leaving about 36 px unpainted on the right, which is pure white `(255,255,255)` in both the
+   screenshot and the GPU readback. **CPU and GPU behave identically** (the CPU screenshot's dark background
+   also stops at about 427 logical pixels), so this is a window-sizing issue, unrelated to Lottie.
 
 ---
 
@@ -378,7 +577,7 @@ Prerequisite: `font-urls` pointing at an injectable TTF (§7.2).
   macOS/web builds need are **not** required here. Measured: both the Simulator and the device window
   arm report `RESULT passed=36 failed=0` with exit 0 (device: iPhone 17 Pro Max / iOS 27.3), and the
   text layer's `count=263 bbox=60,139,83,99` is **byte-identical** to macOS CoreText on both (iOS is
-  CoreText + Arial too, so the ±6 band needs no widening). The headless shape works as well:
+  CoreText + Arial too, so it lands on the same value as macOS). The headless shape works as well:
   `--ios-headless` with this manifest reports the same 36/36 on the Simulator (`applyIosBaseArm`
   sanitizes the link set down to the iOS Skia tree).
 
@@ -414,7 +613,10 @@ Measured **1637/1637 steps, exit=0**. `svg` stays off (expat is not built), unre
 | `examples/lottie.as` | **36 assertions**: metadata / three layers' per-frame pixels / fractional frames / seekTime / vector scaling / play-stop-goto state machine / idempotent dispose / embedded image asset / text bbox and coverage / three failure paths / empty-instance safety |
 | `examples/lottie.build.json` | the native manifest, `features: ["lottie"]` |
 | `test/examples.ts` | `'lottie.as': ['--manifest', …]` (web is not in the concurrent pool: it needs emsdk + an HTTP server, and was verified separately on real hardware) |
-| `unit: lottie/` (`test/unit/lottie.ts`) | **68 pins**: feature registered and valid on both targets / default build has no class and no render branch / with it on: vtable + bodies + tick + render / the whole-class gate shape / **seek before the handle is handed out** / deprecated seek unused / seam dual branch and loud stub / GC root walk / finalizer kind 2 and the h+1 encoding / dispose double-free guard / **ByteArray via the super chain** / four emission sites gated / the render branch does not go through BitmapData / **SK_RELEASE alignment** / web archives gated / 6 vendored headers / four archive sets (macOS+wasm, Windows x64+x86) / **Windows absolute-path resolution** / **Windows native link set carries the three archives** / **iOS arm reachable** (out-dir `.a` enumeration / Skia source-tree include root / pushes `ASC_USE_SKIA=1` / compile line carries `effectiveDefines(cfg)` / `--target ios` rewritten before `validateFeatures`) |
+| `examples/lottie-window/` | the windowed demo (`--air-app` + `--features lottie`); **automated coverage is compile + link only**, the on-screen motion is verified by hand (two screenshots + a stage-level pixel readback, §6.7) |
+| `examples/lottie-stage.as` + `lottie-stage.build.json` | the **headless on-stage regression** (§6.8): a headless `Stage` pumped with `stage.render` into the auto-baked state, asserting the composited stage pixels after `gotoAndStop` / `seekTime` / `play`+`tickLotties` / `dispose`; red without the five dirty marks |
+| `unit: lottie/` (`test/unit/lottie.ts`) | **76 pins**: feature registered and valid on both targets / default build has no class and no render branch / with it on: vtable + bodies + tick + render / the whole-class gate shape / **seek before the handle is handed out** / deprecated seek unused / seam dual branch and loud stub / GC root walk / finalizer kind 2 and the h+1 encoding / dispose double-free guard / **ByteArray via the super chain** / four emission sites gated / the render branch does not go through BitmapData / **SK_RELEASE alignment** / web archives gated / 6 vendored headers / four archive sets (macOS+wasm, Windows x64+x86) / **Windows absolute-path resolution** / **Windows native link set carries the three archives** / **iOS arm reachable** (out-dir `.a` enumeration / Skia source-tree include root / pushes `ASC_USE_SKIA=1` / compile line carries `effectiveDefines(cfg)` / `--target ios` rewritten before `validateFeatures`) / **each of the five content-changing sites marks render-dirty** (`advance` / `seekFrame` / `seekTime` / `load` / `dispose`, §6.7) / **`tickLotties()` is feature gated** (pumps `as_lottie_tick()` with the feature on; a default build must report the name as unknown, §6.8) |
+| `unit: reach/qualified-new-member` (`test/unit/reach.ts`) | the qualified-`new` closure (§6.8): a dotted `new` must pull the **qualifier prefix** into the compile face, and with only the `import` left the qualifier class must drop (attribution) |
 
 Re-run one group: `node --test --test-name-pattern='lottie/' test/unit/lottie.ts`
 
@@ -439,7 +641,14 @@ prose and the pins would both tell the user that a now-valid name is rejected.
 | Bit fields / `#pragma pack` struct semantics | not applicable (Lottie has no struct surface) |
 | `kDisableTopLevelClipping` | **not set**, matching upstream's default |
 | Cross-thread callbacks | not applicable (no callback surface) |
-| Windows real hardware | **runtime not verified on hardware**: CI covers compile + link (`windows-exe` in `.github/workflows/test.yml` builds `examples/lottie.as` without `--run`), and `unit: lottie/` pins both Windows archive sets and the native link set; runtime pixels and the text layer await hardware — checklist row 28 in [`win32.md`](win32.md) §5 |
+| Windows real hardware | **verified on hardware** (stage 489, v0.4.471): `examples/lottie.as` compiles, links and runs on x64 with **36/36**; a byte-for-byte comparison against a same-platform Skottie-direct baseline shows **0 differing bytes** over 40000 pixels; the text layer's coverage is 278 (GDI) / 275 (DirectWrite) with a bbox byte-identical to macOS, and the tolerance band was re-derived from all four measured ends as 250..290 (§6.2). CI's `windows-exe` still only compiles + links (no `--run`) |
+| The on-stage (display-list) path | **fixed and measured** (stage 490): content-changing sites that never invalidated the render forced the compositor to keep a stale bake (invisible to the headless example); with `as_mark_dirty` added, the composited stage frames f0/f30 both match the reference at **0/40000**, and real screenshots confirm the moving layer moves (§6.7) |
+| `--air-app` reachability closure | **fixed** (stage 491): a cross-file qualified `new Assets.anim()` now also yields an edge for every qualifier prefix (`qualifierPrefixes`), and the demo is back to a direct qualified `new` (§6.8) |
+| **Automated** runtime coverage of the on-stage path | **added** (stage 491): `examples/lottie-stage.as` asserts the composited pixels on a headless `Stage` for all five content-changing sites, with teeth (§6.8); the windowed demo stays compile + link |
+| Windows x86 runtime | **verified on hardware** (stage 491): `architecture: "32"` (`i686-pc-windows-msvc`) compiles, links and runs `examples/lottie.as` at **36/36**, text layer byte-identical to x64/GDI; the windowed demo was not repeated on x86 |
+| The windowed demo on GPU | **measured** (stage 491, continued): with `<renderMode>direct</renderMode>` it compiles, links and runs on D3D12 and animates on screen; `ASC_GPU_DUMP` read the back buffer for shapes / confetti / error404 and the picture matches CPU (§6.9) |
+| `keyCode` for punctuation keys | **not done** (measured in stage 491, continued): `[` / `]` and friends only carry a `charCode` on this platform while `Keyboard.*` already declares AIR's full table; the mapping needs an `adl` check first (§6.9) |
+| Stage vs client size | **not done** (measured in stage 491, continued): the descriptor's 480×360 includes chrome, the client area is 464×321, yet `stage.stageWidth/Height` still report 480×360 ⇒ content is scaled and top-left aligned, leaving a ~36 px white band; identical on CPU and GPU (§6.9) |
 
 ---
 
@@ -460,4 +669,10 @@ prose and the pins would both tell the user that a now-valid name is rejected.
 | `src/emit.ts` `as_render_object_content` / `as_bounds_walk` / `as_render_bounds` | the three Lottie branches |
 | `src/runtime.ts:12384` | the bake surface is always CPU raster (the evidence against a BitmapData detour) |
 | `vendor/skia_glue.cc` `ASC_USE_LOTTIE` block | the glue and its 13 `sk_lottie_*` |
+| `src/emit.ts` `Lottie__advance` / `Lottie_seekFrame` / `Lottie_seekTime` / `Lottie_load` / `Lottie_dispose` | render invalidation at the five content-changing sites (§6.7) |
+| `src/emit.ts` `tickLotties` (`emitGlobalCall`) | the headless test hook that pumps `as_lottie_tick()`, gated on the `lottie` feature (§6.8) |
+| `src/reach.ts` `qualifierPrefixes` / the `New` branch | qualifier-prefix reference edges for a qualified `new` (§6.8) |
+| `examples/lottie-window/` (`app.xml` / `src/Main.as` / `src/Assets.as`) | the windowed demo (§6.7; GPU, five assets and the switching keys are in §6.9) |
+| `examples/lottie-assets/Confetti Effects Lottie Animation.json` / `Error 404.json` | the two downloaded assets (pure vector, §6.9) |
+| `examples/lottie-stage.as` / `examples/lottie-stage.build.json` | the headless on-stage regression (§6.8) |
 | `temp/lottie-probe/ref.cc` | **the reference-rendering baseline** (AIR has no oracle) |

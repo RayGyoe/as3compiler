@@ -42,6 +42,13 @@ class LottieAssets {
 var passed:int = 0;
 function ok(label:String, actual:*, expected:*):void { eq(label, actual, expected); passed++; }
 function okNear(label:String, actual:Number, expected:Number, tol:Number):void { near(label, actual, expected, tol); passed++; }
+// A measured SPAN rather than a centre +/- tolerance: used where the value legitimately
+// varies per platform rasterizer (see the M3 text block below).
+function okRange(label:String, actual:Number, lo:Number, hi:Number):void {
+  if (actual < lo || actual > hi) throw new Error("FAIL " + label + " = " + actual + " (expected " + lo + ".." + hi + ")");
+  trace("ok   " + label + " = " + actual);
+  passed++;
+}
 
 // ---- M1：元信息 + 纯形状 + 插值 + alpha ----
 var lt:Lottie = new Lottie(new LottieAssets.anim() as ByteArray);
@@ -136,12 +143,16 @@ ok("image asset outside transparent", ishot.getPixel32(140, 170), 0x00000000);
 li.dispose();
 
 // ---- M3：文字层（Skottie Shaper + 平台字体管理器）----
-// 参考图 txt-0.png（macOS CoreText）：白色字形 263 像素，包围盒 x in [60,139]、y in [83,99]。
-// **实测跨端差异**：web 侧注入同一份 Arial.ttf 走 FreeType，count=259、包围盒**逐字相同**
-// （60,139,83,99）。差的 4 个像素是抗锯齿覆盖度，不是几何 —— 故包围盒钉精确值、
-// 像素数钉 ±6 容差带（两端都落在内）。
+// 包围盒 x in [60,139]、y in [83,99] —— **四端逐字相同**（几何与光栅器无关，故钉精确值）。
+// 白色字形**覆盖像素数**是抗锯齿覆盖度，随平台字体光栅器变（同一份素材、同一帧实测）：
+//   macOS CoreText 263 · web FreeType 259 · Windows DirectWrite 275 · Windows GDI 278
+// Windows 的 278 **不是我们的渲染偏差**：与同平台 Skottie 直驱基准（temp/lottie-probe/ref.cc，
+// GDI 字体管理器）逐字节比对 200x200 = 40000 像素，**差异 0 字节**（docs/zh-cn/lottie.md §6.2）。
+// 故覆盖像素数钉**实测跨度带**（250..290），带宽按四端实测值定，不是为了迁就某台机器：
+// 层被丢掉（count=0）或换错字体（数百偏差）仍然必红。
 // 字体用 Arial：macOS CoreText 有它，web 侧也能用 examples/web/fonts/Arial.ttf 注入，
-// 所以同一份素材两端都能渲染（web 沙箱没有系统字体，见 html5-web.md §3）。
+// Windows 由 GDI 主层解析（DirectWrite 只做逐字符回退，见 vendor/skia_glue.cc 的 SkAirFontMgr），
+// 所以同一份素材四端都能渲染（web 沙箱没有系统字体，见 html5-web.md §3）。
 // 字体表来自 JSON 的 fonts.list（fName 必须与文字层的 f 一致），缺了它 Skottie
 // 报 "Unknown font" 并丢掉整个文字层 —— 这是实装时踩到的真坑，钉在这里。
 var ltxt:Lottie = new Lottie(new LottieAssets.animText() as ByteArray);
@@ -162,7 +173,7 @@ for (var ty:int = 0; ty < 200; ty++) {
   }
 }
 trace("text metrics count=" + whiteCount + " bbox=" + minX + "," + maxX + "," + minY + "," + maxY);
-okNear("text glyph pixel count", whiteCount, 263, 6);
+okRange("text glyph pixel count", whiteCount, 250, 290);
 ok("text bbox minX", minX, 60);
 ok("text bbox maxX", maxX, 139);
 ok("text bbox minY", minY, 83);

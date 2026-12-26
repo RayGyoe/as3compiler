@@ -235,7 +235,7 @@ const SKIP_FILES = new Set(['boot-gui.as', 'entry-ui.as', 'system-exit-status.as
 // manifest nobody exercised had grown a Windows-only D3D backend. It is now
 // compile+link only, with the real manifest, and the assertions are a manual
 // windowed run (source header has the command).
-const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch', 'touch-web', 'ios']);
+const SKIP_DIRS = new Set(['com', 'org', 'net', 'shmup-stage3d', 'air-starling-demo', 'Flappy-Starling', 'away3d-core', 'url-test', 'ane-app', 'audio', 'yuv420-gpu', 'transparent-gpu', 'video', 'touch', 'touch-web', 'ios', 'lottie-window']);
 // The shared AS3 library root (阶段二百五十四). air-native used to VENDOR its
 // third-party sources inside its own source root (examples/air-native/src/com,
 // 352 tracked files), which made a library part of one app and forced this file
@@ -404,6 +404,11 @@ const EXAMPLE_ARGS: Record<string, string[]> = {
   // 参考渲染（AIR 无对照物），纯 C 构建没有 Skia ⇒ 必须链 Skia + --features lottie。
   // web 侧已另行实机验收（浏览器 36/36），不进本并发池：它需要 emsdk 与 HTTP 服务。
   'lottie.as': ['--manifest', join(dir, 'lottie.build.json')],
+  // lottie-stage.as（阶段四百九十一）钉的是**上屏（显示列表）那一半**：把 Lottie 放上 Stage、
+  // 用 stage.render 跑每帧指纹 pass 进入自动烘焙态，再断言合成后的 stage 像素在
+  // gotoAndStop / seekTime / play+tickLotties / dispose 之后都真的变了。lottie.as 走的是
+  // 对象级 BitmapData.draw，不经合成器的烘焙与失效，所以它对阶段四百九十那个缺陷全绿。
+  'lottie-stage.as': ['--manifest', join(dir, 'lottie-stage.build.json')],
   // s3d-mrt.as（MRT，v0.4.454）钉 setRenderToTexture 第 5 参的多附件路由与错误门；
   // 像素断言只钉 D3D12（Metal/WebGL 已实现但未实机定标，示例内报明跳过）。
   's3d-mrt.as': ['--manifest', join(dir, 's3d-mrt.build.json')],
@@ -992,6 +997,40 @@ test('example: touch/ (--air-app: compile+link only)', async (t) => {
     '--target', 'native', '-o', scratchOut('touch-app')],
     { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
   console.log('PASS  touch (--air-app)');
+});
+
+// The WINDOWED Lottie demo. examples/lottie.as is headless (it only draws into a
+// BitmapData), so it cannot tell a working display-list Lottie from one whose
+// frames advance while the compositor keeps a stale bake -- that gap is exactly what
+// this example exists for (see TODO stage 490). Automated coverage is compile+link
+// only: a window must not be opened by the suite, and the on-screen motion is verified
+// by hand (two screenshots a second apart, plus a stage-level pixel readback compared
+// against a Skottie direct-drive reference).
+test('example: lottie-window/ (--air-app: compile+link only)', async (t) => {
+  const xml = join(dir, 'lottie-window', 'app.xml');
+  const assets = join(dir, 'lottie-assets');
+  const vendorLibs = ['skia', 'sdl2'].map((v) => join(root, 'vendor', v));
+  if (!existsSync(xml) || !existsSync(assets) || !vendorLibs.every((p) => existsSync(p))) {
+    console.log('SKIP  lottie-window (--air-app: needs the native Skia/SDL2 vendor libs)');
+    t.skip('needs vendor/skia, vendor/sdl2 and examples/lottie-assets');
+    return;
+  }
+  // Copied into scratch for the same reason as touch: --air-app REGENERATES the
+  // build.json beside the descriptor. The fixture keeps the SAME depth as
+  // examples/lottie-window so the [Embed] paths (../../lottie-assets/...) resolve,
+  // which is why the assets are staged next to the fixture rather than inside it.
+  const fx = join(SCRATCH, 'lottie-window-fixture');
+  const fxAssets = join(SCRATCH, 'lottie-assets');
+  rmSync(fx, { recursive: true, force: true });
+  rmSync(fxAssets, { recursive: true, force: true });
+  mkdirSync(fx, { recursive: true });
+  cpSync(xml, join(fx, 'app.xml'));
+  cpSync(join(dir, 'lottie-window', 'src'), join(fx, 'src'), { recursive: true });
+  cpSync(assets, fxAssets, { recursive: true });
+  await runAsync('node', ['src/index.ts', '--air-app', join(fx, 'app.xml'), '--main-class', 'Main',
+    '--features', 'lottie', '--target', 'native', '-o', scratchOut('lottie-window-app')],
+    { cwd: root, timeout: 240_000, maxBuffer: 64 * 1024 * 1024 });
+  console.log('PASS  lottie-window (--air-app)');
 });
 
 // iOS window-arm probe (阶段四百八十八). Compile+link only, on the NATIVE target: what

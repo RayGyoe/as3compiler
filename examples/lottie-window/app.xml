@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<application xmlns="http://ns.adobe.com/air/application/51.0">
+  <id>demo.lottie-window</id>
+  <versionNumber>1.0</versionNumber>
+  <architecture>64</architecture>
+  <filename>lottie-window</filename>
+  <initialWindow>
+    <content>main.swf</content>
+    <title>Lottie</title>
+    <systemChrome>standard</systemChrome>
+    <visible>true</visible>
+    <x>120</x><y>120</y>
+    <width>480</width><height>360</height>
+    <renderMode>direct</renderMode>
+  </initialWindow>
+</application>

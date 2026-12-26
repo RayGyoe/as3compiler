@@ -112,6 +112,22 @@ function typeNames(t: ASType | null, out: Set<string>): void {
   out.add(t);
 }
 
+// Every proper prefix of a dotted name: `a.b.C` -> `a.b`, `a`. A qualified `new`
+// can name a STATIC MEMBER rather than a nested class (`new Assets.anim()`
+// instantiates the Class VALUE held by `Assets.anim`), and then the trailing
+// segment is not a class at all -- see the `New` case below. Skipped for the
+// `Vector.<T>` forms, whose dots are not package separators.
+function qualifierPrefixes(name: string): string[] {
+  if (name.includes('<')) return [];
+  const out: string[] = [];
+  let i = name.lastIndexOf('.');
+  while (i > 0) {
+    out.push(name.slice(0, i));
+    i = name.lastIndexOf('.', i - 1);
+  }
+  return out;
+}
+
 // Scalar / structural types that never name a user class. Purely an
 // optimisation: resolution would find nothing for them anyway, so a name that
 // happens to collide with a user class is still followed.
@@ -355,6 +371,17 @@ class RefCollector {
         // `new Foo.Bar()` arrives qualified; the bare/`Vector.<T>` forms arrive
         // short. Either way it is a type reference.
         typeNames(e.className, this.types);
+        // ...but a qualified `new` may name a STATIC MEMBER instead of a nested
+        // class: `new Assets.anim()` instantiates the Class VALUE held by
+        // `Assets.anim` (an `[Embed]` asset class), so the dotted name is not an
+        // FQN and resolving it alone finds nothing -- the qualifier's own file
+        // then never enters the closure and the build reports `unknown class
+        // 'Assets.anim'`. mxmlc keeps `Assets` for this, so every qualifier
+        // prefix is a reference edge too; over-approximating here is the
+        // documented direction (the closure must be a SUPERSET of mxmlc's), and
+        // a dotted prefix only ever matches an exact FQN, so a package prefix
+        // cannot drag in a same-short-name class.
+        for (const q of qualifierPrefixes(e.className)) this.types.add(q);
         for (const a of e.args) this.expr(a);
         return;
       case 'NewDynamic':

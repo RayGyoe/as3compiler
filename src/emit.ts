@@ -18382,6 +18382,8 @@ int as_snd_dyn_dispatch(void) {
       // a double free. Same contract BitmapData.dispose uses for its SkImage.
       this.line('if (o->_h >= 0) { if (as_final_release(o, (void*)(uintptr_t)(o->_h + 1))) sk_lottie_free(o->_h); o->_h = -1; }');
       this.line('o->_frame = 0.0;');
+      // The pixels just went away, so the bake that holds them is stale too.
+      this.line('as_mark_dirty((DisplayObject*)o);');
       this.indent--;
       this.line('}');
       this.line('void Lottie_load(void* _this, as_value source, char* basePath) {');
@@ -18406,6 +18408,10 @@ int as_snd_dyn_dispatch(void) {
       // The glue already seeked frame 0 (render-before-seek is upstream UB), so the
       // instance is drawable immediately even if play() is never called.
       this.line('as_final_register_lottie(o, h);');
+      // The box AND the pixels just appeared: without this the compositor keeps
+      // whatever it baked for the empty instance (a Lottie is not a field write, so
+      // no setter marks it dirty on its own).
+      this.line('as_mark_dirty((DisplayObject*)o);');
       this.indent--;
       this.line('}');
       this.line('void Lottie_ctor(Lottie* o, as_value source) {');
@@ -18438,12 +18444,19 @@ int as_snd_dyn_dispatch(void) {
       this.line('}');
       this.line('o->_frame = f;');
       this.line('sk_lottie_seek_frame(o->_h, f);');
+      // Advancing the handle changes what the object CONTAINS, so the enclosing
+      // bake (auto cacheAsBitmap) is stale. Without this the on-stage picture
+      // freezes on the frame that was live when the last dirty mark happened,
+      // while the headless BitmapData.draw(lt) path -- which repaints directly --
+      // keeps following the animation (measured: stage frozen at frame ~4.5 while
+      // currentFrame read 0 and the object-level draw matched the reference).
+      this.line('as_mark_dirty((DisplayObject*)o);');
       this.indent--;
       this.line('}');
       this.line('void Lottie_play(void* _this) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; o->_playing = true; o->_last_ms = as_now_ms(); as_lottie_add(o, Lottie__advance); }');
       this.line('void Lottie_stop(void* _this) { Lottie* o = (Lottie*)_this; o->_playing = false; as_lottie_cancel(o); }');
-      this.line('void Lottie_seekFrame(void* _this, double t) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; o->_frame = t; sk_lottie_seek_frame(o->_h, t); }');
-      this.line('void Lottie_seekTime(void* _this, double sec) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; sk_lottie_seek_time(o->_h, sec); o->_frame = sec * sk_lottie_fps(o->_h); }');
+      this.line('void Lottie_seekFrame(void* _this, double t) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; o->_frame = t; sk_lottie_seek_frame(o->_h, t); as_mark_dirty((DisplayObject*)o); }');
+      this.line('void Lottie_seekTime(void* _this, double sec) { Lottie* o = (Lottie*)_this; if (o->_h < 0) return; sk_lottie_seek_time(o->_h, sec); o->_frame = sec * sk_lottie_fps(o->_h); as_mark_dirty((DisplayObject*)o); }');
       this.line('void Lottie_gotoAndPlay(void* _this, double frame) { Lottie_seekFrame(_this, frame); Lottie_play(_this); }');
       this.line('void Lottie_gotoAndStop(void* _this, double frame) { Lottie_stop(_this); Lottie_seekFrame(_this, frame); }');
       this.line('double Lottie_get_duration(void* _this) { Lottie* o = (Lottie*)_this; return o->_h < 0 ? 0.0 : sk_lottie_duration(o->_h); }');
@@ -45426,6 +45439,16 @@ void FileStream_writeObject(void* _this, as_value v) {
       // tickMovieClips(): headless test hook — advances every playing MovieClip by
       // one frame (as_mc_tick). In window builds clips are driven by the frame loop.
       case 'tickMovieClips': return { code: 'as_mc_tick()', type: { kind: 'void' } };
+      // tickLotties(): headless test hook — advances every PLAYING Lottie to the wall
+      // clock (as_lottie_tick), exactly what the window frame boundary does in
+      // Stage_dispatchFrame. Without it a headless example can never reach the
+      // per-frame advance path, and that path is the one whose missing render
+      // invalidation froze a playing animation on stage (stage 490). Gated on the
+      // feature: a default build has neither the class nor the tick, so the name
+      // must stay unknown there (null = the caller's "no such global" path).
+      case 'tickLotties':
+        if (this.symbols.features.includes('lottie')) return { code: 'as_lottie_tick()', type: { kind: 'void' } };
+        return null;
       // flash.net.navigateToURL(request, window="_blank"): opens the URL in the
       // system's default handler. Nothing is fetched by this process and no event
       // is dispatched; a target with no launcher (WASI) reports AIR's #2032.

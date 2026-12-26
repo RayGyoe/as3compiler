@@ -510,7 +510,7 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
 - **带状态码的退出** — `System.exit(code)`（AIR 运行时抛 `#2018`）
 - **macOS 菜单栏状态项** — `SystemTrayIcon` 背后是真 `NSStatusItem`（`--features tray`；AIR 在 macOS 上 `supportsSystemTrayIcon=false`、构造抛 `#2012`）
 - **BitmapData YUV 直渲** — `BitmapData.setYuv420(rect, bytes)` 存一段 I420 帧并直接从 GPU 纹理上屏（`--features yuv420`；AIR 的 `BitmapData` 无此方法）。GPU 后端（Metal / D3D12 / WGL / WebGL2）走 `SkImages::TextureFromYUVAPixmaps` 直渲；CPU 后端保留数据但警告一次 + 黑屏。字节读入契约见 `examples/yuv420-probe.as`，CPU 黑屏 / Skia 链接见 `examples/yuv420-render.as`；GPU 真机验色待补（见 [`docs/zh-cn/yuv-direct-render.md`](docs/zh-cn/yuv-direct-render.md)）
-- **Lottie 矢量动画** — `flash.display.Lottie` 播放 Bodymovin JSON（`--features lottie`，**native + web**；AIR 无矢量动画播放器，默认构建里这个类**不存在**）。Skottie 的矢量指令**直接 paint 进显示 canvas**，不经 BitmapData 中转（同类是 `Shape` 而非 `Bitmap`/`Video`），故分辨率无关；支持内嵌 base64 图片资产与文字层。验收基准是 **Skottie 自己的参考渲染**（AIR 无对照物）：`examples/lottie.as` 36 断言全绿，web 浏览器里同样 36/36。见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md)
+- **Lottie 矢量动画** — `flash.display.Lottie` 播放 Bodymovin JSON（`--features lottie`，**native + web**；AIR 无矢量动画播放器，默认构建里这个类**不存在**）。Skottie 的矢量指令**直接 paint 进显示 canvas**，不经 BitmapData 中转（同类是 `Shape` 而非 `Bitmap`/`Video`），故分辨率无关；支持内嵌 base64 图片资产与文字层。验收基准是 **Skottie 自己的参考渲染**（AIR 无对照物）：`examples/lottie.as` 36 断言全绿（macOS 与 Windows x64 实机），web 浏览器里同样 36/36。见 [`docs/zh-cn/lottie.md`](docs/zh-cn/lottie.md)
 **进行中（1 / 20）**：
 
 - **原生着色器直通**（E6）— `Context3DNative` 吃 GLSL ES 3.00 源码，经 glslang + SPIR-V + SPIRV-Cross 出 MSL（`--features native-shader`；AIR 只有 AGAL 寄存器语言，默认构建里这几个类**不存在**，`getDefinitionByName` 与 `adl` 同形抛 `#1065`）。**通路已真机验收**（`asaot3d/apps/shader-m30`：作者一对 GLSL 画四边形，读回中心 `#804020` 与表达式逐位相符；默认构建/`adl` 打印 `NO-CHANNEL` 并拒画）。**Web 直通已落地**（同一份 GLSL ES 3.00 直接交给 WebGL2 编译、用驱动反射，wasm 侧不链接 glslang/SPIRV-Cross，见同文档 §6.11）；**D3D12 臂已落地**（HLSL：同一份 GLSL 经 SPIRV-Cross 出 HLSL 交给 `D3DCompile`，反射 `$Globals` 偏移；Windows AOT 下同一个 demo 读回中心 `#804020`，见同文档 §6.12）；**尚未完成**：深度纹理的 `sampler2DShadow` 比较采样、WebGL2 臂的离屏 MSAA（拒绝并报明）、以及读回半浮点渲染目标的像素（`drawToBitmapData` 仍按 4 字节/像素；清单见 [`docs/zh-cn/native-shader.md`](docs/zh-cn/native-shader.md) §11）。离屏目标可**逐目标**多重采样（`Context3DNative.setRenderTargetSamples(tex, 1|2|4|8)`，默认 1＝AIR 等价路径；绘制进 companion、读取前惰性 resolve，见同文档 §6.10）；**uniform block** 走 `Context3DNative.setUniformBlock(prog, name, data:ByteArray)`（反射报独立 kind + 字节数；短载荷与未知名字抛错，Metal / WebGL2 / D3D12 三臂都已落地，见同文档 §6.13）；松散 uniform 的宿主暂存表是**每 stage 32 槽 × 256 字节**，越界与超限载荷一律报错而不是静默丢弃（见同文档 §6.14）
@@ -675,7 +675,18 @@ macOS 侧加载的是经 `dlopen` 的真 `ProbeANE.dylib`；Windows 侧额外钉
   （静态形状 / 线性位置插值 / 线性 alpha，含**小数帧** 59.5）、`seekTime` 秒↔帧换算、**2 倍矩阵 draw 仍锐利**
   （矢量分辨率无关）、play/stop/gotoAndPlay/gotoAndStop 状态机、`dispose` 幂等、内嵌 base64 图片资产、
   文字层包围盒与覆盖、三条失败路径（非法 JSON / 错类型 / 空实例）。期望值来自 **Skottie 自己的参考渲染**
-  （AIR 无对照物）；web 侧浏览器实跑同样 36/36。附 `lottie.build.json` 与三份素材。见 `docs/zh-cn/lottie.md`
+  （AIR 无对照物）；Windows x64 实机与 macOS 同为 36/36（并与同平台 Skottie 直驱基准逐字节 0 差异），
+  web 侧浏览器实跑同样 36/36。附 `lottie.build.json` 与三份素材。见 `docs/zh-cn/lottie.md`
+- `examples/lottie-window/` — **Lottie 窗口版 demo**（阶段四百九十）：真实 `--air-app` 窗口（480×360 / x64 / `<renderMode>direct</renderMode>` ⇒ Windows 走 D3D12 GPU 光栅），
+  把 `Lottie` 加上舞台并循环播放，内嵌 **5 份**素材（含两份下载的纯矢量素材）并按内在尺寸等比缩放到舞台；点击 / `↓` 下一份、`↑` 上一份、`1`–`5` 直跳、空格暂停、`←` `→` 逐帧、`R` 重播。它存在的原因是无头的
+  `examples/lottie.as` 证明不了显示列表路径 —— 落地时抓到一个真实缺陷：帧号在推进、对象级 draw 与参考逐字节
+  一致，但合成器一直上屏旧烘焙，因为 Lottie 改的是自己的像素、不经过任何字段写，所以从不标脏。现已在五个
+  内容变化点补上渲染失效；修后 stage 合成帧 f0/f30 与参考均 **0/40000**，真实截屏确认移动层在动。套件对它
+  只做**编+链**。阶段四百九十一·续把它切到 GPU（D3D12）并用 `ASC_GPU_DUMP` 回读后备缓冲实测，画面与 CPU 一致。见 `docs/zh-cn/lottie.md` §6.7 / §6.9
+- `examples/lottie-stage.as` — **无头上屏 Lottie 回归**（阶段四百九十一）：把 `Lottie` 放上无头 `Stage`，用
+  `stage.render` 泵进自动烘焙态，再对**合成后的 stage** 像素在每个内容变化点（`gotoAndStop` / `seekTime` /
+  `play`+`tickLotties()` / `dispose`）之后做断言。它是窗口版 demo 手工证据的自动化那一半：没有渲染失效时
+  断言读到的就是烘焙那一帧（撤掉标脏即红）。附 `lottie-stage.build.json`。见 `docs/zh-cn/lottie.md` §6.8
 - `examples/s3d-mrt.as` — **MRT 多附件**（MRT 轮 v0.4.454）：`setRenderToTexture` 第 5 参 `colorOutputIndex`
   （AIR 真实签名，默认 0）；手写 AGAL2 字节码的 `oc0`+`oc1` 双输出 ⇒ 采样回读 rt0 红 / rt1 绿（D3D12 像素级）；
   单 `oc` + 双 slot ⇒ 整笔 draw 静默丢弃但 clear 保留；`#3770`（范围，先于 profile 检查）/ `#3779`（纯 C）/

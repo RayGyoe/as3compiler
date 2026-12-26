@@ -234,6 +234,59 @@ export function checkLottie(): string[] {
     ok(winLibs.includes(l), `the Windows native link set must carry ${l}.lib (headless too)`);
   }
 
+  // ---- on-stage invalidation: every content-changing site marks render-dirty ----
+  // A Lottie changes its pixels WITHOUT any field write, so nothing else invalidates
+  // it: the compositor keeps the bake it made when the object was last dirty. Measured
+  // on a real window before this was pinned: the picture froze at ~frame 4.5 while
+  // currentFrame read 0, the object-level BitmapData.draw(lt) matched the reference
+  // byte-for-byte, and two screenshots a second apart had the moving layer in the same
+  // place. The headless example cannot see it (BitmapData.draw repaints directly),
+  // which is why a whole stage shipped with the animation invisible on stage.
+  // Bodies are emitted as `static void Lottie_x(...) {`, and the PROTOTYPES come
+  // earlier in the file, so anchor on the definition (with its brace) and cut at the
+  // next definition line -- an indexOf on the bare name would land on a prototype.
+  const bodyOf = (sig: string): string => {
+    const i = on.indexOf(sig);
+    if (i < 0) return '';
+    const rest = on.slice(i + sig.length);
+    const end = rest.search(/\n(static )?(void|double|bool|char\*|Lottie\*|as_value) /);
+    return end < 0 ? rest : rest.slice(0, end);
+  };
+  const advance = bodyOf('void Lottie__advance(void* _this) {');
+  ok(advance.includes('sk_lottie_seek_frame(o->_h, f);') && advance.includes('as_mark_dirty((DisplayObject*)o);'),
+    'the per-frame advance must mark the object render-dirty (else on-stage playback freezes)');
+  ok(/void Lottie_seekFrame\([^)]*\)[^{]*\{[^}]*as_mark_dirty\(\(DisplayObject\*\)o\);/.test(on),
+    'seekFrame must mark the object render-dirty');
+  ok(/void Lottie_seekTime\([^)]*\)[^{]*\{[^}]*as_mark_dirty\(\(DisplayObject\*\)o\);/.test(on),
+    'seekTime must mark the object render-dirty');
+  ok(bodyOf('void Lottie_load(void* _this, as_value source, char* basePath) {')
+       .includes('as_mark_dirty((DisplayObject*)o);'),
+    'load must mark render-dirty (the box and its pixels just appeared)');
+  ok(bodyOf('void Lottie_dispose(void* _this) {').includes('as_mark_dirty((DisplayObject*)o);'),
+    'dispose must mark render-dirty (the pixels just went away)');
+  ok(!plain.includes('Lottie_seekFrame'), 'a default build must not emit a Lottie seekFrame');
+
+  // ---- tickLotties(): the headless twin of the frame boundary's Lottie tick ----
+  // A headless example has no frame loop, so without this hook the per-frame
+  // advance path -- the one whose missing invalidation froze a PLAYING animation
+  // on stage -- could never be asserted (examples/lottie-stage.as pumps it). It
+  // must stay gated: a default build has neither the class nor the tick, so the
+  // name has to remain unknown there rather than emit a call to a missing symbol.
+  const TICK_SRC = `
+package {
+  public class TickProbe {
+    public function TickProbe() { tickLotties(); }
+  }
+}
+`;
+  const tickOn = generateC(parse(TICK_SRC), [], [], undefined, [], undefined, undefined, [], ['lottie']).c;
+  ok(tickOn.includes('as_lottie_tick()'), 'tickLotties() must pump the Lottie tick with the feature on');
+  let tickThrew = false;
+  try { generateC(parse(TICK_SRC), [], [], undefined, [], undefined, undefined, [], []); } catch (e) {
+    tickThrew = /tickLotties/.test(String((e as Error).message ?? e));
+  }
+  ok(tickThrew, 'a default build must not know tickLotties() (no Lottie class, no tick)');
+
   console.log(`[lottie] ${n} checks, ${fails.length} failed`);
   return fails;
 }

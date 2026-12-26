@@ -263,7 +263,9 @@ AIR 完全没有对应物（`flash.display` 里没有矢量动画播放器）。
   的原因：SVG 蹭到了现成的 `Loader → Bitmap` 面，在 `symbols.ts`/`emit.ts` 零改动。
 
 **验收基准不是 `adl`**（AIR 无对照物），而是 **Skottie 自己的参考渲染**逐帧对账；
-文字包围盒两端逐字相同，覆盖像素数 native 263 / web 259（FreeType vs CoreText 抗锯齿，已定 ±6 容差）。
+文字包围盒四端逐字相同（macOS / iOS / Windows / web），覆盖像素数随平台字体光栅器变：
+macOS CoreText 263 / iOS CoreText 263 / Windows GDI 278（DirectWrite 臂 275）/ web FreeType 259，
+示例钉实测跨度带 250..290（Windows 收口见 `lottie.md` §6.2 与阶段四百八十九）。
 
 ### 4.3 E3 — 多格式图片解码 —— ✅ **已完成（默认拒绝 + `--features formats`）**
 

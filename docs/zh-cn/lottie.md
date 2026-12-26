@@ -1,8 +1,9 @@
 # Lottie 矢量动画（E2 —— ✅ 已实现，opt-in `--features lottie`）
 
-> **状态：已完成（阶段四百七十五，v0.4.456）。** `flash.display.Lottie` 在 native、web 与
-> iOS 三端都已实装：`examples/lottie.as` **36 断言全绿**（macOS 实机），web 侧在浏览器里同样
-> **36/36、stderr 空**，iOS 侧在**模拟器与真机**上同样 **36/36、exit 0**。默认构建里**这个类
+> **状态：已完成（阶段四百七十五，v0.4.456；Windows 实机收口见阶段四百八十九）。**
+> `flash.display.Lottie` 在 native、web 与 iOS 三端都已实装：`examples/lottie.as` **36 断言全绿**
+> （macOS 实机），web 侧在浏览器里同样 **36/36、stderr 空**，iOS 侧在**模拟器与真机**上同样
+> **36/36、exit 0**，Windows x64 实机同样 **36/36**（v0.4.471）。默认构建里**这个类
 > 根本不存在**（整类闸门），符号面与 AIR 逐字同构。
 >
 > **验收基准不是 `adl`**：AIR 完全没有矢量动画播放器，没有可对照的运行时。基准是
@@ -137,6 +138,23 @@ Lottie 是矢量，它的同类是 `Shape`/`Graphics`，不是 `Bitmap`/`Video`�
 
 `cacheAsBitmap` / auto-bake 的快照在 `DisplayObject._cache_image`。Lottie 作为 DisplayObject
 自动参与这套机制，**未自造缓存**。
+
+### 3.4 CPU 还是 GPU：跟随窗口后端，Lottie 自身没有开关
+
+`vendor/skia_glue.cc` 的 `sk_lottie_render()` 只有一行透传 —— `a->render((SkCanvas*)canvas, &dst)`。
+Skottie 的矢量指令画进**合成器递给它的那个 canvas**，所以光栅落在 CPU 还是 GPU 由**窗口后端**决定，
+与 `--features lottie` 无关：
+
+| 场景 | canvas | Lottie 在哪光栅 |
+|---|---|---|
+| 窗口 `<renderMode>cpu</renderMode>` | CPU 光栅面 + 流式纹理 | CPU |
+| 窗口 `<renderMode>direct</renderMode>` / `gpu`（`ASC_RENDER_WINGPU`：Windows D3D12 / macOS Metal / web WebGL2） | GPU 后端面（共享 `GrDirectContext`） | GPU（Skia GPU 后端） |
+| 无头（`stage.render` / `BitmapData.draw` / `lottie.as` / `lottie-stage.as`） | CPU 光栅面 | CPU |
+| **烘焙面**（auto-bake / `cacheAsBitmap`） | **恒为 CPU 光栅**（§3.1） | CPU |
+
+播放中的 Lottie **每帧标脏**（§6.7），按自动烘焙「每帧动就落 live」的规则不会留在烘焙态，所以正常播放时
+它直接画进窗口 canvas —— GPU 构建下就是 GPU；只有显式 `cacheAsBitmap` 或静止后被自动烘焙时，才走那张
+恒 CPU 的烘焙位图。GPU 上屏的实测见 §6.9。
 
 ---
 
@@ -287,11 +305,23 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
 | | 白色字形像素数 | 包围盒 x | 包围盒 y |
 |---|---|---|---|
 | 参考（macOS CoreText） | **263** | 60…139 | 83…99 |
-| 我们 native | **263** | 60…139 | 83…99 |
+| 我们 native（macOS） | **263** | 60…139 | 83…99 |
 | 我们 web（注入 Arial.ttf，FreeType） | **259** | **60…139** | **83…99** |
+| 我们 native（Windows x64，GDI 主层） | **278** | **60…139** | **83…99** |
+| 参考（Windows x64，Skottie 直驱 + GDI） | **278** | 60…139 | 83…99 |
+| 参考（Windows x64，Skottie 直驱 + DirectWrite） | 275 | 60…139 | 83…99 |
 
-**包围盒两端逐字相同**，差的 4 个像素是抗锯齿覆盖度。故示例对包围盒钉**精确值**、
-对像素数钉 **±6** 容差带（两端都落在内）。这是**实测定的容差**，不是拍的。
+**包围盒四端逐字相同**；差的像素是抗锯齿覆盖度，不是几何。
+
+Windows 的 278 **不是我们的渲染偏差**：`temp/lottie-probe/ref.cc` 在同一台机器上**直驱 Skottie**
+（GDI 字体管理器，与 glue `SkAirFontMgr` 的主层同源），与我们的 `BitmapData.getPixel32` 逐字节比对
+200×200 = 40000 像素：**差异 0 字节**——文字层 f0 与形状层 f0/f30/f45/f59.5 五个用例全部 0 差异。
+同法与 DirectWrite 臂比是 292 像素不同（另一个光栅器，不是缺陷）；**不设字体管理器**时文字层整体
+消失（count=0），正好印证 §6.5 坑 2。
+
+故示例对包围盒钉**精确值**、对像素数钉**实测跨度带 250..290**（四端实测 259 / 263 / 275 / 278）。
+这是**按实测定的带**，不是迁就某台机器：层被丢掉（0）或换错字体（数百偏差）仍然必红。
+（此前是 `263 ± 6`，只覆盖 macOS 与 web 两端；Windows 收口时按四端实测值重定，见阶段四百八十九。）
 
 ### 6.3 图片资产（M2）
 
@@ -317,13 +347,150 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
 
 ### 6.6 跨端差异汇总
 
-| 项 | native | web |
-|---|---|---|
-| 形状/插值/alpha | 与参考逐字一致 | 与参考逐字一致 |
-| 文字包围盒 | 60…139 / 83…99 | **相同** |
-| 文字覆盖像素 | 263 | 259（FreeType vs CoreText 抗锯齿） |
-| 字体来源 | 平台字体管理器（CoreText / GDI+DirectWrite） | **必须注入** TTF（沙箱无系统字体） |
-| 归档 | 早已在链接表 | 本阶段重编 + gated |
+| 项 | native（macOS） | native（Windows x64） | web |
+|---|---|---|---|
+| 形状/插值/alpha | 与参考逐字一致 | 与参考**逐字节**一致（4 帧均 0/40000） | 与参考逐字一致 |
+| 文字包围盒 | 60…139 / 83…99 | **相同** | **相同** |
+| 文字覆盖像素 | 263 | 278（GDI；DirectWrite 臂 275） | 259（FreeType vs CoreText 抗锯齿） |
+| 字体来源 | CoreText | GDI 主层 + DirectWrite 逐字符回退（`SkAirFontMgr`） | **必须注入** TTF（沙箱无系统字体） |
+| 归档 | 早已在链接表 | 两套已 vendored（无 `lib` 前缀） | 本阶段重编 + gated |
+
+### 6.7 窗口版 demo 与「上屏不动」缺陷（阶段四百九十）
+
+`examples/lottie.as` 是**无头**的：它只把 `Lottie` 画进 `BitmapData` 做像素断言，从不碰
+`Stage`/`addChild`/窗口。所以它**无法区分**「显示列表里的 Lottie 正常」与「帧号在推进、但合成器
+一直拿旧烘焙上屏」。阶段四百九十补了 `examples/lottie-window/`（`--air-app`，480×360，x64，
+CPU 光栅；点击切素材 / 空格暂停 / 左右键逐帧 / `R` 重播），并用它**抓到一个真实缺陷**。
+
+**症状**：AS3 侧 `currentFrame` 按墙钟正常推进并正确循环；对象级 `BitmapData.draw(lt)` 与参考
+**0/40000** 逐字节一致；但 stage 回读在 `currentFrame == 0` 时与参考的**第 4.5 帧**完全一致，
+连续 dump、下一 app frame、显式 `seekFrame(0)` 三者逐字节相同；真实系统截屏相隔约 1 秒，红色静态
+块位置一致，**绿色移动块位置也完全一致**（两次均 `bbox=328,364,386,422`），蓝色块不存在。
+
+**根因**：Lottie 改的是自己的**像素**，不经过任何字段写（`x/y/bitmapData/text`…），所以没有任何
+setter 会替它调 `as_mark_dirty`；而 `as_mark_dirty` 正是失效自身与全部祖先烘焙的那条路。阶段
+四百七十五的发射里**一处都没有**（`Lottie__advance` / `seekFrame` / `seekTime` / `load` / `dispose`
+全部只动句柄），于是合成器抱着「对象最后一次变脏时」的那份烘焙不放。
+
+**修法**：五个内容变化点各补一次 `as_mark_dirty((DisplayObject*)o)`（推进 / `seekFrame` /
+`seekTime` / `load` 内容出现 / `dispose` 内容消失）。用 `as_mark_dirty` 而不是 `as_mark_moved`：
+后者只失效祖先、保留自身烘焙，那是给**纯平移**（内容不变）省重光栅用的，而这里内容本身变了。
+
+**修后实测**（同机、同参考基准、stage 合成帧按背景 over 合成后比较）：
+
+| 对比 | 差异像素 |
+|---|---|
+| stage dump f0 vs 参考 f0 | **0 / 40000**（opaque 4100/4100、clear 35900/35900 逐字相同） |
+| stage dump f30 vs 参考 f30 | **0 / 40000** |
+| 文字层 stage f0 | opaque 4378/4378、clear 35256/35256 逐字相同；edge 366/366 在 ±1 内（最大通道差 1） |
+| 框外背景 | 0 差异 |
+
+真实系统截屏（相隔约 1 秒）：绿色移动块 x 从 `437..472` 变为 `410..446`（y 不变），红色静态块两次
+包围盒完全相同 —— **上屏画面确实在动**。修前拟合到第 4.5 帧的 dump，修后拟合回第 0 帧且 0 差异。
+
+**为什么无头示例发现不了**：`BitmapData.draw(lt)` 走的是直接重画路径，不经过合成器的烘焙与失效，
+所以阶段四百七十五的 36 断言全绿也照样能带病上线。窗口版 demo 的自动化覆盖是**编+链**（套件不开
+窗口，`test/examples.ts` 里与 `touch/` 同款 scratch 暂存——`--air-app` 会在描述符旁重生
+build.json；素材要按 `../../lottie-assets` 的相对深度一并暂存到 fixture 旁边），上屏运动由人工
+截屏 + stage 像素回读验。`unit: lottie/` 为此从 68 钉加到 **74 钉**（五个内容变化点逐个钉住渲染
+失效，且默认构建仍不得发射 `Lottie_seekFrame`）。
+
+**顺带记录的编译器缺口**：demo 里 `new Assets.anim()`（跨文件**限定名** `new`）不会把 `Assets.as`
+拉进 `--air-app` 的可达闭包，报 `unknown class 'Assets.anim'`；demo 改用 `Class` 字段保存嵌入类再
+`new c()` 绕过。缺口本身**未修**，已记入 `TODO.md` 的 `### 遗留待开发`。
+
+（这两点阶段四百九十一都已处理：限定名 `new` 缺口已修，见 §6.8；demo 已切到 GPU、扩到五份素材并加上
+切换键位，见 §6.9。）
+
+### 6.8 无头上屏回归、限定名 `new` 的可达闭包、Windows x86（阶段四百九十一）
+
+**上屏失效的自动化回归**。§6.7 的验收是一次性实测（stage 像素回读 + 真实截屏），而窗口不能进套件，所以
+阶段四百九十一补了 `examples/lottie-stage.as`：把 `Lottie` 放上**无头 `Stage`**，用 `stage.render(...)` 跑每帧
+指纹 pass（离屏下唯一能进入自动烘焙态的入口），再对**合成后的 stage**（`BitmapData.draw(stage)`，与窗口同一趟
+渲染走查、同一批烘焙）逐个断言内容变化点：
+
+| 内容变化点 | 断言 |
+|---|---|
+| 初始（静止 6 帧 ⇒ 已烘焙） | f0 红 (40,40) / 绿 (40,120) / 蓝 (150,40) 逐字命中参考几何 |
+| `gotoAndStop(30)` | 绿走到 (100,120)，且 (40,120) 不再是绿（**烘焙必须失效**） |
+| `seekTime(1.0)` | 同上（秒入口，另一条失效路径） |
+| `play()` + `tickLotties()` | 推进后合成像素与烘焙帧**不同**（实测 2140 像素变化） |
+| `dispose()` | 合成后的 stage 上红/绿都不再存在 |
+
+**钉子有牙齿**：把 `src/emit.ts` 里那五处 `as_mark_dirty` 临时撤掉重跑，示例在第二条就红
+（`FAIL f30 green moved = 0 (expected 4278255360)` —— 合成结果停在烘焙那一帧），恢复后重新全绿。
+
+**`tickLotties()`**：新增的无头测试钩子（与既有 `tickTimers` / `tickFrame` / `tickMovieClips` 同族），泵的正是
+窗口帧边界 `Stage_dispatchFrame` 泵的 `as_lottie_tick()`。**按开关 gated**：默认构建既没有 `Lottie` 类也没有
+tick，该名字必须保持「未知」（钉子：默认构建编译 `tickLotties()` 必报 `undefined variable 'tickLotties'`）。
+没有它，无头示例永远到不了「每帧推进」那条路径 —— 而那正是把播放中的动画冻在 stage 上的那条。
+
+**限定名 `new` 的可达闭包缺口（已修）**：`new Assets.anim()` 读的是 `Assets.anim` 这个 **Class 值**，所以带点名
+不是 FQN，`src/reach.ts` 只解析整名时什么也找不到、被限定的 `Assets.as` 整个不进 `--air-app` 编译面（报
+`unknown class 'Assets.anim'`）。修法：`New` 分支除整名外，把**每个限定前缀**（`Assets.anim` → `Assets`、
+`a.b.C` → `a.b` + `a`）也收成引用边（新助手 `qualifierPrefixes`，`Vector.<T>` 形式跳过）；带点前缀在
+`resolveInto` 里只匹精确 FQN，不会把同短名类拖进来。钉子组 `unit: reach/qualified-new-member`（含归因：删掉
+那行 `new`、只留 `import` 时限定类必须掉；撤掉修复即红）。`examples/lottie-window/` 已改回直接
+`new Assets.anim()`，实跑确认上屏仍在动（两次截屏移动层 x 由 `441..478` 变 `419..454`）。
+
+**Windows x86 实机**：`examples/lottie.as` 以 `architecture: "32"`（`i686-pc-windows-msvc`，产物
+`IMAGE_FILE_MACHINE_I386`）编+链+运行，**36/36**；文字层 `count=278 bbox=60,139,83,99`，与 x64/GDI 逐字相同。
+窗口版 demo 只在 x64 上跑过（合成器路径与位宽无关，未在 x86 上重复）。
+
+### 6.9 窗口版 demo 切到 GPU、五份素材与动画切换（阶段四百九十一·续）
+
+**demo 现状**：`examples/lottie-window/` 的描述符改成 `<renderMode>direct</renderMode>`（Windows 走 D3D12、
+macOS 走 Metal），`Assets.as` 嵌 **5 份**素材，`Main.as` 支持动画切换并按内在尺寸**等比缩放**到舞台
+（两份下载素材是 609×812 与 512×512，舞台只有 480×360；矢量缩放不糊，§3.1）。
+
+| 键 | 动作 |
+|---|---|
+| 点击 / `↓` | 下一份 |
+| `↑` | 上一份 |
+| `1`–`5` | 直接跳到第 N 份 |
+| `空格` | 播放 / 暂停（切换素材时保持） |
+| `←` / `→` | 逐帧（并暂停） |
+| `R` | 从第 0 帧重播 |
+
+| # | 素材 | 尺寸 | fps / 帧数 | 特征 |
+|---|---|---|---|---|
+| 1 | `anim.json` | 200×200 | 30 / 60 | 三层纯色（静止 / 移动 / 淡出），`lottie.as` 的断言对象 |
+| 2 | `anim-image.json` | 200×200 | 30 / 60 | 内嵌 base64 图片资产 |
+| 3 | `anim-text.json` | 200×200 | 30 / 60 | 文字层（需要字体） |
+| 4 | `Confetti Effects Lottie Animation.json` | 609×812 | 60 / 241 | 嵌套**预合成**（3 个顶层图层 + 5 个 precomp 资产），无字体 / 图片 / 表达式 / 遮罩 |
+| 5 | `Error 404.json` | 512×512 | 60 / 360 | 75 个形状图层，无资产 |
+
+后两份是下载素材，纯矢量：没有 `fonts` / `chars`、没有带 `p` 的图片资产、没有 `ef` 表达式、没有遮罩，
+所以不需要 §9 里任何一条「未做」能力。
+
+**实测（Windows x64，D3D12）**
+
+- **构建**：5 个 `[Embed]` 全部解析（含带空格的文件名），编译命令带 `ASC_RENDER_WINGPU=1` +
+  `ASC_RENDER_D3D=1` + `d3d12`。
+- **切换**：`keybd_event` / `SendKeys` 在这台机器上不可靠（焦点被别的窗口抢走时按键直接丢失），所以用
+  `PostMessage(WM_KEYDOWN/WM_KEYUP)` 直投窗口，并**先点一下窗口拿到键盘焦点**。日志逐条命中：
+  `1`→shapes、`2`→image、`3`→text、`4`→confetti（`size=609x812 duration=4.0167 fps=60 frames=241`）、
+  `5`→error404（`size=512x512 duration=6 fps=60 frames=360`）；`↓` / `↑` 前后翻；`空格` 暂停
+  （`playing=false`）；`R` 重播（`playing=true`，帧号从 0 起）。
+- **输入探针**（`temp/lottie-probe/keys-probe`，与 demo 同款窗口）：`↑`38 `↓`40 `←`37 `→`39 `空格`32
+  `1`49 … `5`53 全部按 AIR keyCode 到达；不先聚焦时注入的按键**全部丢失**（属焦点问题，不是运行时缺陷）。
+- **GPU 回读**：用 `ASC_GPU_DUMP` 直接读 D3D12 后备缓冲（464×321，绕开桌面截屏被别的窗口阴影污染），
+  三份素材逐一核对 —— shapes：背景整列 `(32,32,32)`、红 / 绿块 **100% 填充**且整列为 `(255,0,0)` /
+  `(0,255,0)`、蓝块按 alpha 合成；confetti 与 error404 目视确认粒子、「Oops! 404」文字与机器人完整上屏。
+  **GPU 与 CPU 画面一致**：先前截屏里看到的「绿块底部渐暗」是另一个窗口的阴影压在客户区上，回读里绿块是纯色。
+
+**两条如实报明的发现（均未修）**
+
+1. **标点键的 `keyCode` 是 0**：`[` / `]` 只有 `charCode`（91 / 93）。`vendor/window_glue.cc` 的
+   `sk_air_keycode` 只映射 `a–z`、`0–9` 与具名键；而 `src/symbols.ts` 已按 AIR 全表声明
+   `Keyboard.LEFTBRACKET = 219` / `RIGHTBRACKET = 221`（另有 `;`=186、`=`=187、`,`=188、`-`=189、
+   `.`=190、`/`=191、`` ` ``=192、`\`=220、`'`=222）。即 AS3 侧常量在、平台映射缺 —— demo 因此**不用**
+   `[` / `]` 而改用 `↑` / `↓`。补映射前需按 §2.4 以 `adl` 复核。
+2. **stage 与客户区尺寸差 ⇒ 右侧白边**：描述符的 `<width>480</width><height>360</height>` 是**含边框**的
+   窗口尺寸，客户区实测 464×321（D3D12 swapchain 同为 464×321），而 `stage.stageWidth/Height` 仍报
+   480×360；内容按 `321/360` 等比缩放后**左上对齐**，右侧余约 36 px 未绘制，截屏与 GPU 回读里都是纯白
+   `(255,255,255)`。**CPU 与 GPU 两端一致**（CPU 端截屏的深色背景同样只到约 427 逻辑像素），属窗口尺寸
+   口径问题，与 Lottie 无关。
 
 ---
 
@@ -343,7 +510,7 @@ Lottie 的自写 `ResourceProvider`（M2）是**第一个**，于是第一次 lo
   （`build-tools/skia-src`），`modules/skottie/**` 直接可达，**不需要** macOS/web 那 6 个
   vendored 头。实测：模拟器与真机窗口臂均 `RESULT passed=36 failed=0`、exit 0（真机为
   iPhone 17 Pro Max / iOS 27.3）；文字层两端都是 `count=263 bbox=60,139,83,99`，与 macOS
-  CoreText **逐字相同**（iOS 同为 CoreText + Arial，±6 容差带无需放宽）。无窗口形态同样可用：
+  CoreText **逐字相同**（iOS 同为 CoreText + Arial，与 macOS 落在同一个值上）。无窗口形态同样可用：
   `--ios-headless` 配这份清单在模拟器上跑出同样的 36/36（链接集由 `applyIosBaseArm` 清洗，
   只链 iOS Skia 树）。
 
@@ -377,7 +544,10 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `examples/lottie.as` | **36 断言**：元信息 / 三图层逐帧像素 / 小数帧 / seekTime / 矢量缩放 / play-stop-goto 状态机 / dispose 幂等 / 内嵌图片资产 / 文字包围盒与覆盖 / 三条失败路径 / 空实例安全 |
 | `examples/lottie.build.json` | native 清单，`features: ["lottie"]` |
 | `test/examples.ts` | `'lottie.as': ['--manifest', …]`（web 不进并发池：需 emsdk + HTTP 服务，已另行实机验收） |
-| `unit: lottie/`（`test/unit/lottie.ts`） | **68 钉**：开关登记与两端可用 / 默认构建类不存在且无渲染分支 / 开后 vtable+方法体+tick+render / 整类闸门形状 / **seek 在交出手柄前** / 不用废弃 seek / seam 双分支与响亮 stub / GC 根 walk / 终结器 kind 2 与 h+1 编码 / dispose 双释放守卫 / **ByteArray 走 super 链** / 四处发射点 gated / 渲染分支不经 BitmapData / **SK_RELEASE 对齐** / web 归档 gated / 6 个 vendored 头 / macOS+wasm 与 Windows×2 四个归档集 / **Windows 绝对路径解析** / **Windows native 链接集含三归档** / **iOS 臂可达**（out 目录枚举 `.a` / include 根是 Skia 源码树 / 推 `ASC_USE_SKIA=1` / 编译行带 `effectiveDefines(cfg)` / `--target ios` 改写先于 `validateFeatures`） |
+| `examples/lottie-window/` | 窗口版 demo（`--air-app` + `--features lottie`）；**自动化只编+链**，上屏运动靠人工截屏 + stage 像素回读（§6.7） |
+| `examples/lottie-stage.as` + `lottie-stage.build.json` | **无头上屏回归**（§6.8）：无头 `Stage` + `stage.render` 进自动烘焙态，断言合成后 stage 像素在 `gotoAndStop` / `seekTime` / `play`+`tickLotties` / `dispose` 之后都真的变了；撤掉五处标脏即红 |
+| `unit: lottie/`（`test/unit/lottie.ts`） | **76 钉**：开关登记与两端可用 / 默认构建类不存在且无渲染分支 / 开后 vtable+方法体+tick+render / 整类闸门形状 / **seek 在交出手柄前** / 不用废弃 seek / seam 双分支与响亮 stub / GC 根 walk / 终结器 kind 2 与 h+1 编码 / dispose 双释放守卫 / **ByteArray 走 super 链** / 四处发射点 gated / 渲染分支不经 BitmapData / **SK_RELEASE 对齐** / web 归档 gated / 6 个 vendored 头 / macOS+wasm 与 Windows×2 四个归档集 / **Windows 绝对路径解析** / **Windows native 链接集含三归档** / **iOS 臂可达**（out 目录枚举 `.a` / include 根是 Skia 源码树 / 推 `ASC_USE_SKIA=1` / 编译行带 `effectiveDefines(cfg)` / `--target ios` 改写先于 `validateFeatures`） / **五个内容变化点逐个钉渲染失效**（`advance` / `seekFrame` / `seekTime` / `load` / `dispose`，§6.7） / **`tickLotties()` 按开关 gated**（开时泵 `as_lottie_tick()`、默认构建必报未知名字，§6.8） |
+| `unit: reach/qualified-new-member`（`test/unit/reach.ts`） | 限定名 `new` 的可达闭包（§6.8）：带点名的 `new` 必须把**限定前缀**也拉进编译面，且只留 `import` 时限定类仍须掉（归因） |
 
 重跑单组：`node --test --test-name-pattern='lottie/' test/unit/lottie.ts`
 
@@ -401,7 +571,14 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | 位域 / `#pragma pack` 等结构体语义 | 不适用（Lottie 无结构体面） |
 | `kDisableTopLevelClipping` | **不开**，与上游默认一致 |
 | 跨线程回调 | 不适用（无回调面） |
-| Windows 实机 | **运行期未实机**：CI 已覆盖编译+链接（`.github/workflows/test.yml` 的 `windows-exe` 编 `examples/lottie.as`，不 `--run`），`unit: lottie/` 钉两套 Windows 归档与 native 链接集；运行期像素与文字层待实机，核对口径见 [`win32.md`](win32.md) §5 第 28 行 |
+| Windows 实机 | **已实机验收**（阶段四百八十九，v0.4.471）：x64 上编+链+运行 `examples/lottie.as` **36/36**；与同平台 Skottie 直驱基准逐字节比对 40000 像素 **0 差异**；文字层覆盖像素 278（GDI）/ 275（DirectWrite）、包围盒与 macOS 逐字相同，容差带按四端实测重定为 250..290（§6.2）。CI `windows-exe` 仍只编+链（不 `--run`） |
+| 上屏（显示列表）路径 | **已修并实测**（阶段四百九十）：内容变化点缺渲染失效导致合成器抱着旧烘焙不放（无头示例看不见），补 `as_mark_dirty` 后 stage 合成帧 f0/f30 与参考均 **0/40000**，真实截屏确认移动层在动（§6.7） |
+| `--air-app` 可达闭包 | **已修**（阶段四百九十一）：跨文件限定名 `new Assets.anim()` 现在把限定前缀也当引用边（`qualifierPrefixes`），demo 已改回直接限定名 `new`（§6.8） |
+| 上屏路径的**自动化**运行期覆盖 | **已补**（阶段四百九十一）：`examples/lottie-stage.as` 在无头 `Stage` 上跑合成后像素断言，五个内容变化点全覆盖且有牙齿（§6.8）；窗口版 demo 仍只编+链 |
+| Windows x86 运行期 | **已实机**（阶段四百九十一）：`architecture: "32"`（`i686-pc-windows-msvc`）编+链+运行 `examples/lottie.as` **36/36**，文字层与 x64/GDI 逐字相同；窗口版 demo 未在 x86 上重复 |
+| 窗口版 demo 的 GPU 上屏 | **已实测**（阶段四百九十一·续）：`<renderMode>direct</renderMode>` 下 D3D12 编+链+运行、动画上屏；`ASC_GPU_DUMP` 回读后备缓冲核对 shapes / confetti / error404，画面与 CPU 一致（§6.9） |
+| 标点键的 `keyCode` | **未做**（阶段四百九十一·续实测）：`[` / `]` 等标点键平台侧只给 `charCode`、`keyCode` 为 0，而 `Keyboard.*` 常量已按 AIR 全表声明；补映射前需 `adl` 复核（§6.9） |
+| stage 与客户区尺寸口径 | **未做**（阶段四百九十一·续实测）：描述符 480×360 含边框、客户区 464×321，而 `stage.stageWidth/Height` 仍报 480×360 ⇒ 内容等比缩放后左上对齐、右侧余约 36 px 白边；CPU / GPU 两端一致（§6.9） |
 
 ---
 
@@ -422,4 +599,10 @@ cp out/wasm/lib{skottie,sksg,skresources}.a ../../as3compiler/vendor/skia/lib/wa
 | `src/emit.ts` `as_render_object_content` / `as_bounds_walk` / `as_render_bounds` | 三处 Lottie 分支 |
 | `src/runtime.ts:12384` | bake 面恒 CPU raster（否掉 BitmapData 中转的依据） |
 | `vendor/skia_glue.cc` `ASC_USE_LOTTIE` 块 | 胶水与 13 个 `sk_lottie_*` |
+| `src/emit.ts` `Lottie__advance` / `Lottie_seekFrame` / `Lottie_seekTime` / `Lottie_load` / `Lottie_dispose` | 五个内容变化点的渲染失效（§6.7） |
+| `src/emit.ts` `tickLotties`（`emitGlobalCall`） | 无头测试钩子，泵 `as_lottie_tick()`；按 `lottie` 开关 gated（§6.8） |
+| `src/reach.ts` `qualifierPrefixes` / `New` 分支 | 限定名 `new` 的限定前缀引用边（§6.8） |
+| `examples/lottie-window/`（`app.xml` / `src/Main.as` / `src/Assets.as`） | 窗口版 demo（§6.7；阶段四百九十一·续切到 GPU、五份素材与切换键位见 §6.9） |
+| `examples/lottie-assets/Confetti Effects Lottie Animation.json` / `Error 404.json` | 两份下载素材（纯矢量，§6.9） |
+| `examples/lottie-stage.as` / `examples/lottie-stage.build.json` | 无头上屏回归（§6.8） |
 | `temp/lottie-probe/ref.cc` | **参考渲染基准**（AIR 无对照物） |

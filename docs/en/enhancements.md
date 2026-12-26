@@ -301,8 +301,10 @@ Two key decisions:
   the existing `Loader → Bitmap` surface and changed neither `symbols.ts` nor `emit.ts`.
 
 **The acceptance baseline is not `adl`** (AIR has no oracle) but **Skottie's own reference rendering**,
-reconciled frame by frame. The text bbox is byte-identical on both ends; coverage pixels are 263 native
-vs 259 web (FreeType vs CoreText anti-aliasing, a measured ±6 tolerance).
+reconciled frame by frame. The text bbox is byte-identical on all four ends (macOS / iOS / Windows / web);
+coverage pixels vary with the platform font rasterizer: macOS CoreText 263, iOS CoreText 263,
+Windows GDI 278 (the DirectWrite arm gives 275), web FreeType 259 — the example pins a measured span of
+250..290 (Windows closure: `lottie.md` §6.2 and stage 489).
 
 ### 4.3 E3 — Multi-format image decoding — ✅ **done (default-refuse + `--features formats`)**
 

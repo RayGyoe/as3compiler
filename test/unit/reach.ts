@@ -850,6 +850,68 @@ function checkAsClassPathCli(): string[] {
   return c.done();
 }
 
+// ---- a qualified `new` whose trailing segment is a STATIC MEMBER --------------
+//
+// `new Assets.anim()` instantiates the Class VALUE held by `Assets.anim` (an
+// `[Embed]` asset class), so the dotted name is not an FQN: resolving it alone
+// finds nothing and the qualifier's own file never enters the closure -- the build
+// then reports `unknown class 'Assets.anim'`. mxmlc keeps `Assets`, so every
+// qualifier prefix is a reference edge. Measured by examples/lottie-window/, which
+// had to work around the gap with Class fields until it was fixed.
+function checkQualifiedNewMember(): string[] {
+  const c = checker('reach-qnew');
+  const dir = join(FIXTURE_ROOT, 'qnew');
+  const srcDir = join(dir, 'src');
+  const SOURCES: [string, string][] = [
+    ['app/Main.as', `package app {
+  import app.Assets;
+  public class Main {
+    public function Main():void {
+      var b:Object = new Assets.anim(); // m-qnew
+      trace(b);
+    }
+  }
+}
+`],
+    ['app/Assets.as', `package app {
+  public class Assets {
+    public static const anim:Class;
+  }
+}
+`],
+    ['app/Dead.as', `package app {
+  public class Dead { public function Dead():void { } }
+}
+`],
+  ];
+  const run = (mainSource: string): { kept: string[]; dropped: string[] } => {
+    rmSync(dir, { recursive: true, force: true });
+    const asFiles: string[] = [];
+    for (const [rel, source] of SOURCES) {
+      const p = join(srcDir, rel);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, rel === 'app/Main.as' ? mainSource : source);
+      asFiles.push(p);
+    }
+    const result = computeReachable(prepareReachFiles(asFiles, srcDir), 'app.Main');
+    return { kept: result.kept.map(short).sort(), dropped: result.dropped.map(short).sort() };
+  };
+
+  const withNew = run(SOURCES[0][1]);
+  c.check('a qualified `new` on a static member keeps the QUALIFIER class',
+    withNew.kept.includes('Assets') && withNew.kept.includes('Main'));
+  c.check('...and still drops what nothing references',
+    withNew.dropped.join(',') === 'Dead');
+  // Attribution: `import app.Assets` alone is not an edge, so removing the one
+  // `new Assets.anim()` line must drop Assets -- otherwise the pin above would pass
+  // on the import rather than on the qualified `new`.
+  const without = run(SOURCES[0][1].replace(/[^\n]*\/\/ m-qnew\n/, ''));
+  c.check('without the qualified `new` the qualifier class drops (the import is not an edge)',
+    without.dropped.includes('Assets') && !without.kept.includes('Assets'));
+  return c.done();
+}
+
+registerGroup('unit: reach/qualified-new-member', checkQualifiedNewMember);
 registerGroup('unit: reach/closure', checkClosure);
 registerGroup('unit: reach/edge', checkAttribution);
 registerGroup('unit: reach/prepare', checkPrepare);
