@@ -6148,3 +6148,192 @@ function checkFreeFunctionImportScope(): string[] {
   return bad;
 }
 registerGroup('unit: emit/FreeFunctionImportScope', checkFreeFunctionImportScope);
+
+// ---- 阶段四百九十八: a default parameter value is DECLARED in the callee ----
+//
+// AIR (mxmlc + adl 51.4.1, temp/refdefault/probe.cjs c1-c20 and probe2.cjs
+// d1-d12) evaluates a default in the DECLARING scope and accepts only a
+// compile-time constant there: own static const, const arithmetic, Math.PI,
+// another class's const, a file-level const, int.MAX_VALUE, an instance const,
+// and the callee's const wins over a caller-local or caller-class const of the
+// same name (c18/c19). Instance fields, getters, method calls and `this.v` are
+// rejected by mxmlc. Before the fix the default expression was emitted in the
+// CALLER's context: `shape:int = SHAPE_BOX` failed with "undefined variable
+// 'SHAPE_BOX' in class city_Crowd" (asaot3d nyc-m36 DynMesh) and a caller-local
+// `K` silently produced the caller's value.
+// The end-to-end behaviour is pinned by examples/default-arg-scope.as; these are
+// the source-level invariants (which identifier the default emits, that `this`
+// never reaches a call site / thunk, and the rejection messages).
+function checkDefaultArgScope(): string[] {
+  const bad: string[] = [];
+  let ok = 0;
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [defarg] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [defarg] ${label}`); }
+  };
+  const gen = (src: string): string => generateC(parse(src)).c.replace(/\r\n/g, '\n');
+  const genErr = (src: string): string => {
+    try { generateC(parse(src)); return ''; } catch (e) { return String((e as Error).message ?? e); }
+  };
+
+  // (1) A caller-local of the same name must NOT be substituted into the default.
+  const c1 = gen([
+    'class C {',
+    '  private static const K:int = 5;',
+    '  public function f(x:int = K):int { return x; }',
+    '}',
+    'function main():void {',
+    '  var K:int = 999;',
+    '  var c:C = new C();',
+    '  trace(c.f());',
+    '}',
+    'main();',
+    '',
+  ].join('\n'));
+  const calls1 = c1.split('\n').filter((l) => l.includes('C_f(') && !l.includes('static') && !l.includes('args'));
+  check('the call site passes the CALLEE static const, not the caller local',
+    calls1.length > 0 && calls1.every((l) => /C_f\(.*, (\(C_cinit\(\), )?C_K\)\)/.test(l))
+    && !calls1.some((l) => l.includes('999')));
+
+  // (2) A caller CLASS with a const of the same name: the callee  wins.
+  const c2 = gen([
+    'class C2 {',
+    '  private static const K:int = 7;',
+    '  public function f(x:int = K):int { return x; }',
+    '}',
+    'class A2 {',
+    '  private static const K:int = 555;',
+    '  public function run():int { return new C2().f(); }',
+    '}',
+    'trace(new A2().run());',
+    '',
+  ].join('\n'));
+  const call2 = c2.split('\n').find((l) => l.includes('C2_f(') && !l.includes('static')) ?? '';
+  check('a caller-class const of the same name does not leak into the default',
+    call2.includes('C2_K') && !call2.includes('A2_K'));
+
+  // (3) An instance `const` folds to its initializer (no `this` at a call site).
+  const c3 = gen([
+    'class C3 {',
+    '  private const IK:int = 14;',
+    '  public function ic(x:int = IK):int { return x; }',
+    '}',
+    'trace(new C3().ic());',
+    '',
+  ].join('\n'));
+  const calls3 = c3.split('\n').filter((l) => !l.trim().startsWith('static') && !l.includes('args') && /C3_ic\(/.test(l));
+  check('an instance const default folds to its initializer',
+    calls3.some((l) => /C3_ic\([A-Za-z_][A-Za-z0-9_]*, 14\)/.test(l)) && !c3.includes('this->IK'));
+  const dyn3 = c3.match(/static as_value C3_ic__dyn\(void\* _this, as_value\* args, int argc\) \{[\s\S]*?\n\}/)?.[0] ?? '';
+  check('...and the dynamic-call thunk carries the same folded constant',
+    dyn3.includes(': 14)') && !dyn3.includes('this->'));
+
+  // (4) Constructor default: the shell factory, the direct call and the ctor thunk.
+  const c4 = gen([
+    'class Opt {',
+    '  private static const D:int = 4;',
+    '  public var v:int;',
+    '  public function Opt(v:int = D) { this.v = v; }',
+    '}',
+    'trace(new Opt().v);',
+    '',
+  ].join('\n'));
+  check('the default-constructor shell resolves the class own static const',
+    c4.includes('static Opt* Opt_new_default(void) { return Opt_new(Opt_D); }'));
+  check('the constructor thunk fills the class own static const',
+    /Opt_ctorfn\(void\* env, as_value\* args, int argc\) \{[\s\S]{0,400}?\(argc > 0 \? as_v_int_cast\(args\[0\]\) : Opt_D\)/.test(c4));
+
+  // (5) super(...) fills the BASE class  const default, explicit and implicit.
+  const c5 = gen([
+    'class B5 {',
+    '  protected static const BD:int = 6;',
+    '  public var x:int;',
+    '  public function B5(v:int = BD) { this.x = v; }',
+    '}',
+    'class S5 extends B5 { public function S5() { super(); } }',
+    'class S5b extends B5 { }',
+    'trace(new S5().x + new S5b().x);',
+    '',
+  ].join('\n'));
+  const s5ctor = c5.match(/static void S5_ctor\(S5\* o\) \{[^}]*\}/)?.[0] ?? '';
+  const s5bctor = c5.match(/static void S5b_ctor\(S5b\* o\) \{[^}]*\}/)?.[0] ?? '';
+  check('an explicit super() resolves the base class const default',
+    s5ctor.includes('B5_ctor((B5*)this, B5_BD)'));
+  check('an implicit super() does the same',
+    s5bctor.includes('B5_ctor((B5*)o, B5_BD)'));
+
+  // (6) A free function  default resolves in module scope (file-level const).
+  const c6 = gen([
+    'const TOPX:int = 11;',
+    'function g(x:int = TOPX):int { return x; }',
+    'trace(g());',
+    '',
+  ].join('\n'));
+  check('a free function default reads the file-level const',
+    c6.includes('static const int g_TOPX = 11;') && c6.includes('g(g_TOPX)')
+    && /g\(\(argc > 0 \? as_v_int_cast\(args\[0\]\) : g_TOPX\)\)/.test(c6));
+
+  // (7) `this` is never emitted into a default value.
+  const errThis = genErr([
+    'class T7 {',
+    '  private var v:int = 9;',
+    '  public function f(x:int = this.v):int { return x; }',
+    '}',
+    'trace(new T7().f());',
+    '',
+  ].join('\n'));
+  check('a `this` default is a CodegenError, not a caller-receiver read',
+    errThis.includes("'this' cannot be used in a default parameter value"));
+
+  // (8) The other AIR-rejected forms are refused with a message naming the
+  // parameter  declaration context.
+  const errField = genErr([
+    'class T8a {',
+    '  private var v:int = 3;',
+    '  public function f(x:int = v):int { return x; }',
+    '}',
+    'trace(new T8a().f());',
+    '',
+  ].join('\n'));
+  check('an instance field default is refused as not a compile-time constant',
+    errField.includes("'v' is an instance member; a default parameter value must be a compile-time constant")
+    && errField.includes('(default value of a parameter of T8a)'));
+  const errGetter = genErr([
+    'class T8b {',
+    '  public function get gv():int { return 4; }',
+    '  public function f(x:int = gv):int { return x; }',
+    '}',
+    'trace(new T8b().f());',
+    '',
+  ].join('\n'));
+  check('a getter default is refused',
+    errGetter.includes("getter 'gv' cannot be used in a default parameter value")
+    && errGetter.includes('(default value of a parameter of T8b)'));
+  const errCall = genErr([
+    'class T8c {',
+    '  public function calc():int { return 8; }',
+    '  public function f(x:int = calc()):int { return x; }',
+    '}',
+    'trace(new T8c().f());',
+    '',
+  ].join('\n'));
+  check('a method-call default resolves in the declaring scope, so the bare name is unknown there',
+    errCall.includes("undefined variable 'calc' in class T8c")
+    && errCall.includes('(default value of a parameter of T8c)'));
+
+  // (9) The declaring-scope binding also covers the static-method-reference thunk
+  // and a base-declared method reached through a subclass.
+  const c9 = gen([
+    'class B9 { protected static const K9:int = 3; public static function s(x:int = K9):int { return x; } }',
+    'class S9 extends B9 { }',
+    'var fn:Function = S9.s;',
+    'trace(fn() + S9.s());',
+    '',
+  ].join('\n'));
+  check('a static-method reference resolves the DECLARING class const',
+    /static as_value B9_s__call\(void\* env, as_value\* args, int argc\) \{[\s\S]*?: B9_K9\)/.test(c9));
+
+  if (ok > 0) console.log(`[defarg] ${ok} default-argument-scope checks passed`);
+  return bad;
+}
+registerGroup('unit: emit/DefaultArgScope', checkDefaultArgScope);

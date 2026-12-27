@@ -496,6 +496,10 @@ export class Emitter {
   // them (see emitShellClasses).
   private shellSingletons: string[] = [];
   private currentClass: string | null = null;
+  // True while emitting a parameter's DEFAULT-VALUE expression (emitDefaultValue).
+  // There is no receiver at a call site / in a thunk, so `this` and instance
+  // members are refused there and an instance `const` folds to its initializer.
+  private inDefaultValue = false;
   // The import table of the FREE FUNCTION being emitted (null inside a class).
   // A free function has no `currentClass`, so `rt`/`ann` used to fall through to
   // the global last-wins short-name table -- which answers with whichever file
@@ -3899,7 +3903,7 @@ export class Emitter {
         continue;
       }
       const defaults = params
-        .map((p) => this.convert(this.emitExpr(p.defaultValue!), this.rt(p.type)))
+        .map((p) => this.emitDefaultValue(p, this.rt(p.type), name))
         .join(', ');
       wrappers.push(`${name}* ${name}_new_default(void) { return ${name}_new(${defaults}); }`);
       this.replaceAllInOut(`__ASC_CTOR_FACTORY_${name}__`, `(void*(*)(void))${name}_new_default`);
@@ -4299,7 +4303,7 @@ export class Emitter {
       if (this.ctorFnExpr(name) === 'NULL') continue;
       const ps = info.constructor.params;
       const max = ps.some((p) => p.isRest) ? null : ps.length;
-      this.emitThunk(`${name}_ctorfn`, `${name}_new`, ps, { kind: 'object', className: name }, null, name, max);
+      this.emitThunk(`${name}_ctorfn`, `${name}_new`, ps, { kind: 'object', className: name }, null, name, max, null, name);
       this.ctorFns.add(name);
     }
     for (const [name, info] of this.symbols.classes) {
@@ -4921,7 +4925,7 @@ export class Emitter {
       this.line('}');
       if (info.constructor.params.length > 0 && info.constructor.params.every((p) => p.defaultValue !== null || p.isRest)) {
         const defaults = info.constructor.params
-          .map((p) => (p.isRest ? 'as_array_new()' : this.convert(this.emitExpr(p.defaultValue!), this.rt(p.type))))
+          .map((p) => (p.isRest ? 'as_array_new()' : this.emitDefaultValue(p, this.rt(p.type), name)))
           .join(', ');
         this.line(`${name}* ${name}_new_default(void) { return ${name}_new(${defaults}); }`);
       }
@@ -5933,7 +5937,7 @@ export class Emitter {
               // `Conn.addEventListener(type, fn)` on a `*` receiver passed argc=2
               // for a 5-parameter method, read args[2..4] off the stack and died in
               // strlen on a garbage "array" pointer).
-              const defCode = this.convert(this.emitExpr(p.defaultValue), rt);
+              const defCode = this.emitDefaultValue(p, rt, cname);
               return `(argc > ${i} ? ${unboxArg} : ${defCode})`;
             }
             return unboxArg;
@@ -9804,6 +9808,10 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
         s.cname,
         undefined,
         this.fnQName(s.cname, s.mname, true),
+        // The default value of a parameter is resolved in the DECLARING class's
+        // scope: an inherited static method's default must not resolve names of
+        // the class the reference was written on.
+        s.m.owner,
       );
     }
     // closure environment structs and heap-allocating constructors
@@ -10069,7 +10077,7 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
         // An optional argument the caller may omit: fall back to its default value
         // when argc <= i. Otherwise the thunk reads args[i] out of bounds (args may
         // be NULL, e.g. `onAssetLoaded()` with `name:String=null`).
-        const defCode = this.convert(this.emitExpr(p.defaultValue), rtOf(p));
+        const defCode = this.emitDefaultValue(p, rtOf(p), declOwner, declAlias);
         argCodes.push(`(argc > ${i} ? ${unboxArg} : ${defCode})`);
       } else {
         argCodes.push(unboxArg);
@@ -10130,6 +10138,77 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
     this.line('');
   }
 
+  // Emit a parameter's DEFAULT-VALUE expression in the scope the parameter was
+  // DECLARED in — not the caller's.
+  //
+  // AIR (mxmlc + adl 51.4.1, temp/refdefault/probe.cjs) evaluates a default in the
+  // declaring scope and only accepts compile-time constants there: own static const
+  // (5), const arithmetic (3*2+1 -> 7), a String const, Math.PI, another class's
+  // const (`Holder.HK` -> 21), an instance `const` (14), a file-level const (11),
+  // int.MAX_VALUE. A caller-local (c18: var K=999) or the caller class's own const
+  // (c19) of the SAME NAME does NOT win: AIR yields the CALLEE's const. Instance
+  // fields, getters, method calls and `this.v` are refused by mxmlc ("参数初始值
+  // 设定项未知或者不是一个编译时变量").
+  //
+  // We emit the expression where AIR inlines a constant, so it must resolve as the
+  // callee sees it: currentClass = the declaring owner, the caller's scope stack
+  // hidden, no `this`, the callee's import table. `declOwner === undefined` keeps
+  // the old caller-context behaviour for sites with no owner at hand.
+  private emitDefaultValue(p: Param, rt: CType, declOwner?: string | null,
+                           declAlias?: Map<string, string> | null): string {
+    const expr = p.defaultValue;
+    if (expr === null) throw new CodegenError(`parameter '${p.name}' has no default value`);
+    if (declOwner === undefined) return this.convert(this.emitExpr(expr), rt);
+    // An owner that is neither a class nor an interface (an anonymous/nested
+    // function's C name) answers like "no class": module scope only.
+    const owner = declOwner !== null
+      && (this.symbols.getClass(declOwner) !== undefined || this.symbols.interfaces.get(declOwner) !== undefined)
+      ? declOwner : null;
+    const savedClass = this.currentClass;
+    const savedStatic = this.currentIsStatic;
+    const savedScopes = this.scopes;
+    const savedCaptures = this.currentClosureCaptures;
+    const savedCells = this.currentClosureCells;
+    const savedEnclosed = this.enclosingCaptured;
+    const savedWith = this.withScopes;
+    const savedDefault = this.inDefaultValue;
+    const savedFuncAlias = this.funcAlias;
+    try {
+      this.currentClass = owner;
+      this.currentIsStatic = owner !== null;
+      this.scopes = [];
+      this.currentClosureCaptures = null;
+      this.currentClosureCells = null;
+      this.enclosingCaptured = new Map();
+      this.withScopes = [];
+      this.inDefaultValue = true;
+      if (owner === null && declAlias != null) this.funcAlias = declAlias;
+      return this.convert(this.emitExpr(expr), rt);
+    } catch (e) {
+      // Name the parameter: the reported position is the call site being compiled
+      // (expressions carry no position of their own, AGENTS §2.5), so the message
+      // has to say which declaration the offending default belongs to.
+      if (e instanceof CodegenError) {
+        const msg = codegenBareMessage(e);
+        if (!msg.includes('default value of a parameter')) {
+          const of = declOwner ? ` (default value of a parameter of ${declOwner})` : ' (default value of a parameter)';
+          throw new CodegenError(msg + of, e.line, e.col);
+        }
+      }
+      throw e;
+    } finally {
+      this.currentClass = savedClass;
+      this.currentIsStatic = savedStatic;
+      this.scopes = savedScopes;
+      this.currentClosureCaptures = savedCaptures;
+      this.currentClosureCells = savedCells;
+      this.enclosingCaptured = savedEnclosed;
+      this.withScopes = savedWith;
+      this.inDefaultValue = savedDefault;
+      this.funcAlias = savedFuncAlias;
+    }
+  }
+
   // Emit a call's argument list, applying default values and packing trailing
   // arguments into a rest parameter's Array.
   //
@@ -10142,7 +10221,11 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
   // `(starling_display_Stage*)` -- 804 "incompatible pointer types" C errors, all
   // starling-class -> flash-class. Built-ins carry an alias mapping every built-in
   // short name to itself, so the declaring-owner lookup restores the built-in type.
-  private emitArgs(params: Param[], args: Expr[], alias?: Map<string, string> | null): string {
+  // `declOwner` is the class (or interface) that DECLARES the callee -- null for a
+  // free function -- and decides the scope a default parameter VALUE is resolved in
+  // (emitDefaultValue): the callee's own consts, never the caller's.
+  private emitArgs(params: Param[], args: Expr[], alias?: Map<string, string> | null,
+                   declOwner?: string | null): string {
     const rtOf = (p: Param): CType => (alias ? resolveType(p.type, alias) : this.rt(p.type));
     const codes: string[] = [];
     let i = 0;
@@ -10170,7 +10253,9 @@ SQLError* SQLErrorEvent_get_error(void* _this) { return ((SQLErrorEvent*)_this)-
         if (pt.kind === 'object') this.checkImplicitCoercion(arg.type, pt);
         codes.push(this.convert(arg, pt));
       } else if (p.defaultValue !== null) {
-        codes.push(this.convert(this.emitExpr(p.defaultValue), rtOf(p)));
+        // The default belongs to the CALLEE: `declOwner` is its declaring class
+        // (null for a free function), `alias` its import table.
+        codes.push(this.emitDefaultValue(p, rtOf(p), declOwner, alias));
       } else {
         // [temp instrumentation] record the gap and keep going.
         if (as3Gap('missing argument', `param '${p.name}' in ${this.currentClass ?? '<top>'}.${this.currentMethod ?? '<top>'}`)) {
@@ -36867,7 +36952,7 @@ void FileStream_writeObject(void* _this, as_value v) {
         // superclass still has one parameter per declared AS3 parameter, so the
         // defaults must be filled here — exactly like an explicit `super()`.
         const superInfo = this.symbols.getClass(info.superClass)!;
-        const defArgs = this.emitArgs(superInfo.constructor.params, [], superInfo.importAlias);
+        const defArgs = this.emitArgs(superInfo.constructor.params, [], superInfo.importAlias, info.superClass);
         this.line(`${info.superClass}_ctor((${info.superClass}*)o${defArgs ? ', ' + defArgs : ''});`);
       }
       // Field initializers run after super() (AS3). Defaults are already seeded.
@@ -36968,7 +37053,7 @@ void FileStream_writeObject(void* _this, as_value v) {
       const cparams = info.constructor.params;
       if (cparams.length > 0 && cparams.every((p) => p.defaultValue !== null || p.isRest)) {
         const defaults = cparams
-          .map((p) => (p.isRest ? `as_array_new()` : this.convert(this.emitExpr(p.defaultValue!), this.rt(p.type))))
+          .map((p) => (p.isRest ? `as_array_new()` : this.emitDefaultValue(p, this.rt(p.type), name)))
           .join(', ');
         this.line(`${name}* ${name}_new_default(void) { return ${name}_new(${defaults}); }`);
         this.line('');
@@ -38224,7 +38309,7 @@ void FileStream_writeObject(void* _this, as_value v) {
         const info = this.symbols.getClass(this.currentClass)!;
         if (!info.superClass) throw new CodegenError(`class '${this.currentClass}' has no superclass`);
         const superInfo = this.symbols.getClass(info.superClass)!;
-        const args = this.emitArgs(superInfo.constructor.params, stmt.args, superInfo.importAlias);
+        const args = this.emitArgs(superInfo.constructor.params, stmt.args, superInfo.importAlias, info.superClass);
         const callArgs = args ? ', ' + args : '';
         this.line(`${info.superClass}_ctor((${info.superClass}*)this${callArgs});`);
         break;
@@ -39214,7 +39299,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     const sm = cinfo?.staticMethods.get(name);
     if (sm !== undefined) {
       if (!this.symbols.isAccessible(sm.visibility, sm.owner, this.currentClass)) return null;
-      const argv = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner));
+      const argv = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner), sm.owner);
       return { code: `${sm.owner}_${name}_static(${argv})`, type: sm.returnType };
     }
     // The Class prototype's own members, in call position.
@@ -39446,7 +39531,7 @@ void FileStream_writeObject(void* _this, as_value v) {
           return { code: `as_v_obj((void*)(${cid}))`, type: { kind: 'any' } };
         }
         if (m && !m.isProxyNs) {
-          const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner));
+          const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner), m.owner);
           const callArgs = args ? ', ' + args : '';
           return { code: this.instanceMethodCallCode(sc.className!, m, name, cid, callArgs), type: m.returnType };
         }
@@ -40987,6 +41072,10 @@ void FileStream_writeObject(void* _this, as_value v) {
     if (fs) return fs;
     if (name === 'this') {
       if (!this.currentClass) throw new CodegenError("'this' used outside a class method");
+      // AIR rejects `this` in a default parameter value (mxmlc: 参数初始值设定项未知
+      // 或者不是一个编译时变量); emitting the literal `this` at a call site would
+      // silently read the CALLER's receiver through the callee's field offsets.
+      if (this.inDefaultValue) throw new CodegenError("'this' cannot be used in a default parameter value");
       // Inside a closure that captured `this`, the receiver lives in the env
       // (the closure body has no `this` parameter of its own).
       if (this.currentClosureCaptures?.has('this')) {
@@ -41043,7 +41132,10 @@ void FileStream_writeObject(void* _this, as_value v) {
     // Unqualified identifier inside a method falls back to a field (this->name),
     // a static field (Class_name), or a getter.
     if (this.currentClass) {
-      const self = this.emitVar('this').code;
+      // `self` is computed LAZILY: inside a default-parameter value there is no
+      // receiver, so a static-const lookup must not call emitVar('this') (which
+      // throws there) on its way past the instance branches.
+      const selfCode = (): string => this.emitVar('this').code;
       const cinfo = this.symbols.getClass(this.currentClass);
       // Same nearest-declaration rule as `obj.name`: an unqualified name resolved
       // through a method body must not land on an inherited field slot when this
@@ -41054,6 +41146,17 @@ void FileStream_writeObject(void* _this, as_value v) {
         if (!this.symbols.isAccessible(f.visibility, f.owner, this.currentClass)) {
           throw new CodegenError(`field '${name}' is not accessible here`);
         }
+        // AIR accepts an instance `const` with a constant initializer as a default
+        // value (measured: `const IK:int = 14; function f(x:int = IK)` -> 14) and
+        // refuses every other instance member. Fold the const to its initializer;
+        // there is no `this` at a call site to read the slot from.
+        if (this.inDefaultValue) {
+          if (f.isConst && f.init !== null) {
+            return { code: this.convert(this.emitExpr(f.init), f.type), type: f.type };
+          }
+          throw new CodegenError(`'${name}' is an instance member; a default parameter value must be a compile-time constant`);
+        }
+        const self = selfCode();
         // Unqualified `name = null` inside a DisplayObject subclass is the same
         // property (AIR throws #2007 there too), so record it for the guard.
         if (f.owner === 'DisplayObject' && name === 'name') this.lastDoNameTarget = true;
@@ -41072,9 +41175,13 @@ void FileStream_writeObject(void* _this, as_value v) {
         if (!this.symbols.isAccessible(g.visibility, g.owner, this.currentClass)) {
           throw new CodegenError(`getter '${name}' is not accessible here`);
         }
+        if (this.inDefaultValue) {
+          throw new CodegenError(`getter '${name}' cannot be used in a default parameter value`);
+        }
         // Instance getter dispatch is VIRTUAL (a subclass may override `get foo()`
         // and a base-typed reference must reach the runtime object's override).
         // Dispatch through the vtable slot rather than statically to g.owner.
+        const self = selfCode();
         return { code: `(${self}->vtable->get_${this.cIdent(name)}(${self}))`, type: g.returnType };
       }
       // A bare identifier naming a static getter (`useDoubleBuffering` inside a
@@ -41094,7 +41201,7 @@ void FileStream_writeObject(void* _this, as_value v) {
           if (!this.symbols.isAccessible(m.visibility, m.owner, this.currentClass)) {
             throw new CodegenError(`method '${name}' is not accessible here`);
           }
-          return { code: `as_fn_make_method(${this.currentClass}_${name}__bound, (void*)${self}, ${this.requiredArity(m.params)})`, type: { kind: 'function' } };
+          return { code: `as_fn_make_method(${this.currentClass}_${name}__bound, (void*)${selfCode()}, ${this.requiredArity(m.params)})`, type: { kind: 'function' } };
         }
       }
       // A bare identifier naming a static method is `Class.method` used as a value
@@ -42974,7 +43081,7 @@ void FileStream_writeObject(void* _this, as_value v) {
             if (!this.symbols.isAccessible(sm.visibility, sm.owner, this.currentClass)) {
               throw new CodegenError(`static method '${callee.property}' is not accessible here`);
             }
-            const args = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner));
+            const args = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner), sm.owner);
             return { code: `${sm.owner}_${callee.property}_static(${args})`, type: sm.returnType };
           }
           // A static FIELD holding a callable value (`static var getTime:Function =
@@ -43019,7 +43126,7 @@ void FileStream_writeObject(void* _this, as_value v) {
           if (!this.symbols.isAccessible(sm.visibility, sm.owner, this.currentClass)) {
             throw new CodegenError(`static method '${callee.property}' is not accessible here`);
           }
-          const args = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner));
+          const args = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner), sm.owner);
           return { code: `${sm.owner}_${callee.property}_static(${args})`, type: sm.returnType };
         }
         // A static FIELD holding a callable value, the FQN spelling of the branch the
@@ -43111,7 +43218,7 @@ void FileStream_writeObject(void* _this, as_value v) {
           if (as3Gap('interface method', `${obj.type.name}.${callee.property}`)) return { code: 'as_v_null()', type: { kind: 'any' } };
           throw new CodegenError(`undefined method '${callee.property}' on interface '${obj.type.name}'`);
         }
-        const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner));
+        const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner), m.owner);
         const callArgs = args ? ', ' + args : '';
         return { code: `(${obj.code}.vt->${this.cIdent(callee.property)}((void*)as_req_obj((void*)(${obj.code}.obj))${callArgs}))`, type: m.returnType };
       }
@@ -43242,7 +43349,7 @@ void FileStream_writeObject(void* _this, as_value v) {
       if (!this.symbols.isAccessible(m.visibility, m.owner, this.currentClass)) {
         throw new CodegenError(`method '${callee.property}' is not accessible here`);
       }
-      const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner));
+      const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner), m.owner);
       const callArgs = args ? ', ' + args : '';
       return {
         code: this.instanceMethodCallCode(obj.type.className, m, callee.property, obj.code, callArgs),
@@ -43268,7 +43375,7 @@ void FileStream_writeObject(void* _this, as_value v) {
           if (!this.symbols.isAccessible(m.visibility, m.owner, this.currentClass)) {
             throw new CodegenError(`method '${callee.name}' is not accessible here` + (this.currentClass ? ` in class ${this.currentClass}` : ''));
           }
-          const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner));
+          const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner), m.owner);
           const callArgs = args ? ', ' + args : '';
           // The receiver is `this` normally, or `env->this` when this call site
           // lives inside a closure that captured the enclosing `this`.
@@ -43298,7 +43405,7 @@ void FileStream_writeObject(void* _this, as_value v) {
           if (!this.symbols.isAccessible(sm.visibility, sm.owner, this.currentClass)) {
             throw new CodegenError(`static method '${callee.name}' is not accessible here`);
           }
-          const args = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner));
+          const args = this.emitArgs(sm.params, expr.args, this.declAliasOf(sm.owner), sm.owner);
           return { code: `${sm.owner}_${callee.name}_static(${args})`, type: sm.returnType };
         }
       }
@@ -43363,7 +43470,7 @@ void FileStream_writeObject(void* _this, as_value v) {
       }
       const f = this.symbols.getFunc(callee.name);
       if (f) {
-        return { code: `${this.freeCName(callee.name)}(${this.emitArgs(f.params, expr.args, f.importAlias)})`, type: f.returnType };
+        return { code: `${this.freeCName(callee.name)}(${this.emitArgs(f.params, expr.args, f.importAlias, null)})`, type: f.returnType };
       }
       // A callable VALUE held in a variable / field / parameter (var f:Function = ...).
       // AIR's call opcode also accepts a Function stored in an Object-typed or
@@ -45692,7 +45799,7 @@ void FileStream_writeObject(void* _this, as_value v) {
   // routing through the symbol table's constructor signature and factory name.
   private emitGeomConstructor(className: string, args: Expr[]): { code: string; type: CType } {
     const cinfo = this.symbols.getClass(className)!;
-    const cargs = this.emitArgs(cinfo.constructor.params, args, cinfo.importAlias);
+    const cargs = this.emitArgs(cinfo.constructor.params, args, cinfo.importAlias, className);
     return { code: `${className}_new(${cargs})`, type: { kind: 'object', className } };
   }
 
@@ -45708,7 +45815,7 @@ void FileStream_writeObject(void* _this, as_value v) {
       if (as3Gap('super method', `${info.superClass}.${expr.method}`)) return { code: 'as_v_null()', type: { kind: 'any' } };
       throw new CodegenError(`undefined method '${expr.method}' on superclass '${info.superClass}'`);
     }
-    const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner));
+    const args = this.emitArgs(m.params, expr.args, this.declAliasOf(m.owner), m.owner);
     const callArgs = args ? ', ' + args : '';
     return {
       code: `${m.owner}_${expr.method}(this${callArgs})`,
@@ -46759,7 +46866,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     if (!cinfo) throw new CodegenError(`unknown class '${cname}'`);
     let args: string;
     try {
-      args = this.emitArgs(cinfo.constructor.params, expr.args, cinfo.importAlias);
+      args = this.emitArgs(cinfo.constructor.params, expr.args, cinfo.importAlias, cname);
     } catch (e) {
       if (e instanceof CodegenError) throw new CodegenError(`${codegenBareMessage(e)} (constructor of ${cname}, args=${expr.args.length}, params=[${cinfo.constructor.params.map((p) => `${p.name}${p.defaultValue !== null ? '?' : ''}`).join(', ')}])`, e.line, e.col);
       throw e;

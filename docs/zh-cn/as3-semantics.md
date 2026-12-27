@@ -71,6 +71,7 @@ AGENTS.md §2.4 语义红线（已定的硬性决策）
 | 键盘与文本是**两条通道**：`KeyboardEvent.keyCode/charCode` 是按键，组合字符（非 US 布局/Option/IME）走 `TextEvent.TEXT_INPUT` | AS3 参考（`KeyboardEvent` vs `TextEvent`） | glue 把 `SDL_KEYDOWN` 发到 `on_key`、`SDL_TEXTINPUT` 发到保留类型 `textInput`（+ `sk_window_text_take` 取字节），由 `Stage_dispatchText` 进同一条插入路径 | ✅ 已实现（native）；**残留**：keyDown 的 `charCode` 仍按 US 基键近似（见 `TODO.md`） |
 | `is`/`as` 是**运行时类型测试**（基于真实类身份） | ES4 draft + AVM2 | vtable `super` 链做 RTTI + 基本类型 `any` tag 运行时 | ✅ 已实现（对象 + 基本类型 + `any`） |
 | `switch` 仅 `int`/`uint` 原生 fall-through，其余降级 `if/else` | ES4 draft + AS3 参考 | 非整型判别式降级严格相等链 | ✅ 已实现 |
+| 默认参数值在**声明作用域**求值且须是编译期常量：`function f(x:int = K)` 的 `K` 取**被调方**类的常量 / 实例 `const` / 文件级 `const` / 常量算术 / `Math.PI`；调用方的同名局部或同名类常量**不**参与；实例字段、getter、方法调用、`this.v` 是编译错误 | `mxmlc` + `adl 51.4.1` 实测（`temp/refdefault/probe.cjs` c1–c20、`probe2.cjs` d1–d12） | `emitDefaultValue` 临时切到声明类作用域（清局部栈、禁用 `this`、无接收者），实例 `const` 折成初值 | ✅ 已实现（阶段四百九十八） |
 | `a && b` / `a \|\| b` **返回操作数的值**（不是 C bool），且**短路透传的那个操作数不得被强制转换到另一侧的静态类型**（`var r:* = (ow > 1 && c && s && s.length > 1)` 在 `ow=0` 时结果就是 Boolean `false` 本身） | ES4 draft（§11.11/§11.12 逻辑运算符语义，同 ECMA-262）+ `adl 51.4.1` **4 轮 26 例**双端实测（`temp/logicrepro/`，`adl-truth.txt`） | `emit.ts` 的 `&&`/`\|\|` 分支只在**同类**（`bool && bool` / `int && int` / `Object \|\| Object`）与 **numeric** 时统一到具体 C 类型；**任一侧是 `any` 就两侧装箱成 `as_value`**（透传原样、不解箱）；`bool && bool` 仍走 C `&&` 快路径（避免左嵌套链指数展开）。**禁止**把 `any` 与具体类型统一——`unifyType(any, T)` 取的是**较窄**的 `T`，会把透传值解箱 + 运行时类型检查，`bool && Array` 于是抛 `#1034 cannot convert false to Array`（`TweenLite.as:399` 的守卫链，air-native TweenDemo 崩溃真根因） | ✅ 已实现（阶段一百二十五；`examples/logical-value.as` + 单元组 `logical/OperandPassThrough`） |
 | **空字符串是假值**（`Boolean("")` 为 false，且 `("" && "hi")` 得 `""`），条件上下文全族一致 | ES4 draft（ToBoolean）+ `adl 51.4.1` 实测（`temp/logicrepro/adl-truth2.txt`、`adl-truth3.txt`） | 静态 `String` 条件经 **`as_str_truthy(const char* s)`**（`s != NULL && s[0] != 0`），与 boxed 路径 `as_v_truthy` 的 tag-3 分支同口径；覆盖 `if`/`while`/`do-while`/`for` 条件、`!`、`?:`、`&&`/`\|\|`。**helper 取参而非内联**（内联会两次提及操作数 ⇒ `if (f())` 调两次）。**禁止**直接用 C 的 `char*` 非空测试（`""` 是非空指针 ⇒ 判真；修前 `("" && "hi")` 得 `"hi"`） | ✅ 已实现（阶段一百二十五；`examples/string-truthy.as` + 单元组 `logical/StringTruthy`） |
 | 方法闭包**正确绑定 `this`**（提取 `obj.method` 得到永久绑定 `obj` 的闭包） | ES4 draft | `as_fn_make(..., __bound, (void*)obj)` 绑定接收者 | ✅ 已实现（emit.ts 方法值/闭包） |
@@ -593,6 +594,50 @@ AS3 的 `import` 不是文件级指令：写在 `package p { ... }` 里的只对
 回归：`examples/import-scope.as`（6 组断言，adl 51.4.1 逐条 PASS）、
 `unit: parser/ImportScope`（9 钉）、`unit: emit/FreeFunctionImportScope`（8 钉）、
 `unit: diagnostics/ImportScope`（3 钉，含 d 的拒绝文案与 a 的放行）。
+
+### 3.13 默认参数值在**声明作用域**求值，且须是编译期常量（阶段四百九十八 · mxmlc + adl 51.4.1 实测）
+
+`function f(x:int = K)` 里的 `K` 属于**被调方**（声明处）的名字，不属于调用处。AIR 在编译期把默认值
+折成常量：`mxmlc 51.4.1` 只接受声明作用域里的编译期常量表达式（实例字段 / getter / 方法调用 /
+`this.v` 报「参数初始值设定项未知或者不是一个编译时变量」），`adl 51.4.1` 逐条读回
+（`temp/refdefault/probe.cjs` c1–c20、`probe2.cjs` d1–d12）：
+
+| 形态 | AIR 结果 | 探针 |
+|---|---|---|
+| 本类 `static const` / 常量算术（`K * 2 + 1`）/ `String` 常量（含 `A + "b"`）/ `int.MAX_VALUE` / `uint` 常量 | 接受（5 / 7 / `"hi"` / `"ab"` / 2147483647 / 17） | c1 c2 c3 c13 c15 c17 |
+| `Math.PI`、他类 `public static const`（`Holder.HK`）、文件级 `const`、`null` | 接受（3.141592653589793 / 21 / 11 / null） | c4 c5 c10 c16 |
+| 实例 `const`（`private const IK:int = 14`） | 接受（14，折成初值） | c14 |
+| 调用方有**同名局部** / 调用方类有**同名 `static const`** | **被调方的常量赢**（c18 = 18 而非调用方局部 999；c19 = 190 而非调用方类常量 555） | c18 c19 |
+| 动态调用（`*` 接收者 / `Function` 值） | 同样补上被调方默认值 | c20 d7 d8 d9 |
+| 构造函数默认值（直接 `new`、`_new_default` 壳、`ctorfn` thunk）、`super()`（显式与隐式） | 读**基类** / 本类常量（4 / 6） | d1 d2 d3 d4 d5 |
+| 实例字段、getter、方法调用、`this.v` | **拒绝**：不是编译期常量 | c6 c7 c8 c9 |
+
+我们此前把默认值表达式在**调用处**的作用域里发射：`DynMesh(..., shape:int = SHAPE_BOX)` 报
+`undefined variable 'SHAPE_BOX' in class city_Crowd`；调用方局部 `K = 777` 时 `new Callee().f()`
+静默得到 777 而不是 5；带 `this` 的默认值在 `_dyn` thunk 里发射出 `this->IK`，而 thunk 的接收者
+叫 `_this`，C 直接编不过。阶段一百零九只补了「thunk 发射时临时进入属主类作用域」这一半，
+调用点（`emitArgs`）与 `super()` / 构造器壳 / 静态方法值 thunk 都还没按声明作用域走。
+
+现按 AIR 口径落地：新 `Emitter.emitDefaultValue(p, rt, declOwner, declAlias)` 在发射默认值表达式期间
+临时切到**声明作用域**——`currentClass = declOwner`（属主既不是类也不是接口，如匿名函数的 C 名，按
+「无类」= 模块作用域处理）、局部 `scopes` 置空、闭包捕获清空、`withScopes` 置空、`funcAlias` 取声明方
+的 import 表（自由函数用 `FuncInfo.importAlias`），并置 `inDefaultValue` 标志：`this` 直接抛
+`CodegenError`（不再把调用方的接收者发出来）、实例成员只接受 `const`（折成初值），其余（字段 /
+getter / 方法值）抛错；错误文案追加 `(default value of a parameter of <声明类>)` 指明归属
+（位置仍是所在语句的行列，AGENTS §2.5）。六处默认值发射点（`emitArgs`、方法 `_dyn` thunk、
+通用 thunk、内置工厂 `_new_default`、构造器壳、构造器 `_new_default`）统一走它，所有
+`emitArgs` 调用点补上声明属主（构造器调用点、`super(...)`、实例 / 静态方法、自由函数为
+`null`），构造器 thunk 与静态方法值 thunk 补传 `declOwner`（前者原来「属主即声明类」，
+后者原来只传了写出引用的那个类）。`emitVarLexical` 的 `self` 改成惰性求值：在默认值里查静态
+`const` 不该顺手调 `emitVar('this')`（否则静态常量路径也会抛「不能使用 this」）。
+
+**兼容性说明（如实报明）**：mxmlc 拒绝的四种形态我们现在也拒绝，但**文案是自定的**，不是 AIR 的中文原文；
+方法调用形态落到 `undefined variable '<name>' in class <Cls>`（裸名在声明作用域里解析不到实例
+方法）再追加归属后缀。
+
+回归：`examples/default-arg-scope.as`（c1–c20 / d1–d12 的断言全在）、`unit: emit/DefaultArgScope`
+（14 钉：调用点 / 调用方类常量 / 实例 `const` 折叠与 `_dyn` thunk / 构造器壳与 `ctorfn` /
+显式与隐式 `super()` / 自由函数的文件级 `const` / 四种拒绝与归属文案 / 静态方法值 thunk 的声明属主）。
 
 ## 4. 保真与增强原则
 

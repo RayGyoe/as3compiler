@@ -79,6 +79,7 @@ corresponding to the AGENTS.md §2.4 red-line table (status as of v0.4.2).
 | Keyboard and text are **two separate channels**: `KeyboardEvent.keyCode/charCode` is the keystroke; composed characters (non-US layout/Option/IME) go through `TextEvent.TEXT_INPUT` | AS3 reference (`KeyboardEvent` vs `TextEvent`) | The glue sends `SDL_KEYDOWN` to `on_key` and `SDL_TEXTINPUT` to the reserved `textInput` type (with `sk_window_text_take` fetching the bytes); `Stage_dispatchText` enters the same insertion path | ✅ Implemented (native); **residual**: keyDown's `charCode` is still approximated from the US base key (see `TODO.md`) |
 | `is`/`as` are **runtime type tests** (based on real class identity) | ES4 draft + AVM2 | RTTI via vtable `super` chain + primitive `any` tag runtime | ✅ Implemented (objects + primitives + `any`) |
 | `switch` falls through natively only for `int`/`uint`; others degrade to `if/else` | ES4 draft + AS3 reference | Non-integer discriminants degrade to strict-equality chain | ✅ Implemented |
+| A default parameter value is evaluated in the **DECLARING scope** and must be a compile-time constant: in `function f(x:int = K)` the `K` is the CALLEE class\'s const / instance `const` / file-level `const` / constant arithmetic / `Math.PI`; a caller-local or caller-class const of the same name does NOT take part; instance fields, getters, method calls and `this.v` are compile errors | `mxmlc` + `adl 51.4.1` measured (`temp/refdefault/probe.cjs` c1-c20, `probe2.cjs` d1-d12) | `emitDefaultValue` switches to the declaring class scope for the duration (local stack cleared, `this` refused, no receiver); an instance `const` folds to its initializer | ✅ Implemented (stage 498) |
 | `a && b` / `a \|\| b` return the **value of an operand** (not a C bool), and the short-circuit pass-through operand **must not be coerced to the other side's static type** (`var r:* = (ow > 1 && c && s && s.length > 1)` with `ow=0` yields the Boolean `false` itself) | ES4 draft (§11.11/§11.12 logical-operator semantics, same as ECMA-262) + `adl 51.4.1`, **4 rounds / 26 cases** dual-end measurement (`temp/logicrepro/`, `adl-truth.txt`) | `emit.ts`'s `&&`/`\|\|` branch unifies to a concrete C type **only** for same-kind (`bool && bool` / `int && int` / `Object \|\| Object`) and numeric pairs; **if either side is `any`, both are boxed to `as_value`** (passed through verbatim, not unboxed); `bool && bool` still takes the C `&&` fast path (avoiding exponential expansion of a left-nested chain). **Never** unify `any` with a concrete type — `unifyType(any, T)` picks the **narrower** `T`, which unboxes the pass-through value plus a runtime type check, so `bool && Array` throws `#1034 cannot convert false to Array` (the guard chain at `TweenLite.as:399`, the real root cause of the air-native TweenDemo crash) | ✅ Implemented (stage one-hundred-twenty-five; `examples/logical-value.as` + unit group `logical/OperandPassThrough`) |
 | **The empty string is falsy** (`Boolean("")` is false, and `("" && "hi")` yields `""`), uniformly across the whole family of condition contexts | ES4 draft (ToBoolean) + `adl 51.4.1` measurement (`temp/logicrepro/adl-truth2.txt`, `adl-truth3.txt`) | A static `String` condition goes through **`as_str_truthy(const char* s)`** (`s != NULL && s[0] != 0`), the same rule as `as_v_truthy`'s tag-3 case; covers `if`/`while`/`do-while`/`for` conditions, `!`, `?:`, `&&`/`\|\|`. The **helper takes an argument rather than inlining** (inlining mentions the operand twice ⇒ `if (f())` would call it twice). **Never** test the C `char*` for non-null directly (`""` is a non-null pointer ⇒ judged true; before the fix `("" && "hi")` yielded `"hi"`) | ✅ Implemented (stage one-hundred-twenty-five; `examples/string-truthy.as` + unit group `logical/StringTruthy`) |
 | Method closures **correctly bind `this`** (extracting `obj.method` yields a closure permanently bound to `obj`) | ES4 draft | `as_fn_make(..., __bound, (void*)obj)` binds the receiver | ✅ Implemented (emit.ts method value / closure) |
@@ -511,6 +512,57 @@ tightening it is separate work, registered in `TODO.md`'s leftover table.
 Regression: `examples/import-scope.as` (6 assertions, each PASS on adl 51.4.1),
 `unit: parser/ImportScope` (9 pins), `unit: emit/FreeFunctionImportScope` (8 pins),
 `unit: diagnostics/ImportScope` (3 pins, including d's rejection text and a's acceptance).
+
+### 3.13 Default parameter values are evaluated in the DECLARING scope and must be compile-time constants (stage 498, measured on mxmlc + adl 51.4.1)
+
+In `function f(x:int = K)` the `K` belongs to the CALLEE (the declaration), not the call site. AIR folds
+a default to a constant at compile time: `mxmlc 51.4.1` accepts only a compile-time constant expression of
+the declaring scope (an instance field, a getter, a method call or `this.v` is rejected as "not a
+compile-time variable"), and `adl 51.4.1` reads the values back (`temp/refdefault/probe.cjs` c1-c20,
+`probe2.cjs` d1-d12):
+
+| Shape | AIR result | Probe |
+|---|---|---|
+| own `static const` / const arithmetic (`K * 2 + 1`) / `String` const (incl. `A + "b"`) / `int.MAX_VALUE` / `uint` const | accepted (5 / 7 / `"hi"` / `"ab"` / 2147483647 / 17) | c1 c2 c3 c13 c15 c17 |
+| `Math.PI`, another class\'s `public static const` (`Holder.HK`), file-level `const`, `null` | accepted (3.141592653589793 / 21 / 11 / null) | c4 c5 c10 c16 |
+| instance `const` (`private const IK:int = 14`) | accepted (14, folded to the initializer) | c14 |
+| caller has a **local of the same name** / caller class has a **`static const` of the same name** | the CALLEE const wins (c18 = 18, not the caller local 999; c19 = 190, not the caller class const 555) | c18 c19 |
+| dynamic call (`*` receiver / `Function` value) | the callee default is applied there too | c20 d7 d8 d9 |
+| constructor defaults (direct `new`, the `_new_default` shell, the `ctorfn` thunk) and `super()` (explicit and implicit) | read the BASE class\'s / own const (4 / 6) | d1 d2 d3 d4 d5 |
+| instance field, getter, method call, `this.v` | **rejected**: not a compile-time constant | c6 c7 c8 c9 |
+
+We used to emit the default expression in the CALL SITE\'s scope: `DynMesh(..., shape:int = SHAPE_BOX)`
+failed with `undefined variable 'SHAPE_BOX' in class city_Crowd`; a caller local `K = 777` made
+`new Callee().f()` silently return 777 instead of 5; a default using `this` was emitted as
+`this->IK` inside the `_dyn` thunk, whose receiver is named `_this` (the C did not compile).
+Stage 109 only added the thunk-side half ("re-enter the owner class while emitting a thunk"); call sites
+(`emitArgs`), `super()`, the constructor shell and the static-method-value thunk still resolved in
+the caller\'s scope.
+
+Now aligned with AIR: the new `Emitter.emitDefaultValue(p, rt, declOwner, declAlias)` temporarily switches to
+the **declaring scope** while emitting the default expression -- `currentClass = declOwner` (an owner that is
+neither a class nor an interface, such as an anonymous function\'s C name, answers "no class" = module scope),
+local `scopes` empty, closure captures cleared, `withScopes` empty, `funcAlias` = the declaring side\'s
+import table (a free function\'s `FuncInfo.importAlias`) -- and sets `inDefaultValue`: `this` raises a
+`CodegenError` (the caller\'s receiver is never emitted), an instance member is accepted only when it is a
+`const` (folded to its initializer) and otherwise refused (field / getter / method value), and the message
+gains `(default value of a parameter of <declaring class>)` (the position stays that of the enclosing
+statement, AGENTS §2.5). All six default-emission sites route through it (`emitArgs`, the method `_dyn` thunk,
+the generic thunk, the built-in factory `_new_default`, the constructor shell, the constructor
+`_new_default`); every `emitArgs` call site now passes the declaring owner (constructor call sites,
+`super(...)`, instance / static methods, `null` for a free function); the constructor thunk and the
+static-method-value thunk pass `declOwner` (the former used "owner == declaring class", the latter named the
+class the reference was written on). `emitVarLexical` computes `self` lazily so a static-const lookup
+inside a default no longer calls `emitVar('this')` on its way past the instance branches.
+
+**Honest note**: the four mxmlc-rejected shapes are refused here too, but the wording is ours, not AIR\'s;
+the method-call shape lands on `undefined variable '<name>' in class <Cls>` (a bare name does not resolve
+an instance method in the declaring scope) plus the context suffix.
+
+Regression: `examples/default-arg-scope.as` (every c1-c20 / d1-d12 assertion), `unit: emit/DefaultArgScope`
+(14 pins: call site / caller-class const / instance-`const` folding and the `_dyn` thunk / constructor shell and
+`ctorfn` / explicit and implicit `super()` / free-function file-level `const` / the four refusals with
+their context suffix / the static-method-value thunk\'s declaring owner).
 
 ## 4. Fidelity and Enhancement Principles
 

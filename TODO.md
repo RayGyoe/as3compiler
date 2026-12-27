@@ -25903,3 +25903,36 @@ D3D12 顶点流缓存对每帧换 serial 的流「原地改写」时围栏未到
 `docs/en/native-shader.md` 新增 §6.24。**未验证**：Metal / WebGL2 臂仅源码对齐（本机无 macOS 工具链、无 emsdk）。
 **仍遗留**：GC 切片单帧 21–42 ms（over17ms 的主要来源）；`CityShadow._drawCasters` 1.0–5.5 ms 随围栏时机波动；
 观感缺口 P0-B（车形）现在可做（实例化后顶点数恒定，不再线性放大上传）。
+
+### 阶段四百九十八：默认参数值按**声明作用域**求值（`nyc-m36` `DynMesh(shape:int = SHAPE_BOX)` 编译失败的根因，v0.4.479 → v0.4.480）✅ 已完成
+
+上一轮在 `asaot3d` nyc-m36 第六批里踩到的编译器缺陷：`public function DynMesh(..., shape:int = SHAPE_BOX)`
+报 `undefined variable 'SHAPE_BOX' in class city_Crowd`（临时改写成 `= 0` 绕过）。根因是默认值表达式在
+**调用处**的作用域里发射——不只是报错：调用方有同名局部 `K` 时 `new Callee().f()` 静默得到调用方的
+777 而不是被调方的常量 5；带 `this` 的默认值在 `_dyn` thunk 里发射成 `this->IK`（thunk 接收者叫 `_this`，
+C 编不过）。阶段一百零九只补了「thunk 发射时临时进入属主类」这一半。
+
+1. **AIR 实测**（`mxmlc` 51.4.1 + `adl` 51.4.1，`temp/refdefault/probe.cjs` c1–c20 与 `probe2.cjs` d1–d12）：
+   默认值按**声明作用域**求值且只接受编译期常量——本类静态 / 实例 `const`、常量算术、`String` 常量与
+   `A + "b"`、`Math.PI`、他类 `public static const`、文件级 `const`、`int.MAX_VALUE`、`null`；**调用方同名
+   局部（999）与调用方同名类常量（555）都输给被调方的常量（c18 = 18 / c19 = 190）**；动态调用（`*` 接收者、
+   `Function` 值）、构造器（直接 `new` / `_new_default` 壳 / `ctorfn` thunk）与 `super()`（显式、隐式）同口径；
+   实例字段 / getter / 方法调用 / `this.v` 被 mxmlc 拒绝（「参数初始值设定项未知或者不是一个编译时变量」）。
+2. **修复**（`src/emit.ts`）：新 `Emitter.emitDefaultValue(p, rt, declOwner, declAlias)` 在发射默认值期间切到
+   声明作用域（`currentClass = declOwner`、局部 `scopes` / 闭包捕获 / `withScopes` 置空、`funcAlias` 取声明方
+   的 import 表、`inDefaultValue` 标志）。`this` 抛 `CodegenError`；实例成员只接受 `const`（折成初值），
+   其余（字段 / getter / 方法值）抛错；错误文案追加 `(default value of a parameter of <声明类>)`。六处默认值
+   发射点统一走它（`emitArgs`、方法 `_dyn` thunk、通用 thunk、内置工厂 `_new_default`、构造器壳、构造器
+   `_new_default`）；所有 `emitArgs` 调用点补声明属主（构造器 / `super(...)` / 实例与静态方法 / 自由函数 `null`），
+   构造器 thunk 与静态方法值 thunk 补传 `declOwner`。`emitVarLexical` 的 `self` 改惰性求值（静态 `const` 查表
+   不得顺手调 `emitVar('this')`）。
+3. **文档**：`docs/zh-cn/as3-semantics.md`、`docs/en/as3-semantics.md` 新增 §3.13 与 §2 速查行；`README-CN.md` /
+   `README.md` 的 Functions 行与示例列表。
+
+**验收**：`examples/default-arg-scope.as`（c1–c20 / d1–d12 断言，`adl` 侧值逐条来自 `temp/refdefault/out.txt`
+与 `out2.txt`）；`unit: emit/DefaultArgScope` 14 钉；`unit: builtin/Arity`、`unit: parser/ImportScope`、
+`unit: diagnostics/ImportScope`、`unit: emit/FreeFunctionImportScope`、`unit: reflection/ThunkOwnerScope`、
+`unit: reflection/DynCallArityDefaults` 全绿；全量 `node test.ts`（`temp/node-test-498.log`，PATH 上加 `temp/ccshim` 使 `cc` 可见）：examples 373（368 过 / 0 失败 / 5 跳过）、unit 422（420 过 / 2 个既有环境红：`unit: build/Yuv420HostManifest` 与 `unit: emit/StringAccumulator`，后者在改前代码上同样 6 钉红）。asaot3d 的 nyc-m36 / ocean-m34 用修后编译器重编成功。
+**兼容性说明（如实报明）**：mxmlc 拒绝的四种形态我们也拒绝，但文案是自定的（方法调用形态落到
+`undefined variable '<name>' in class <Cls>` 再追加归属后缀），不是 AIR 的中文原文。
+
