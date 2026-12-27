@@ -83,6 +83,22 @@ trace(fromAny.join(",") == "4,5");              // true
 var anyVec:* = Vector.<Number>([1.5, 2.5]);
 trace(Vector.<int>(anyVec).join(",") == "1,2"); // true
 
+// --- 同元素类型：Vector.<T>(v) 是恒等转换，不是拷贝（adl 51.4.1 实测）---
+// Number / int / String / Object / 类 / 嵌套 Vector 都是同一个对象；写回可见。
+// 元素类型不同才逐元素拷贝（见上面 widened / fromNums / halved）。
+var sameVec:Vector.<Number> = new Vector.<Number>();
+sameVec.push(1, 2, 3);
+var alias:Vector.<Number> = Vector.<Number>(sameVec);
+trace(alias === sameVec);                     // true
+alias[0] = 99;
+trace(sameVec[0] == 99);                      // true
+var sameInt:Vector.<int> = Vector.<int>([5, 6]);
+trace(Vector.<int>(sameInt) === sameInt);     // true
+var sameStr:Vector.<String> = Vector.<String>(["a"]);
+trace(Vector.<String>(sameStr) === sameStr);  // true
+var sameObj:Vector.<Object> = Vector.<Object>([{}]);
+trace(Vector.<Object>(sameObj) === sameObj);  // true
+
 // --- 转换的失败路径（AIR 的报错号与文案）---
 trace(errID(function():void { Vector.<int>(3); }) == 1034);            // true
 trace(errID(function():void { Vector.<int>(null); }) == 1034);         // true

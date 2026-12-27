@@ -234,6 +234,12 @@ function checkVectorCoerce(): string[] {
     scalarC.includes('Argument count mismatch on class coercion.  Expected 1, got '));
 
   // ---- the coercion reads `length` dynamically, so record/`*`/sealed agree ----
+  // ---- same element type: the coercion is an IDENTITY, not a copy ----
+  // adl 51.4.1: Vector.<Number>(numberVec) === numberVec (Number/int/String/
+  // Object/class/nested Vector alike); a different element type still copies.
+  check('a Vector.<T> argument returns the SAME vector (first word is the mark callback)',
+    scalarC.includes('*(void**)v.ptr == (void*)as_vector_int_mark) return (as_vector_int*)v.ptr;') &&
+    scalarC.includes('as_heap_kind(v.ptr) == GCT_CUSTOM'));
   check('the generic branch reads `length` through as_dyn_get (records and `*` alike)',
     scalarC.includes('as_value lv = as_dyn_get(v.ptr, "length");'));
   check('a Vector answers through the dynamic hooks, so no per-pair helper is needed',

@@ -25973,3 +25973,37 @@ C 编不过）。阶段一百零九只补了「thunk 发射时临时进入属主
 全量 `node test.ts`（`temp/node-test-499.log`）。文档：`docs/{zh-cn,en}/native-shader.md` §6.25、
 `asaot3d/three-api-design.md` §50、`asaot3d/docs/gpu-compute-design.md` §10、`asaot3d/README.md`。
 **未验证**：Metal / WebGL2 两臂仅源码对齐（同上）。
+
+### 阶段五百：`nyc-m36` GC / 对象增长根因 —— `Vector.<T>(v)` 同类型恒等 + seam 热路径零分配（v0.4.481 → v0.4.482）✅ 已完成
+
+阶段四百九十九 盘点里列的头号性能项：nyc-m36 30 s 内 GC 对象 1.60 M → 2.52 M、GC 切片单帧 34–51 ms（over17ms 的
+主要来源）。`ASC_GC_STATS` 只报 ≥64 KB 的块，而这里的增长全是海量小对象，于是补两个临时探针
+（`asaot3d/temp/gctype-dump.cjs` 打 `GCTYPES`/`GCALLOC` 计数；`gctype-attr.cjs` 在 `gc_alloc` 记返回地址直方图，
+`-g -gcodeview` + `-Wl,/lldmap:` 出符号化，探针 exe 只在 `temp/probe-nyc-m36/`）逐层归因：
+
+1. **编译器语义（D268）**：`Vector.<T>(v)` 在 `v` 已是**同元素类型**的 `Vector.<T>` 时是**恒等**（返回同一对象），
+   元素类型不同才逐元素拷贝。`mxmlc` + `adl 51.4.1` 实测（`temp/vec-cast/`）：`Vector.<Number>(nv) === nv`，
+   Number / int / String / Object / 类 / 嵌套 Vector 一律如此；int→Number、uint→Number 仍拷贝。
+   `src/emit.ts` 生成的 `as_vector_<T>_coerce_any` 增恒等快路径（`v.tag == 4 && v.ptr != NULL &&
+   as_heap_kind(v.ptr) == GCT_CUSTOM && *(void**)v.ptr == (void*)as_vector_<T>_mark` → 返回原指针）。
+   此前 seam 每次 `x as Vector.<Number>` 都被迫改成 `new Vector.<Number>()` 深拷贝（`_toNumbers`）。
+   `examples/vector-coerce.as` 增恒等段（45 行全 true），`unit: vector/Coerce` 加 1 条结构钉。
+2. **seam 热路径零分配（D269/D271）**（`asaot3d/seam/asaot3d/three/NativeShaderRenderer.as`、`AGALRenderer.as`）：
+   sampler 安装表 `Object` → `Array`（去掉每 draw 的 `as_str_from_int(key)`）；新增 `_modeCache:Dictionary` +
+   `parseSamplerMode`（`split("/")` 只做一次）；共享 1 元 `_iv1:Vector.<int>`；`_buildPlan.kinds` 改普通 `Array`；
+   `_uploadPlanned` 里 1–4 分量 Array uniform 直接 `_fnU1f.._fnU4f` 标量设置；`AGALRenderer._collectLights` 的
+   两个 `new Vector.<DirectionalLight>()` 改字段复用（`_lightCasters/_lightPlain`）。
+3. **kit 每帧 scratch（D270）**：`Object3D.lookAt` / `Matrix4.lookAt` 改静态 scratch（three.js 的模块级 `_m1`/`_z`
+   同法）；`Euler.setFromQuaternion` 的 `new Matrix4()` 改静态 `_sqMatrix` —— `Object3D` 的 quaternion `onChange`
+   经它写回 rotation，`OrbitControls.update` 每帧 3 次（每帧 3 个 Matrix4 + 3 个 16 元 Vector 壳）。
+4. **结果（`temp/nyc-gc-fix3.log`，32 s `ASC_FRAME_STATS`）**：对象 750 094 → 751 298 → 752 502（+1 204/窗口，
+   全是 HUD 文本：string 1 161 + instance 43；修前 1.60 M → 2.52 M）；gcmax 34–51 ms → **0.00**、gcshare 0.0–0.1 %；
+   heaptotal 255 MB、segs 1 189 恒定、rss 491–503 MB；p50 17 / p95 21–22 / p99 23 ms。over17ms 剩余 ~100/512 来自
+   应用自身 CPU 帧（阴影 3.9 + 倒影 4.7 + 交通 2.5 + 人群 1.5 ms），不再是 GC 切片。
+
+**验收**：`examples/vector-coerce.as` 45 行全 true；`unit: vector/*` 3/3（`node --test --test-name-pattern='vector/' test/unit/vector.ts`）；
+全量 `node --test test/unit/*.ts` 423 tests / 421 pass / 2 个既有环境红（`build/Yuv420HostManifest`、`emit/StringAccumulator`）；
+asaot3d 五个 native demo 重编自检：tonemap-m41 23/23、shadow-intensity-m42 10/10、compute-m43 21/21、
+instancing-m40 18/18、ocean-m34 11/11；全量 `node test.ts`（`temp/node-test-500.log`）。文档：
+`docs/{zh-cn,en}/as3-semantics.md` §2 速查行、`README-CN.md` / `README.md` 的 `Vector.<T>` 行、
+`asaot3d/three-api-design.md` §51、`asaot3d/apps/nyc-m36/README.md` 第八批。

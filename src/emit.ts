@@ -36653,17 +36653,26 @@ void FileStream_writeObject(void* _this, as_value v) {
       // `Vector.<T>(arrayLike)` — AS3's Vector COERCION (no `new`). AIR's
       // protocol is "read the argument's `length`, then copy that many numeric
       // indices", with these specific outcomes (adl 51.4.1, temp/vecconv/):
-      //   Array/Vector/Dictionary/record/dynamic instance -> elements copied
+      //   Array/Dictionary/record/dynamic instance -> elements copied
+      //   a Vector of a DIFFERENT element type -> elements copied (converted)
+      //   a Vector of the SAME element type -> IDENTITY: the very same vector
+      //     back, so a write through either name is visible through the other
+      //     (adl 51.4.1, temp/vec-cast/: Vector.<Number>(numberVec) === numberVec)
       //   a SEALED class instance -> ReferenceError #1069 raised by as_dyn_get
       //     ("Property length not found on flash.display.Sprite")
       //   a non-heap pointer (a Class value) -> EMPTY vector
       //   scalar / null / undefined / function -> TypeError #1034
       // A Vector answers `length`/`i` through the dynamic hooks, so this one
       // helper covers a Vector of ANY element type without a per-pair
-      // specialization.
+      // specialization. The identity branch is not an optimisation: without it
+      // `Vector.<Number>(v)` deep-copied the vector through as_dyn_get +
+      // snprintf per element (a monomorphized Vector's first word IS its mark
+      // callback, the same identity as_vec_fqn_wire switches on).
       this.line(`as_vector_${key}* as_vector_${key}_coerce_any(as_value v) {`);
       this.indent++;
       this.line(`if (v.tag == 6) return as_vector_${key}_from_array((as_array*)v.ptr);`);
+      this.line('if (v.tag == 4 && v.ptr != NULL && as_heap_kind(v.ptr) == GCT_CUSTOM &&');
+      this.line(`    *(void**)v.ptr == (void*)as_vector_${key}_mark) return (as_vector_${key}*)v.ptr;`);
       this.line('if (v.tag != 4 || v.ptr == NULL) {');
       this.indent++;
       this.line('static ASC_TLS const char* parts[5];');
