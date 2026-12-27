@@ -8739,6 +8739,11 @@ export class SymbolTable {
           ['setUniformBlock', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('data', 'ByteArray')])],
           ['bindTexture', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('texture', 'TextureBase')])],
           ['drawTriangles', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('indexBuffer', 'IndexBuffer3D'), p('firstIndex', 'int', { kind: 'Num', value: 0, isInt: true }), p('numTriangles', 'int', { kind: 'Num', value: -1, isInt: true })])],
+          // E6 instancing (阶段 497): drawTriangles repeated numInstances times, plus
+          // the per-stream step rate. index is the same stream slot setVertexBufferAt
+          // takes; divisor 0 = per vertex, 1 = per instance.
+          ['drawTrianglesInstanced', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('indexBuffer', 'IndexBuffer3D'), p('firstIndex', 'int', { kind: 'Num', value: 0, isInt: true }), p('numTriangles', 'int', { kind: 'Num', value: -1, isInt: true }), p('numInstances', 'int', { kind: 'Num', value: 1, isInt: true })])],
+          ['setVertexDivisor', im({ kind: 'void' }, [p('index', 'int'), p('divisor', 'int')])],
           ['createTexture', im({ kind: 'object', className: 'Texture' }, [p('width', 'int'), p('height', 'int'), p('format', 'String'), p('renderable', 'Boolean', { kind: 'Bool', value: true }), p('mipmapped', 'Boolean', { kind: 'Bool', value: false })])],
           ['createDepthTexture', im({ kind: 'object', className: 'Texture' }, [p('width', 'int'), p('height', 'int'), p('format', 'String')])],
           // Multisample level of ONE offscreen render target (1 = off). Per target

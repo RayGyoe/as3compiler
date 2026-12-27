@@ -270,6 +270,9 @@ struct S3DContext {
   GLuint vbo[S3D_MAX_ATTR];
   int components[S3D_MAX_ATTR];
   int numVertices[S3D_MAX_ATTR];
+  // E6 instancing: per-stream attribute divisor (0 = per vertex, 1 = per instance),
+  // applied with glVertexAttribDivisor inside s3d_draw (VAO state).
+  int divisor[S3D_MAX_ATTR];
   int numStreams;
   GLuint ibo;
   int numIndices;
@@ -2493,6 +2496,12 @@ void s3d_set_instance_count(void* ctx, int n) {
   if (ctx == NULL) return;
   ((S3DContext*)ctx)->instanceCount = n > 0 ? n : 1;
 }
+// E6 instancing: per-stream attribute divisor (0 = per vertex, > 0 = per instance).
+void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {
+  if (ctx == NULL) return;
+  if (stream < 0 || stream >= S3D_MAX_ATTR) return;
+  ((S3DContext*)ctx)->divisor[stream] = divisor > 0 ? 1 : 0;
+}
 
 // Upload the staged constant registers into the current program's uniforms.
 static void s3d_flush_constants(S3DContext* c) {
@@ -2783,6 +2792,7 @@ int s3d_draw(void* ctx, int numTriangles) {
       glBindBuffer(GL_ARRAY_BUFFER, c->vbo[i]);
       glEnableVertexAttribArray(i);
       glVertexAttribPointer(i, c->components[i], GL_FLOAT, GL_FALSE, 0, 0);
+      glVertexAttribDivisor((GLuint)i, (GLuint)(c->divisor[i] > 0 ? 1 : 0));
     } else {
       glDisableVertexAttribArray(i);
     }

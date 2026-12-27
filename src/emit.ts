@@ -30078,6 +30078,20 @@ void FileStream_writeObject(void* _this, as_value v) {
     // samplers by name (Context3DNative.bindTexture) and the AGAL table still
     // holds whatever the last AGAL draw left there.
     this.line('void Context3D_submit_ex(Context3D* o, IndexBuffer3D* indexBuffer, int numTriangles, int numInstances, int keepTextures);');
+    // E6 instancing (阶段 497): step rate of one vertex stream. The stream index is
+    // the SAME number setVertexBufferAt takes (the shader's reflected attribute
+    // slot), so a per-instance attribute bound at slot 3 is marked by
+    // setVertexDivisor(3, 1). 0 restores the Stage3D default (one row per vertex).
+    // The backend keeps the flag per stream and folds it into the pipeline key, so
+    // the next draw picks an instanced input layout; the call is a field write, not
+    // a pipeline build.
+    this.line('void Context3DNative_setVertexDivisor(void* _this, int index, int divisor) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
+    this.line('as_s3d_set_vertex_divisor(self->context->gpu, index, divisor);');
+    this.indent--;
+    this.line('}');
     this.line('void Context3DNative_drawTriangles(void* _this, NativeProgram3D* p, IndexBuffer3D* indexBuffer, int firstIndex, int numTriangles) {');
     this.indent++;
     this.line('Context3DNative* self = (Context3DNative*)_this;');
@@ -30115,6 +30129,36 @@ void FileStream_writeObject(void* _this, as_value v) {
     // `$Globals` block as vc[] otherwise: nyc-m36's sky dome and crowd came out as
     // giant black slivers) and also what makes the SECOND recompile (a stale
     // `o->gpuProgram` would otherwise let program B draw with program A's pipeline).
+    this.line('self->context->gpuProgram = NULL;');
+    this.indent--;
+    this.line('}');
+    // E6 instancing (阶段 497): the same draw, repeated numInstances times. Every
+    // other line is identical to drawTriangles on purpose -- the streams, the index
+    // buffer and the native samplers are read from the same context state, only the
+    // instance count handed to Context3D_submit_ex differs (drawTriangles always
+    // passes 1). Per-instance vertex streams are the ones the caller marked with
+    // setVertexDivisor; nothing here changes them.
+    this.line('void Context3DNative_drawTrianglesInstanced(void* _this, NativeProgram3D* p, IndexBuffer3D* indexBuffer, int firstIndex, int numTriangles, int numInstances) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('as_shader_require_ok(p, "drawTrianglesInstanced");');
+    this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
+    this.line('if (numTriangles < 0) {');
+    this.indent++;
+    this.line('if (indexBuffer == NULL || indexBuffer->data == NULL) as_throw(ArgumentError_new((char*)"Context3DNative.drawTrianglesInstanced: no index buffer and no triangle count", 2004));');
+    this.line('numTriangles = (int)((indexBuffer->numIndices - firstIndex) / 3);');
+    this.indent--;
+    this.line('}');
+    this.line('if (numTriangles <= 0 || numInstances <= 0) return;');
+    this.line('if (firstIndex < 0) as_throw(ArgumentError_new((char*)"Context3DNative.drawTrianglesInstanced: firstIndex must be >= 0", 2004));');
+    this.line('if (indexBuffer != NULL && indexBuffer->data != NULL) {');
+    this.indent++;
+    this.line('int avail = indexBuffer->numIndices - firstIndex;');
+    this.line('if (numTriangles * 3 > avail) as_throw(ArgumentError_new((char*)"Context3DNative.drawTrianglesInstanced: not enough indices", 2004));');
+    this.indent--;
+    this.line('}');
+    this.line('(void)firstIndex;');
+    this.line('Context3D_submit_ex(self->context, indexBuffer, numTriangles, numInstances, 1);');
     this.line('self->context->gpuProgram = NULL;');
     this.indent--;
     this.line('}');

@@ -2600,6 +2600,105 @@ export function checkStage3dPerfHotPaths(): string[] {
   return bad;
 }
 registerGroup('stage3d/perf-hot-paths', checkStage3dPerfHotPaths);
+// --------------------------------------------------------------------------
+// E6 instancing (阶段 497): a vertex stream can advance once per INSTANCE
+// (divisor) instead of once per vertex. The instance COUNT already existed
+// (drawTrianglesInstanced -> s3d_set_instance_count); these pins hold the new
+// per-stream step rate end to end: seam function in all three arms, the PSO key
+// and input layout on D3D12, the Context3DNative methods and their runtime
+// wrappers. Without the divisor a per-instance buffer is read per vertex and
+// every instance collapses into the first row.
+export function checkStage3dInstancing(): string[] {
+  const bad: string[] = [];
+  const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const symbols = readNorm(join(root, 'src', 'symbols.ts'));
+  const bodyOf = (src: string, sig: string): string => {
+    const i = src.indexOf(sig);
+    if (i < 0) return '';
+    const j = src.indexOf('\n}', i + sig.length);
+    return j < 0 ? src.slice(i) : src.slice(i, j + 2);
+  };
+
+  // 1. D3D12: per-stream divisor -> PER_INSTANCE_DATA in the input layout, folded
+  //    into the PSO key, set through the seam, normalised to 1.
+  const pso = stripComments(bodyOf(d3d, 'static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {'));
+  ok(pso !== '' && pso.includes('if (c->streams[i].divisor > 0) divSig |= (1u << i);')
+    && pso.includes('"|dv%02x"') && pso.includes('strcpy(sk + l, dv)'),
+    's3d_select_pso folds the per-instance stream mask into the PSO key');
+  ok(pso.includes('if (c->streams[i].divisor > 0) {')
+    && pso.includes('D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA')
+    && pso.includes('elems[nelem].InstanceDataStepRate = 1;'),
+    'a stream with a divisor lands in the input layout as PER_INSTANCE_DATA step rate 1');
+  ok(/int divisor;\s*\/\/|int divisor;/m.test(bodyOf(d3d, 'typedef struct {\n  ID3D12Resource* buf;     // UPLOAD heap'))
+    && /\} S3DStream;/.test(d3d),
+    'S3DStream carries the divisor field');
+  const ddiv = stripComments(bodyOf(d3d, 'void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {'));
+  ok(ddiv !== '' && ddiv.includes('stream >= S3D_MAX_STREAMS') && ddiv.includes('divisor > 0 ? 1 : 0'),
+    'D3D12 s3d_set_vertex_divisor normalises the divisor to 0/1 and bounds-checks the stream');
+
+  // 2. WebGL2 + Metal arms implement the same seam (parity).
+  ok(/int divisor\[S3D_MAX_ATTR\];/.test(webgl)
+    && webgl.includes('glVertexAttribDivisor((GLuint)i, (GLuint)(c->divisor[i] > 0 ? 1 : 0));')
+    && webgl.includes('void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {'),
+    'WebGL2 applies glVertexAttribDivisor per stream in s3d_draw');
+  const mdiv = stripComments(bodyOf(metal, 'void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {'));
+  ok(metal.includes('vd.layouts[bi].stepFunction = MTLVertexStepFunctionPerInstance;')
+    && mdiv !== '' && mdiv.includes('s3d_clear_variants(c);'),
+    'Metal builds PER_INSTANCE vertex layouts and clears its pipeline variants when a divisor changes');
+
+  // 3. AS side: Context3DNative methods, the emitted C bodies and the class table.
+  ok(emit.includes("this.line('void Context3DNative_setVertexDivisor(void* _this, int index, int divisor) {');")
+    && emit.includes("this.line('as_s3d_set_vertex_divisor(self->context->gpu, index, divisor);');"),
+    'Context3DNative_setVertexDivisor forwards to as_s3d_set_vertex_divisor');
+  ok(emit.includes("this.line('void Context3DNative_drawTrianglesInstanced(void* _this, NativeProgram3D* p, IndexBuffer3D* indexBuffer, int firstIndex, int numTriangles, int numInstances) {');")
+    && emit.includes("this.line('Context3D_submit_ex(self->context, indexBuffer, numTriangles, numInstances, 1);');"),
+    'Context3DNative_drawTrianglesInstanced submits through Context3D_submit_ex with numInstances');
+  ok(/extern void s3d_set_vertex_divisor\(void\* ctx, int stream, int divisor\);/.test(runtime)
+    && /static inline void as_s3d_set_vertex_divisor\(void\* ctx, int stream, int divisor\) \{/.test(runtime),
+    'runtime.ts declares s3d_set_vertex_divisor and its wrapper');
+  ok(/\['drawTrianglesInstanced', im\(\{ kind: 'void' \}, \[p\('program', 'NativeProgram3D'\).*p\('numInstances', 'int'/.test(symbols)
+    && /\['setVertexDivisor', im\(\{ kind: 'void' \}, \[p\('index', 'int'\), p\('divisor', 'int'\)\]\)\],/.test(symbols),
+    'symbols.ts registers drawTrianglesInstanced and setVertexDivisor on Context3DNative');
+  return bad;
+}
+registerGroup('stage3d/instancing', checkStage3dInstancing);
+
+// --------------------------------------------------------------------------
+// The D3D12 content-keyed stage compile cache (阶段 497). s3d_compile caches by
+// the caller's program IDENTITY; the native channel owns one program per
+// material per renderer, so the same 10.9 KB fragment text was compiled 47 times
+// at ~55 ms each (2.6 s of nyc-m36 startup). The stage compiler output depends
+// only on (text, entry, profile), so fxc blobs are cached by content.
+export function checkStage3dStageCompileCache(): string[] {
+  const bad: string[] = [];
+  const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const stage = stripComments(d3d.slice(d3d.indexOf('static int s3d_compile_stage('),
+    d3d.indexOf('int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,')));
+
+  ok(/#define S3D_STAGE_CACHE (\d+)/.test(d3d) && Number(/#define S3D_STAGE_CACHE (\d+)/.exec(d3d)![1]) >= 16
+    && /S3DStageCacheEntry stageCache\[S3D_STAGE_CACHE\];/.test(d3d)
+    && /int stageCacheN;/.test(d3d),
+    'the D3D12 context carries a content-keyed stage cache table');
+  ok(stage.includes('static int s3d_compile_stage(S3DContext* c, const char* src,')
+    && stage.includes('c->stageCache[i].hash != h || c->stageCache[i].ps != isPs')
+    && stage.includes('hit->AddRef();') && stage.includes('blob->AddRef();')
+    && stage.indexOf('hit->AddRef();') < stage.indexOf('D3DCompile('),
+    'a repeat compile is served before D3DCompile and the cache holds its own reference');
+  ok(d3d.includes('if (!s3d_compile_stage(c, vs_hlsl, "vs_main", "vs_5_1", &pr->vs, errbuf, errbuf_size)) {')
+    && d3d.includes('if (!s3d_compile_stage(c, fs_hlsl, "fs_main", "ps_5_1", &pr->ps, errbuf, errbuf_size)) {'),
+    'both program stages go through the cache (per-stage key includes vs/ps)');
+  ok(/for \(int i = 0; i < c->stageCacheN; i\+\+\) if \(c->stageCache\[i\]\.blob\) c->stageCache\[i\]\.blob->Release\(\);/.test(d3d),
+    's3d_destroy releases the cached blobs');
+  return bad;
+}
+registerGroup('stage3d/stage-compile-cache', checkStage3dStageCompileCache);
+
 export function checkCommentStripper(): string[] {
   const bad: string[] = [];
   const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };

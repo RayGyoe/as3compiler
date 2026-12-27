@@ -899,6 +899,92 @@ number is not a baseline). Rebuilt `ocean-m34`: 10/10 self-checks PASS, p50 = 17
 rss 266-267 MB. Seam parity holds (`s3d_bind_index_words` in d3d / Metal / WebGL2); `node --test --test-name-pattern='stage3d/'` 30/30;
 pins: `stage3d/perf-hot-paths` in `test/unit/stage3d.ts` gains five index-cache pins plus one for the depth cache.
 
+### 6.24 E6 instancing (per-stream step rate) + D3D12 content-keyed stage compile cache (stage 497, v0.4.478 -> v0.4.479)
+
+#### 6.24.1 Per-stream step rate: `s3d_set_vertex_divisor`
+
+The largest leftover from the previous round was the **per-frame re-upload of dynamic geometry** (`nyc-m36`'s
+`Traffic` / `Crowd`: 2100 cars + 1260 pedestrians wrote ~480k box corners into `Vector.<Number>` every frame and sent
+them through `VertexBuffer3D.uploadFromVector`). First question: is buffer creation the cost? A temporary probe
+(`ASC_S3D_VBCTIME`, removed again) timed `CreateCommittedResource+Map` and `memcpy` separately inside
+`s3d_bind_vertex_words`: steady state was **4.4-4.6 ms per 1200 binds, `memcpy` 4.3-4.5 ms, creation 0.00 ms** (only
+an early first-use spike). So the data volume itself had to go down -- that is not something a rotating upload-buffer
+ring can fix (and the 2-3 slot ring that hit `DEVICE_HUNG` last round stays abandoned). Instancing it is: the geometry
+becomes one constant unit box repeated on the GPU, and each frame only the **per-instance transform row** is uploaded.
+
+The instance **count** plumbing already existed (`drawTrianglesInstanced` -> `s3d_set_instance_count` ->
+`DrawIndexedInstanced` / `instanceCount:` / `glDrawElementsInstanced`); only the **input step rate** (per vertex vs
+per instance) was missing:
+
+| Arm | Change |
+|---|---|
+| shared seam | new `void s3d_set_vertex_divisor(void* ctx, int stream, int divisor)` in all three arms (0 = per vertex, > 0 = per instance; normalised to 0/1) |
+| D3D12 | `S3DStream.divisor`; `s3d_select_pso` folds the instanced-stream mask into the PSO key (an appended `dv%02x` suffix -- `streamSig`'s 24 bits are full); the input layout writes `D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA` + `InstanceDataStepRate = 1` for a stream with a divisor |
+| Metal | `S3DStream.divisor`; vertex descriptor `MTLVertexStepFunctionPerInstance`; `s3d_set_vertex_divisor` calls `s3d_clear_variants` when the step signature CHANGES (Metal bakes the descriptor into the pipeline; the variant key only covers blend/mask/format), and is a no-op on a repeat value |
+| WebGL2 | `S3DContext.divisor[S3D_MAX_ATTR]`; `glVertexAttribDivisor(i, divisor)` in the stream loop of `s3d_draw` (VAO state, re-set every draw) |
+| AS tables | `Context3DNative.setVertexDivisor(index, divisor)` (stream index = the `setVertexBufferAt` slot = reflected location); `Context3DNative.drawTrianglesInstanced(program, ibo, firstIndex = 0, numTriangles = -1, numInstances = 1)` -- the same `Context3D_submit_ex` path as `drawTriangles`, only `numInstances` instead of the hard-coded 1 |
+
+**Seam side (asaot3d `NativeShaderRenderer.as` + `BufferAttribute.divisor`)**: `BufferAttribute` gains
+`public var divisor:int = 0` (three.js's InstancedBufferAttribute / `meshPerAttribute`); a `divisor > 0` attribute is
+bound per-instance and its `count` becomes the draw's instance count, so `_drawShaderMaterial` calls
+`drawTrianglesInstanced` when the geometry carries one. `_bindAttributes` looks a name that is not in `ALIASES` up in
+the geometry FIRST and only then falls back to declaration order -- otherwise an `iXform` at location 3 is read as
+`color`, stays unbound, and every instance collapses onto the origin. The step-rate transition table `_divState` is
+**static**: the divisor is GPU-context state and one context feeds three renderers (base / shadow / reflection); a
+per-renderer table would miss the 1 another pass left behind. `setVertexDivisor` is only called when a stream's class
+actually changes (function value held in a field, no dynamic lookup).
+
+**Demo side (nyc-m36)**: `DynMesh` is now an instanced box batch (public API `reset / box / boxAt / commit` and the slot
+semantics unchanged -- `Traffic.as` / `Crowd.as` did not move a line): a 24-vertex unit box plus, per frame, one
+`iXform = (cx, cy, cz, yaw)` and one `iSize = (sx, sy, sz, 0)` row per instance; `commit()` zeroes `iSize` for slots
+nobody wrote (zero-area box, the old degenerate rule). New vertex stage `CityNative.VS_INSTANCED` (`layout(location =
+3/4)` read the two instance streams, scale by `iSize`, rotate by yaw, translate, then the usual model/view path); the
+fragment stage is **identical** to `CityNative.FS`, so shading, fog and shadows need no variant.
+`CityNativeSet.mirror(std, instanced)` picks the VS; `CityNative.addTree` decides on the geometry carrying `iXform`.
+
+**Measured (nyc-m36, D3D12 on this host, `ASC_FRAME_STATS` over several windows)**:
+
+| Metric | Before (v0.4.478) | After (v0.4.479) |
+|---|---|---|
+| FRAME p50 / p95 / p99 | 17 / **32** / 36 ms | 17 / **17-18** / 20-25 ms |
+| over17ms (per 512-frame window) | 74-94 | **24-25** |
+| GC objects (30 s run) | 1.96 M -> 2.93 M | 1.24 M -> 1.29 M -> 1.63 M |
+| startup to first shadow / reflection / frame 12 | 0.64 / 3.29 / 3.43 s | 1.14 / 1.54 / 1.69 s (see 6.24.2) |
+
+The frames still over 17 ms are mostly GC slices (`gcmax` 21-42 ms in a single frame).
+
+#### 6.24.2 D3D12 content-keyed stage compile cache (startup 2.6 s -> ~0.4 s)
+
+Re-timing the startup after instancing showed a steady 2.6 s stall between the first shadow frame and the reflection
+setup. A temporary probe (removed) timed `D3DCompile` inside `s3d_compile_stage`: **47 identical `ps_5_1` compiles of
+one 10.9 KB fragment text at ~55 ms each**. The cause: `s3d_compile`'s cache is keyed on the caller's program
+IDENTITY (`key` + source pointers), while the native channel owns one `NativeProgram3D` per `ShaderMaterial` and one
+renderer per pass -- so the same HLSL was compiled again for every material.
+
+fxc output depends only on (source text, entry, profile), so the D3D12 context now carries a **content-keyed** stage
+cache: `S3D_STAGE_CACHE 32` + `stageCache[]`, keyed by an FNV-1a of the text plus a vs/ps tag; a hit returns BEFORE
+`D3DCompile` (`hit->AddRef()`), a miss stores the blob with `blob->AddRef()`. The cache holds one reference and every
+program holds its own (released by `s3d_prog_release`), so evicting a program slot can never free a blob another
+program still uses; `s3d_destroy` releases the entries. The mip blit pair is compiled once per context and owned by it,
+so those two call sites pass a `NULL` context and bypass the cache.
+
+Measured: `[CityShadow]` 0.64 -> 1.14 s (including the first compile of every distinct stage), `[CityReflection]`
+3.78 -> 1.54 s, frame 12 3.97 -> 1.69 s. First-window `max` dropped from 2947 ms to ~700 ms (the remaining cost is one
+compile per distinct text).
+
+#### 6.24.3 Verification and what is not done
+
+- `nyc-m36` rebuilt and re-measured: table above; `ASC_GPU_DUMP` read-back of the same camera (`temp/inst-street.bmp`)
+  shows cars / pedestrians / reflections where they were before.
+- `ocean-m34` rebuilt: self-test **10/10 PASS**.
+- Units: `node --test --test-name-pattern='stage3d/'` -> **32/32** (new groups `stage3d/instancing` (5 pins) and
+  `stage3d/stage-compile-cache` (4 pins)); `node --test test/unit/native-shader.ts` -> 6/6.
+- Not done / not verified: the divisor accepts only 0/1 (D3D12 FL11_0 allows only 1 for per-instance data); the
+  **Metal and WebGL2 arms are source-aligned only -- not run on this host** (Windows, no macOS toolchain, no emsdk);
+  `iXform`/`iSize` take two vec4 streams, and streams 0..3 of the eight are now in use.
+
+---
+
 ---
 
 ## 7. AS side (asaot3d) work list

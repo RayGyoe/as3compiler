@@ -25874,3 +25874,32 @@ D3D12 顶点流缓存对每帧换 serial 的流「原地改写」时围栏未到
 多次运行本身 74–130 波动）；ocean-m34 重编后自检 10/10 PASS、p50 17 / p95 18 / p99 19–22 ms、rss 266–267 MB；
 `node --test --test-name-pattern='stage3d/'` 30/30；文档：`docs/zh-cn/native-shader.md`、`docs/en/native-shader.md`
 新增 §6.23；钉子：`stage3d/perf-hot-paths` 增索引缓存 5 条 + RT 深度缓存 1 条。
+### 阶段四百九十七：E6 实例化（每流步长）+ D3D12 阶段编译内容缓存（v0.4.478 → v0.4.479）✅ 已完成
+
+上一阶段遗留的「动态几何每帧整体重上传」不再是遗留项。先量后改：临时探针（已撤）在 `s3d_bind_vertex_words`
+里把 `CreateCommittedResource+Map` 与 `memcpy` 分开计时 → 稳态每 1200 次绑定 4.4–4.6 ms 里 `memcpy` 4.3–4.5 ms、
+创建 0.00 ms ⇒ 不是槽轮转能救的，数据量本身要降下来（上一阶段 2–3 槽轮转失败的那条路不再走）。
+
+1. **每流步长（E6 实例化）**：新 seam `s3d_set_vertex_divisor(ctx, stream, divisor)`，三臂各一份。
+   D3D12：`S3DStream.divisor` + 输入布局 `PER_INSTANCE_DATA`（step rate 1）+ PSO 键追加 `dv%02x` 后缀；
+   Metal：`MTLVertexStepFunctionPerInstance`，步长变化时清 pipeline 变体；WebGL2：`glVertexAttribDivisor`。
+   AS 表：`Context3DNative.setVertexDivisor(index, divisor)` 与
+   `Context3DNative.drawTrianglesInstanced(program, ibo, firstIndex, numTriangles, numInstances)`
+   （与 `drawTriangles` 同一 `Context3D_submit_ex` 路径，仅实例数不同）。
+   seam 侧：`BufferAttribute.divisor = 1` → 该属性按 per-instance 绑流、`count` 即实例数；`_bindAttributes`
+   先按名字在 geometry 找自定义属性再退回声明顺序；步长迁移表 `_divState` 为 static（一上下文三 renderer）。
+2. **nyc-m36 演示侧**：`DynMesh` 改为实例化盒批（单位盒 24 顶点 + 每实例 `iXform/iSize` 两行，API 不变，
+   `Traffic.as` / `Crowd.as` 未动）；新顶点阶段 `CityNative.VS_INSTANCED`（片元阶段与 `FS` 相同）；
+   `CityNativeSet.mirror(std, instanced)`、`CityNative.addTree` 按 geometry 是否带 `iXform` 选 VS。
+3. **D3D12 阶段编译内容缓存**：`s3d_compile` 的缓存按程序身份记，native 通道每材质每 pass 一个程序 ⇒ nyc-m36 启动
+   47 次相同 10.9 KB `ps_5_1` 编译（~55 ms/次 = 2.6 s）。新 `S3D_STAGE_CACHE 32`（源文本 FNV-1a + vs/ps 标签，
+   命中在 `D3DCompile` 之前，缓存与程序各自持引用，`s3d_destroy` 释放）→ 首阴影到倒影 0.64 → 1.14 s、
+   frame 12 3.97 → 1.69 s，首窗 max 2947 → ~700 ms。mip blit 那对 shader 传 `NULL` 上下文、不入缓存。
+
+**验收（重编重测）**：nyc-m36 `ASC_FRAME_STATS` 多窗口：p50 17 / **p95 17–18 / p99 20–25 ms、over17ms 24–25 / 512**
+（修前 p95 32 / p99 36 / 74–94）；GC 对象 30 s 内 1.24 M → 1.63 M（修前 1.96 M → 2.93 M）；`ASC_GPU_DUMP` 同机位
+回读一致；ocean-m34 重编 10/10 自检 PASS；单测 `stage3d/` **32/32**（新增 `stage3d/instancing` 5 条 +
+`stage3d/stage-compile-cache` 4 条），`native-shader` 6/6；文档 `docs/zh-cn/native-shader.md`、
+`docs/en/native-shader.md` 新增 §6.24。**未验证**：Metal / WebGL2 臂仅源码对齐（本机无 macOS 工具链、无 emsdk）。
+**仍遗留**：GC 切片单帧 21–42 ms（over17ms 的主要来源）；`CityShadow._drawCasters` 1.0–5.5 ms 随围栏时机波动；
+观感缺口 P0-B（车形）现在可做（实例化后顶点数恒定，不再线性放大上传）。

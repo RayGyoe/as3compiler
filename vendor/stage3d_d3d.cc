@@ -340,6 +340,11 @@ typedef struct {
   int ub;                  // which pooled buffer owns `buf` (see S3DUploadBuf)
   int components;          // 1..4
   int numVertices;
+  // E6 instancing: > 0 binds this stream as D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
+  // (one row per instance, not per vertex). Set by s3d_set_vertex_divisor and read
+  // by both the PSO input layout and the PSO key, so an instanced draw and a plain
+  // draw of the same program never share a pipeline.
+  int divisor;
 } S3DStream;
 
 // Upload buffers are POOLED, never created per upload. A D3D12 committed resource
@@ -419,6 +424,18 @@ typedef struct {
   IUnknown* obj;
   uint64_t fence;
 } S3DRelease;
+
+// Compiled-stage cache (阶段 497): fxc output depends only on the source text, the
+// entry point and the profile, but the native channel asks for the same text once
+// per material per renderer (47 identical ps_5_1 compiles on nyc-m36 = 2.6 s of
+// startup). One entry per distinct (text, profile); the cache holds one reference
+// and every program that reuses an entry AddRefs it.
+#define S3D_STAGE_CACHE 32
+typedef struct {
+  unsigned long long hash;
+  int ps;                          // 1 = ps_5_1, 0 = vs_5_1
+  ID3DBlob* blob;
+} S3DStageCacheEntry;
 
 typedef struct S3DContext {
   ID3D12Device* device;            // borrowed from d3d_glue.cc, or owned (headless)
@@ -524,6 +541,8 @@ typedef struct S3DContext {
   S3DProg progs[S3D_MAX_PROGRAMS];
   int nprogs;
   S3DProg keyless;
+  S3DStageCacheEntry stageCache[S3D_STAGE_CACHE];
+  int stageCacheN;                 // entries used (append-only, cleared by s3d_destroy)
   unsigned long progstamp;
   S3DTexture* boundRT;             // render target currently bound on the list
   S3DTexture* boundRTs[8];         // MRT：本 batch 绑定的全部 color attachment
@@ -1416,8 +1435,11 @@ static int s3d_ensure_zero_buf(S3DContext* c);
 static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
   const int dsNeeded = s3d_ds_needed(c);
   unsigned streamSig = 0;
-  for (int i = 0; i < S3D_MAX_STREAMS; i++)
+  unsigned divSig = 0;
+  for (int i = 0; i < S3D_MAX_STREAMS; i++) {
     streamSig |= (unsigned)((c->streams[i].components & 7) << (i * 3));
+    if (c->streams[i].divisor > 0) divSig |= (1u << i);
+  }
 
   // The render target's pixel format is baked into the PSO (RTVFormats[0]), so a
   // draw into an RGBA16F (Context3DTextureFormat.RGBA_HALF_FLOAT) target needs its
@@ -1483,6 +1505,15 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
              pr ? pr->ncolor : 1);
     size_t l = strlen(sk);
     if (l + strlen(mk) < sizeof sk) strcpy(sk + l, mk);
+  }
+  // E6 instancing: which stream slots are PER_INSTANCE_DATA is baked into the
+  // pipeline's input layout, so it joins the key as its own suffix (the 24 bits of
+  // streamSig are full).
+  {
+    char dv[16];
+    snprintf(dv, sizeof dv, "|dv%02x", divSig);
+    size_t l = strlen(sk);
+    if (l + strlen(dv) < sizeof sk) strcpy(sk + l, dv);
   }
 
   for (int i = 0; i < pr->npso; i++) {
@@ -1592,8 +1623,14 @@ static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
     }
     elems[nelem].InputSlot = (UINT)i;
     elems[nelem].AlignedByteOffset = 0;
-    elems[nelem].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-    elems[nelem].InstanceDataStepRate = 0;
+    if (c->streams[i].divisor > 0) {
+      // E6 instancing: this stream advances once per instance.
+      elems[nelem].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+      elems[nelem].InstanceDataStepRate = 1;
+    } else {
+      elems[nelem].InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+      elems[nelem].InstanceDataStepRate = 0;
+    }
     nelem++;
   }
   pd.InputLayout.pInputElementDescs = nelem ? elems : NULL;
@@ -2003,6 +2040,8 @@ void s3d_destroy(void* ctx) {
   if (c->zeroBuf) c->zeroBuf->Release();
   for (int i = 0; i < c->nprogs; i++) s3d_prog_release(&c->progs[i]);
   s3d_prog_release(&c->keyless);
+  for (int i = 0; i < c->stageCacheN; i++) if (c->stageCache[i].blob) c->stageCache[i].blob->Release();
+  c->stageCacheN = 0;
   s3d_free_texture(c, c->target);
   s3d_free_texture(c, c->depth);
   for (int i = 0; i < c->nRtDepths; i++) s3d_free_texture(c, c->rtDepths[i]);
@@ -2817,10 +2856,23 @@ void* s3d_upload_cube_texture(void* ctx, int unit, int size, const uint32_t* con
 
 // ---- programs --------------------------------------------------------------
 
-static int s3d_compile_stage(const char* src, const char* entry, const char* profile,
+static int s3d_compile_stage(S3DContext* c, const char* src, const char* entry, const char* profile,
                              ID3DBlob** out, char* errbuf, int errbuf_size) {
   ID3DBlob* blob = NULL;
   ID3DBlob* errs = NULL;
+  const int isPs = (profile != NULL && profile[0] == 'p') ? 1 : 0;
+  unsigned long long h = 1469598103934665603ULL;
+  for (const char* p = src; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+  h ^= (isPs ? 0x9E3779B97F4A7C15ULL : 0ULL) + 1ULL; h *= 1099511628211ULL;
+  if (c != NULL) {
+    for (int i = 0; i < c->stageCacheN; i++) {
+      if (c->stageCache[i].hash != h || c->stageCache[i].ps != isPs) continue;
+      ID3DBlob* hit = c->stageCache[i].blob;
+      hit->AddRef();
+      *out = hit;
+      return 1;
+    }
+  }
   const HRESULT hr = D3DCompile(src, strlen(src), NULL, NULL, NULL, entry, profile, 0, 0, &blob, &errs);
   if (FAILED(hr) || blob == NULL) {
     const char* msg = (errs != NULL) ? (const char*)errs->GetBufferPointer() : "(no message)";
@@ -2832,6 +2884,13 @@ static int s3d_compile_stage(const char* src, const char* entry, const char* pro
     return 0;
   }
   if (errs) errs->Release();
+  if (c != NULL && c->stageCacheN < S3D_STAGE_CACHE) {
+    c->stageCache[c->stageCacheN].hash = h;
+    c->stageCache[c->stageCacheN].ps = isPs;
+    c->stageCache[c->stageCacheN].blob = blob;
+    blob->AddRef();
+    c->stageCacheN++;
+  }
   *out = blob;
   return 1;
 }
@@ -2915,11 +2974,11 @@ int s3d_compile(void* ctx, void* key, const char* vs_hlsl, const char* fs_hlsl,
 
   pr->ncolor = ncol;
   c->statCompiles++;
-  if (!s3d_compile_stage(vs_hlsl, "vs_main", "vs_5_1", &pr->vs, errbuf, errbuf_size)) {
+  if (!s3d_compile_stage(c, vs_hlsl, "vs_main", "vs_5_1", &pr->vs, errbuf, errbuf_size)) {
     c->live = S3D_LIVE_NONE;
     return 0;
   }
-  if (!s3d_compile_stage(fs_hlsl, "fs_main", "ps_5_1", &pr->ps, errbuf, errbuf_size)) {
+  if (!s3d_compile_stage(c, fs_hlsl, "fs_main", "ps_5_1", &pr->ps, errbuf, errbuf_size)) {
     if (pr->vs) { pr->vs->Release(); pr->vs = NULL; }
     c->live = S3D_LIVE_NONE;
     return 0;
@@ -3037,6 +3096,16 @@ void s3d_set_blend(void* ctx, const char* sourceFactor, const char* destFactor) 
 void s3d_set_instance_count(void* ctx, int n) {
   if (ctx == NULL) return;
   ((S3DContext*)ctx)->instanceCount = n > 0 ? n : 1;
+}
+// E6 instancing: per-stream step rate. divisor 0 = one row per vertex (the
+// Stage3D default); any divisor > 0 = one row per instance (D3D12 accepts only 1
+// for per-instance data at feature level 11_0, so anything > 0 is normalised to 1).
+// The PSO key reads streams[].divisor (s3d_select_pso), so a later draw with the
+// other class picks a different pipeline instead of reusing a mismatched layout.
+void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {
+  if (ctx == NULL) return;
+  if (stream < 0 || stream >= S3D_MAX_STREAMS) return;
+  ((S3DContext*)ctx)->streams[stream].divisor = divisor > 0 ? 1 : 0;
 }
 
 // ---- descriptors -----------------------------------------------------------
@@ -4341,8 +4410,10 @@ static int s3d_blit_ensure(S3DContext* c, DXGI_FORMAT fmt) {
     }
     char eb[256];
     eb[0] = 0;
-    if (!s3d_compile_stage(S3D_BLIT_HLSL, "vs_main", "vs_5_1", &c->blitVs, eb, (int)sizeof eb) ||
-        !s3d_compile_stage(S3D_BLIT_HLSL, "fs_main", "ps_5_1", &c->blitPs, eb, (int)sizeof eb)) {
+    // NULL context: the blit pair is compiled once per context and owned by it; the
+    // content cache would keep a second reference for no reuse.
+    if (!s3d_compile_stage(NULL, S3D_BLIT_HLSL, "vs_main", "vs_5_1", &c->blitVs, eb, (int)sizeof eb) ||
+        !s3d_compile_stage(NULL, S3D_BLIT_HLSL, "fs_main", "ps_5_1", &c->blitPs, eb, (int)sizeof eb)) {
       fprintf(stderr, "stage3d_d3d: mip blit shader failed to compile: %s\n", eb);
       fflush(stderr);
       return 0;

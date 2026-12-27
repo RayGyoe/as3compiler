@@ -21163,6 +21163,9 @@ extern int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_
 extern void s3d_clear(void* ctx, float r, float g, float b, float a, float depth, unsigned int stencil, int maskBits);
 extern void s3d_set_blend(void* ctx, const char* sourceFactor, const char* destFactor);
 extern void s3d_set_instance_count(void* ctx, int n);
+// E6 instancing (阶段 497): per-stream step rate, 0 = per vertex / > 0 = per
+// instance. Bound through Context3DNative.setVertexDivisor.
+extern void s3d_set_vertex_divisor(void* ctx, int stream, int divisor);
 // Stage3D state machine (applied by the glue when the next draw is encoded).
 extern void s3d_set_depth(void* ctx, int depthMask, const char* compareMode);
 extern void s3d_set_cull(void* ctx, const char* face);
@@ -21570,6 +21573,13 @@ static inline void as_s3d_set_instance_count(void* ctx, int n) {
     s3d_set_instance_count(ctx, n);
 #else
     (void)ctx; (void)n;
+#endif
+}
+static inline void as_s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {
+#ifdef ASC_RENDER_STAGE3D
+    s3d_set_vertex_divisor(ctx, stream, divisor);
+#else
+    (void)ctx; (void)stream; (void)divisor;
 #endif
 }
 // Depth test / culling / stencil / sampler / scissor state. Like as_s3d_set_blend

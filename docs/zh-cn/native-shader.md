@@ -908,6 +908,85 @@ over17ms = **74–94 / 512**（修前 111–130；同一二进制多次运行本
 三臂 seam 对齐（`s3d_bind_index_words` 在 d3d / Metal / WebGL2 都实现）；单测 `node --test --test-name-pattern='stage3d/'` → 30/30；
 钉子：`test/unit/stage3d.ts` 的 `stage3d/perf-hot-paths` 新增索引缓存 5 条 + RT 深度缓存 1 条。
 
+### 6.24 E6 实例化（每流步长）+ D3D12 阶段编译内容缓存（阶段四百九十七，v0.4.478 → v0.4.479）
+
+#### 6.24.1 每流步长：`s3d_set_vertex_divisor`
+
+上一轮留下的最大热点是**动态几何每帧整体重上传**（`nyc-m36` 的 `Traffic` / `Crowd`：2100 辆车 + 1260 个行人
+每帧把 48 万个盒子角点写进 `Vector.<Number>` 再走 `VertexBuffer3D.uploadFromVector`）。
+先验证「是不是缓冲创建的问题」：临时探针（`ASC_S3D_VBCTIME`，已撤）在 `s3d_bind_vertex_words` 里分别计
+`CreateCommittedResource+Map` 与 `memcpy`——稳态每 1200 次绑定 **4.4–4.6 ms，其中 `memcpy` 4.3–4.5 ms、
+创建 0.00 ms**（只有启动首个尖峰）。结论：**不是槽轮转能救的**（上一轮 2–3 槽轮转因此 `DEVICE_HUNG` 的那条路
+不再走），数据量本身必须降下来 —— 每帧改为只传**每实例的一行变换**，几何变成一个常量单位盒在 GPU 上重复。
+
+实例**数量**管道本来就有（`drawTrianglesInstanced` → `s3d_set_instance_count` → `DrawIndexedInstanced` /
+`instanceCount:` / `glDrawElementsInstanced`）；缺的只有**输入步长**（per-vertex vs per-instance）：
+
+| 臂 | 改法 |
+|---|---|
+| 公共 seam | 新函数 `void s3d_set_vertex_divisor(void* ctx, int stream, int divisor)`，三臂各一份（0 = 每顶点，> 0 = 每实例；实现里归一成 0/1） |
+| D3D12 | `S3DStream.divisor`；`s3d_select_pso` 把「哪些流带 divisor」折进 PSO 键（追加一段 `dv%02x` 后缀，因为 `streamSig` 的 24 位已满）；输入布局对带 divisor 的流写 `D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA` + `InstanceDataStepRate = 1` |
+| Metal | `S3DStream.divisor`；顶点描述符 `MTLVertexStepFunctionPerInstance`；`s3d_set_vertex_divisor` 在**步长签名变化时** `s3d_clear_variants`（Metal 把描述符烘进 pipeline，变体键只管 blend/掩码/格式），同值调用是 no-op |
+| WebGL2 | `S3DContext.divisor[S3D_MAX_ATTR]`；`s3d_draw` 的流循环里 `glVertexAttribDivisor(i, divisor)`（VAO 状态，每 draw 重设） |
+| AS 表 | `Context3DNative.setVertexDivisor(index, divisor)`（stream 号 = `setVertexBufferAt` 的槽号 = 反射位置）；`Context3DNative.drawTrianglesInstanced(program, ibo, firstIndex = 0, numTriangles = -1, numInstances = 1)`，与 `drawTriangles` 同一 `Context3D_submit_ex` 路径，只是 `numInstances` 不是写死的 1 |
+
+**seam 侧（asaot3d `NativeShaderRenderer.as` + `BufferAttribute.divisor`）**：
+
+- `BufferAttribute` 新增 `public var divisor:int = 0`（对应 three.js 的 InstancedBufferAttribute / `meshPerAttribute`）；
+  `divisor > 0` 的属性按 per-instance 绑流，且其 `count` 就是这次 draw 的实例数 → `_drawShaderMaterial` 在有实例属性时调
+  `drawTrianglesInstanced`。
+- `_bindAttributes` 对不在 `ALIASES` 里的名字**先按名字在 geometry 里查**，再退回声明顺序（`BY_LOCATION`）：
+  否则位置 3 的 `iXform` 会被当成 `color` 而保持未绑定，所有实例塌到原点。
+- 步长迁移表 `_divState` 是 **static**：divisor 是 GPU 上下文状态，一个上下文喂三个 renderer（基础 / 阴影 / 倒影），
+  按 renderer 各自记账会漏掉另一趟留下的 1。
+- 每个属性只在步长**变化**时调一次 `setVertexDivisor`（持字段的函数值，不做动态查表）。
+
+**演示侧（nyc-m36）**：`DynMesh` 改为实例化盒批（公开 API `reset / box / boxAt / commit` 与槽语义一字未改，
+`Traffic.as` / `Crowd.as` 一行没动）：几何是一个 24 顶点单位盒，每帧只写 `iXform = (cx, cy, cz, yaw)` 与
+`iSize = (sx, sy, sz, 0)` 两行/实例；没写到的槽 `commit()` 把 `iSize` 清 0（零面积盒，同原来的退化约定）。
+新顶点阶段 `CityNative.VS_INSTANCED`（`layout(location = 3/4)` 读两个实例流，`iSize` 缩放 → yaw 旋转 → 平移，
+再走原 `modelMatrix / modelViewMatrix`；片元阶段与 `CityNative.FS` **完全相同**，着色 / 雾 / 阴影都不用出变体），
+`CityNativeSet.mirror(std, instanced)` 选 VS，`CityNative.addTree` 按 geometry 是否带 `iXform` 判定。
+
+**实测（nyc-m36，本机 D3D12，`ASC_FRAME_STATS` 多窗口）**：
+
+| 指标 | 修前（v0.4.478） | 修后（v0.4.479） |
+|---|---|---|
+| FRAME p50 / p95 / p99 | 17 / **32** / 36 ms | 17 / **17–18** / 20–25 ms |
+| over17ms（每 512 帧窗） | 74–94 | **24–25** |
+| GC 对象数（30 s 进程） | 1.96 M → 2.93 M | 1.24 M → 1.29 M → 1.63 M |
+| 启动到首个阴影 / 倒影 / frame 12 | 0.64 / 3.29 / 3.43 s | 1.14 / 1.54 / 1.69 s（见 6.24.2） |
+
+剩下的超 17 ms 帧主要来自 GC 切片（`gcmax` 21–42 ms 单帧）。
+
+#### 6.24.2 D3D12 阶段编译内容缓存（启动 2.6 s → 约 0.4 s）
+
+做实例化后用时间戳复测启动，发现「首个阴影帧」到「倒影」之间稳定卡 2.6 s：临时探针（已撤）在
+`s3d_compile_stage` 里量 `D3DCompile`——**47 次完全相同的 `ps_5_1`（同一段 10.9 KB 片元文本），每次 ~55 ms**。
+根因是 `s3d_compile` 的缓存按**调用方的程序身份**（`key` + 源指针）记，而 native 通道每个 `ShaderMaterial`
+一个 `NativeProgram3D`、每个 pass 一个 renderer，于是同一段 HLSL 被重复编译 47 次。
+
+fxc 的输出只取决于（源文本, entry, profile），所以在 D3D12 上下文里加**按内容**缓存的阶段表：
+`S3D_STAGE_CACHE 32` + `stageCache[]`，键是源文本 FNV-1a 加 vs/ps 标签；命中在 `D3DCompile` **之前**返回
+（`hit->AddRef()`），未命中编译后 `blob->AddRef()` 入表。缓存自己持一份引用，程序拿一份引用并随
+`s3d_prog_release` 释放，所以程序槽淘汰不会释放别的程序仍在用的 blob；`s3d_destroy` 释放全部条目。
+mip blit 那对 shader 每上下文只编一次且由上下文持有，调用处传 `NULL` 上下文、不入缓存。
+
+实测：`[CityShadow]` 0.64 → 1.14 s（含全部程序首次编译）、`[CityReflection]` 3.78 → 1.54 s、frame 12 3.97 → 1.69 s。
+首窗 `max` 从 2947 ms 降到 ~700 ms（剩下的就是各唯一文本各编一次）。
+
+#### 6.24.3 验收与未做
+
+- `nyc-m36` 重编重测：见上表；`ASC_GPU_DUMP` 回读同一机位（`temp/inst-street.bmp`）车辆 / 行人 / 倒影位置与修前一致。
+- `ocean-m34` 重编后自检 **10/10 PASS**。
+- 单测：`node --test --test-name-pattern='stage3d/'` → **32/32**（新增 `stage3d/instancing` 5 条 + `stage3d/stage-compile-cache` 4 条）；
+  `node --test test/unit/native-shader.ts` → 6/6。
+- 未做 / 未验证：divisor 只接受 0/1（D3D12 FL11_0 对 per-instance 只允许 1）；**Metal 臂与 WebGL2 臂在本机（Windows，
+  无 macOS 工具链、无 emsdk）只做了源码对齐，未实跑**；`iXform/iSize` 是两个 vec4 流，若以后要更多每实例字段，
+  D3D12 的流槽 0..7 已经用到 4。
+
+---
+
 ---
 
 ## 7. AS 侧（asaot3d）要动的清单

@@ -144,6 +144,10 @@ struct S3DStream {
   id<MTLBuffer> buffer;
   int components;   // 1..4
   int numVertices;
+  // E6 instancing: > 0 -> MTLVertexStepFunctionPerInstance (stepRate 1) in the
+  // pipeline's vertex descriptor. Set by s3d_set_vertex_divisor, which also clears
+  // the cached pipeline variants so the descriptor is rebuilt.
+  int divisor;
 };
 
 // Metal bakes the blend state into MTLRenderPipelineState (there is no per-draw
@@ -1781,8 +1785,14 @@ static id<MTLRenderPipelineState> s3d_make_pso(S3DContext* c, const char* blendS
     vd.attributes[i].offset = 0;
     vd.attributes[i].bufferIndex = bi;
     vd.layouts[bi].stride = c->streams[i].components * sizeof(float);
-    vd.layouts[bi].stepFunction = MTLVertexStepFunctionPerVertex;
-    vd.layouts[bi].stepRate = 1;
+    if (c->streams[i].divisor > 0) {
+      // E6 instancing: one row per instance.
+      vd.layouts[bi].stepFunction = MTLVertexStepFunctionPerInstance;
+      vd.layouts[bi].stepRate = 1;
+    } else {
+      vd.layouts[bi].stepFunction = MTLVertexStepFunctionPerVertex;
+      vd.layouts[bi].stepRate = 1;
+    }
   }
   pd.vertexDescriptor = vd;
 
@@ -2273,6 +2283,22 @@ void s3d_set_blend(void* ctx, const char* sourceFactor, const char* destFactor) 
 void s3d_set_instance_count(void* ctx, int n) {
   if (ctx == NULL) return;
   ((S3DContext*)ctx)->instanceCount = n > 0 ? n : 1;
+}
+
+// E6 instancing: per-stream step rate (0 = per vertex, > 0 = per instance).
+// Metal bakes the descriptor's step function into the pipeline, and the variant
+// cache is only keyed on blend/mask/format, so a CHANGE of the divisor signature
+// clears the cached variants and the next draw rebuilds them. The setter is a
+// no-op when the stream already carries the asked-for class, so binding the same
+// set of streams every draw costs one compare and never invalidates a pipeline.
+void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {
+  if (ctx == NULL) return;
+  if (stream < 0 || stream >= 8) return;
+  S3DContext* c = (S3DContext*)ctx;
+  int want = divisor > 0 ? 1 : 0;
+  if (c->streams[stream].divisor == want) return;
+  c->streams[stream].divisor = want;
+  s3d_clear_variants(c);
 }
 
 // Encode one draw into the frame's batch: append a render pass (clear on the
