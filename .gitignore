@@ -212,3 +212,8 @@ __pycache__/
 examples/ane/driver.c
 examples/ane/extensions/
 examples/ane/asaot.dll
+
+# JetBrains IDE state (.idea/ carries as3compiler.iml, modules.xml, workspace.xml and
+# friends): per-user editor/workspace config, never a build input, and rewritten by the
+# IDE on every open -- the same category as .DS_Store and **/xcuserdata/ above.
+.idea/
