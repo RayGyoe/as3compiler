@@ -867,6 +867,38 @@ WebGL2 and Metal implement `s3d_bind_vertex_words` too (same per-draw de-interle
 trip); a fresh `tools/build-web.cjs --only nyc-m36` build passes `verify-web.cjs`. Pin: new group
 `stage3d/perf-hot-paths` in `test/unit/stage3d.ts`.
 
+### 6.23 D3D12 hot paths, round two: index cache, render-override depth cache, seam uniform plan cache (stage 496, v0.4.477 -> v0.4.478)
+
+After round one the **median** frame of `nyc-m36` reached 17-19 ms, but `ASC_FRAME_STATS` still reported p95 32-33 ms,
+p99 36-40 ms and 110-130 frames over 17 ms per 512-frame window -- not yet a steady 60. A **copy** of the generated C
+with a QPC clock (`as_now_ms()` is `FILETIME/10000` on MSVC/x86, quantised to 1 ms) located three more defects, all
+fixed in the engine:
+
+| # | Defect | Measured cost (before) | Fix | After |
+|---|---|---|---|---|
+| 1 | `s3d_set_render_target` freed and recreated the depth/stencil target whenever **(w,h) changed** | `setRT` inside `CityShadow.render` cost **3.2-4.0 ms a frame** (the 2048x2048 shadow target and the 693x411 reflection target alternate twice per frame) | cache per (w,h): `S3D_RT_DEPTH_SLOTS 4` + `rtDepths[]` / `rtDepthSize[][]` / `nRtDepths`, a hit swaps the pointer; when the cache is full the slot of the currently bound depth target is recycled; `s3d_destroy` frees every entry | `setRT = 0.00 ms` (PROBE7b / PROBE7r) |
+| 2 | every draw copied the whole index array into a pooled upload buffer (`s3d_upload_index`) and scanned it for `maxIndex` unconditionally (only the `ASC_S3D_DUMP` print uses it) | 0.010-0.023 ms per call x ~125 draws | a new seam `s3d_bind_index_words(ctx, key, serial, data, numIndices)` caching by (IndexBuffer3D identity, index count) + `IndexBuffer3D.uploadSerial` (`S3D_IBC_SLOTS 512`, same rules as the vertex-stream cache: same serial = rebind, changed serial rewrites the slot, defer-release while a previous batch may still read it); the max scan now sits under `if (s3d_env("ASC_S3D_DUMP"))`; the WebGL2 / Metal arms implement the seam too | index upload `0.000 ms / call` (PROBE8) |
+| 3 | the AS side `NativeShaderRenderer` resolved every auto/author uniform **by name** on every draw: five `AUTO_UNIFORMS.indexOf` scans, a `for..in material.uniforms`, four reflection lookups per entry, and `cameraPosition` allocated an `[x,y,z]` array plus a `Vector.<Number>` per mesh | `auto` 7-8 us per call, `auth` 22 us per call (53 meshes a frame); base `render` (53 draws) 2.45 ms, reflection 4.3-4.7 ms | a per-material **draw plan** (`_buildPlan` / `_planFor`, rebuilt when the `material.uniforms` object identity or `material.version` changes): names, reflected shape (`UK_SAMPLER/INTS/MAT4/FLOATS/VEC/MISSING`) and box references in parallel arrays; a shared 3-element scratch vector for `cameraPosition`; the plan lives at `entry.plan` | `auto` 2 us per call, `auth` 16-19 us per call; base `render` 2.45 -> **1.8 ms**, reflection 4.3 -> **3.9-4.1 ms** |
+
+The plan cache **contract** (documented above `_buildPlan`): the **key set** of `material.uniforms` must not change in
+place; assign a new object or bump `material.version` and `_planFor` rebuilds. Mutating a key's `.value` every frame
+needs nothing.
+
+**What is left (not solved, recorded as is)**: dynamic geometry. `PROBE7v`: 60 `VertexBuffer3D_uploadFromVector` calls
+a frame, 2.4-2.5 million vertices, **2.9-3.1 ms** (double->float copy); the D3D12 vertex-stream cache then rewrites
+those per-frame streams in place (allocating a fresh committed upload buffer while the fence has not completed).
+`CityShadow._drawCasters` 1.0-5.5 ms swinging with fence timing; traffic 2.5-2.8 ms, crowd 1.5-1.7 ms; reflection
+3.9-4.1 ms. One attempt was made and **reverted**: rotating 2-3 upload-buffer slots per dynamic stream to avoid the
+per-frame allocation ended in `DEVICE_HUNG (0x887a0006)` after 4-5 s with 3 frames in flight; 3500+ rewrites all
+satisfied the fence invariant (`fence <= done`, `pending == 0`) and the root cause is still unknown. The single-slot
+logic is restored and the question is logged under the leftovers in `TODO.md`.
+
+**Acceptance**: rebuilt `nyc-m36`, `ASC_FRAME_STATS` over 25-40 s (several windows): p50 = 17.0 ms, p95 = 32 ms,
+p99 = 36 ms, over17ms = **74-94 / 512** (111-130 before; the same binary itself varies 74-130 between runs, so a single
+number is not a baseline). Rebuilt `ocean-m34`: 10/10 self-checks PASS, p50 = 17 / p95 = 18 / p99 = 19-22 ms,
+rss 266-267 MB. Seam parity holds (`s3d_bind_index_words` in d3d / Metal / WebGL2); `node --test --test-name-pattern='stage3d/'` 30/30;
+pins: `stage3d/perf-hot-paths` in `test/unit/stage3d.ts` gains five index-cache pins plus one for the depth cache.
+
 ---
 
 ## 7. AS side (asaot3d) work list

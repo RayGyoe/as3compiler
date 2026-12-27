@@ -1416,6 +1416,15 @@ int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
   return c->indexBuffer != nil ? 1 : 0;
 }
 
+// Index-buffer seam with the D3D12 backend's cache key (buffer identity + content
+// serial). This arm has no cache: it uploads through s3d_upload_index exactly as
+// before, so the ABI matches and both arms draw the same bytes.
+int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
+                         const uint32_t* data, int numIndices) {
+  (void)key; (void)serial;
+  return s3d_upload_index(ctx, data, numIndices);
+}
+
 // Upload float4 constants: `isFragment ? fc : vc`, `count` doubles total (AS3
 // Vector.<Number>); converted to float32 here.
 int s3d_upload_constants(void* ctx, int isFragment, const double* data, int count) {

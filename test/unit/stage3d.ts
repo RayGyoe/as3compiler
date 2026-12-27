@@ -1355,7 +1355,7 @@ function checkStage3dD3dGlue(): string[] {
     /static void s3d_mark_batch_ref\(S3DContext\* c, int ub\) \{/.test(d3d)
     && /c->ubuf\[ub\]\.pending = 1;/.test(d3d)
     && (d3d.match(/s3d_mark_batch_ref\(c, c->streams\[stream\]\.ub\);/g) || []).length === 1
-    && (d3d.match(/s3d_mark_batch_ref\(c, c->indexUb\);/g) || []).length === 1);
+    && (d3d.match(/s3d_mark_batch_ref\(c, c->indexUb\);/g) || []).length === 2);  // upload_index + the cache fallback
   check('the stamp refuses to make an open batch\'s buffers reclaimable',
     /static void s3d_stamp_uploads\(S3DContext\* c, uint64_t v\) \{\r?\n  if \(c->listOpen\) return;\r?\n  for \(int i = 0; i < c->nubuf; i\+\+\)/.test(d3d)
     && /next 12 button uploads all landed in ONE buffer/.test(d3d));
@@ -2566,6 +2566,37 @@ export function checkStage3dPerfHotPaths(): string[] {
     && webgl.includes('s3d_gl_stream_f32') && metal.includes('int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,')
     && metal.includes('s3d_stream_upload_f32'),
     'the WebGL2 and Metal arms implement s3d_bind_vertex_words too (seam parity)');
+  // 5. the index buffer cache (same key rules as the stream cache).
+  const ibc = bodyOf(d3d, 'int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,');
+  ok(ibc !== '' && /#define S3D_IBC_SLOTS (\d+)/.test(d3d) && ibc.includes('c2->serial == serial')
+    && ibc.includes('s3d_defer_release(c, (IUnknown*)e->res)') && /S3DIBEntry\* ibc;/.test(d3d)
+    && /c->ibc\[i\]\.pending/.test(d3d) && /free\(c->ibc\)/.test(d3d),
+    'the D3D12 index cache keys on buffer identity + serial, stamps pendings and frees at teardown');
+  ok(bodyOf(d3d, 'int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {')
+       .includes('if (s3d_env("ASC_S3D_DUMP")) {\n    unsigned mx = 0;\n    for (int q = 0; q < numIndices; q++) if (data[q] > mx) mx = data[q];'),
+    's3d_upload_index scans the index array only for the ASC_S3D_DUMP debug print');
+  ok(emit.includes('as_s3d_bind_index_words(o->gpu, (const void*)indexBuffer, indexBuffer->uploadSerial')
+    && emit.includes("this.line('static unsigned as_ib_upload_serial = 0;');")
+    && (emit.split("this.line('o->uploadSerial = ++as_ib_upload_serial;');").length - 1) === 2,
+    'IndexBuffer3D carries uploadSerial, bumped by both upload methods; submit binds through the cache');
+  ok(/\['uploadSerial', ibf\(\{ kind: 'int' \}\)\]/.test(symbols)
+    && /extern int s3d_bind_index_words\(/.test(runtime)
+    && /static inline int as_s3d_bind_index_words\(/.test(runtime),
+    'IndexBuffer3D.uploadSerial is declared and runtime.ts wires as_s3d_bind_index_words');
+  // 6. per-(w,h) render-override depth cache (nyc-m36 alternates a 2048x2048 shadow
+  // target and a half-res reflection target: recreating the depth target per switch
+  // cost 3.2-4.0 ms a frame before this).
+  const srt = bodyOf(d3d, 'void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {');
+  ok(srt !== '' && /#define S3D_RT_DEPTH_SLOTS (\d+)/.test(d3d)
+    && srt.includes('for (int i = 0; i < c->nRtDepths; i++)')
+    && srt.includes('c->rtDepthSize[i][0] == t->width && c->rtDepthSize[i][1] == t->height')
+    && srt.includes('c->rtDepths[c->nRtDepths] = pick;')
+    && srt.includes('s3d_free_texture(c, c->rtDepth);')
+    && /for \(int i = 0; i < c->nRtDepths; i\+\+\) s3d_free_texture\(c, c->rtDepths\[i\]\);/.test(d3d),
+    'the D3D12 render-override depth target is cached per (w,h), recycles the bound slot when full and frees every entry at teardown');
+  ok(webgl.includes('int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,')
+    && metal.includes('int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,'),
+    'the WebGL2 and Metal arms implement s3d_bind_index_words too (seam parity)');
   return bad;
 }
 registerGroup('stage3d/perf-hot-paths', checkStage3dPerfHotPaths);

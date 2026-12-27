@@ -773,6 +773,15 @@ int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
   return 1;
 }
 
+// Index-buffer seam with the D3D12 backend's cache key (buffer identity + content
+// serial). No cache on this arm: it uploads through s3d_upload_index, so the ABI
+// matches and every arm draws the same bytes.
+int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
+                         const uint32_t* data, int numIndices) {
+  (void)key; (void)serial;
+  return s3d_upload_index(ctx, data, numIndices);
+}
+
 // Constant registers. GL has one named uniform per register in the AGAL->GLSL
 // output (uniform vec4 vc0; vc1; ...) rather than Metal's single array, so the
 // values are staged here and uploaded per register at draw time.

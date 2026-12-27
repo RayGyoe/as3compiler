@@ -880,6 +880,34 @@ serial 变了原地改写（上一批仍可能读它时新开一块并 `s3d_defe
 每 draw 反交织上传，只是不再经 `double`）；`tools/build-web.cjs --only nyc-m36` 新构建 + `verify-web.cjs` PASS。
 钉子：`test/unit/stage3d.ts` 新组 `stage3d/perf-hot-paths`。
 
+### 6.23 D3D12 热路径第二轮：索引缓存、RT 深度缓存、seam 的 uniform 计划缓存（阶段四百九十六，v0.4.477 → v0.4.478）
+
+第一轮之后 `nyc-m36` 的**中位**帧到了 17–19 ms，但 `ASC_FRAME_STATS` 的 p95 仍在 32–33 ms、p99 36–40 ms、
+每 512 帧窗有 110–130 帧超过 17 ms——离「稳 60」还差一截。把生成 C 的**副本**换成 QPC 时钟（`as_now_ms()`
+在 MSVC/x86 上是 FILETIME/10000，1 ms 量化，读不出亚毫秒的步骤），逐层计时后修了三处、全部在引擎侧：
+
+| # | 缺陷 | 实测代价（修前） | 改法 | 修后 |
+|---|---|---|---|---|
+| 1 | `s3d_set_render_target` 只要 **(w,h) 变了**就 `s3d_free_texture(rtDepth)` + 重建深度/模板目标 | `CityShadow.render` 的 `setRT` **3.2–4.0 ms / 帧**（2048² 阴影 RT ↔ 693×411 倒影 RT 每帧来回切） | 按 (w,h) 缓存：`S3D_RT_DEPTH_SLOTS 4` + `rtDepths[]` / `rtDepthSize[][]` / `nRtDepths`，命中即换指针；缓存满时回收当次绑定的那一格；`s3d_destroy` 释放全部 | `setRT = 0.00 ms`（PROBE7b / PROBE7r） |
+| 2 | 每次 draw 都把整个索引数组拷进池化上传缓冲（`s3d_upload_index`），且无条件扫一遍求 `maxIndex`（只给 `ASC_S3D_DUMP` 打印用） | 0.010–0.023 ms / 次 × ~125 draw | 新 seam `s3d_bind_index_words(ctx, key, serial, data, numIndices)`：按 (IndexBuffer3D 身份, 索引数) + `IndexBuffer3D.uploadSerial` 缓存（`S3D_IBC_SLOTS 512`，规则同顶点流缓存：同 serial 只重绑、变了原地改写、被读时 defer-release）；max 扫描进 `if (s3d_env("ASC_S3D_DUMP"))`；WebGL2 / Metal 也实现该 seam | 索引上传 `0.000 ms / call`（PROBE8） |
+| 3 | AS 侧 `NativeShaderRenderer` 每次 draw 都**按名字解析**自动/作者 uniform：5 次 `AUTO_UNIFORMS.indexOf`、`for..in material.uniforms`、每项 4 次反射表查找，`cameraPosition` 还每次新建一个 `[x,y,z]` 数组 + 一个 `Vector.<Number>` | `auto` 7–8 µs / call、`auth` 22 µs / call（53 mesh/帧）；基准 `render`（53 draw）2.45 ms、倒影 4.3–4.7 ms | 每个材质建一份**绘制计划**（`_buildPlan` / `_planFor`，按 `material.uniforms` 引用 + `material.version` 判定是否重建）：名字、反射形状（`UK_SAMPLER/INTS/MAT4/FLOATS/VEC/MISSING`）、box 引用放平行数组；`cameraPosition` 用共用的 3 元 scratch 向量；计划缓存在 `entry.plan` | `auto` 2 µs / call、`auth` 16–19 µs / call；基准 `render` 2.45 → **1.8 ms**、倒影 4.3 → **3.9–4.1 ms** |
+
+计划缓存的**契约**（写在 `_buildPlan` 上方注释里）：`material.uniforms` 的**键集合**不得原地变；换对象或 bump
+`material.version` 即可，`_planFor` 会重建。每帧改某个键的 `.value` 是热路径，不需任何操作。
+
+**剩余的大头（未解决，如实记录）**：动态几何。`PROBE7v`：每帧 60 次 `VertexBuffer3D_uploadFromVector`、240–250 万
+个顶点、**2.9–3.1 ms**（double→float 拷贝），随后 D3D12 顶点流缓存对这批每帧换 serial 的流「原地改写」（围栏未到时
+新建 committed 上传缓冲）；`CityShadow._drawCasters` 1.0–5.5 ms 随围栏时机大幅波动；traffic 2.5–2.8 ms、crowd
+1.5–1.7 ms；倒影 pass 3.9–4.1 ms。另有一次尝试：给动态流做 2–3 槽的上传缓冲轮转（规避每帧新建），**失败并回退**——
+3 帧在飞时设备在 4–5 s 后 `DEVICE_HUNG (0x887a0006)`，复测 3500+ 次改写全部满足围栏不变量（`fence ≤ done`、
+`pending == 0`），根因未明；已恢复单槽逻辑并把这条记入 `TODO.md` 遗留。
+
+**验收**：`nyc-m36` 重编后 `ASC_FRAME_STATS`（25–40 s，多窗）：p50 = 17.0 ms、p95 = 32 ms、p99 = 36 ms、
+over17ms = **74–94 / 512**（修前 111–130；同一二进制多次运行本身就有 74–130 的波动，不把单次数值当基线）。
+`ocean-m34` 重编后 10/10 自检 PASS、p50 = 17 / p95 = 18 / p99 = 19–22 ms、rss 266–267 MB。
+三臂 seam 对齐（`s3d_bind_index_words` 在 d3d / Metal / WebGL2 都实现）；单测 `node --test --test-name-pattern='stage3d/'` → 30/30；
+钉子：`test/unit/stage3d.ts` 的 `stage3d/perf-hot-paths` 新增索引缓存 5 条 + RT 深度缓存 1 条。
+
 ---
 
 ## 7. AS 侧（asaot3d）要动的清单

@@ -25848,3 +25848,29 @@ nyc 的 `ASC_GPU_DUMP` 整帧与修前一致（街景、倒影、车流、行道
 `verify-web.cjs` PASS；`node --test test/unit/*.ts` → 419 tests / 408 pass / 11 fail（与上阶段同一批环境失败），
 新组 `stage3d/perf-hot-paths` 通过。文档：`docs/zh-cn/native-shader.md`、`docs/en/native-shader.md` 新增 §6.22；
 `docs/{zh-cn,en}/gc.md` 订正反交织临时缓冲的现状。
+
+### 阶段四百九十六：D3D12 热路径第二轮 —— 索引缓存、RT 深度缓存、seam uniform 计划缓存（v0.4.477 → v0.4.478）✅ 已完成
+
+第一轮后 nyc-m36 的 p95 仍 32–33 ms、p99 36–40 ms、over17ms 111–130 / 512。QPC 时钟（`as_now_ms()` 在 MSVC/x86 上是
+`FILETIME/10000`，1 ms 量化）逐层计时后修三处、全在引擎侧：
+
+1. `s3d_set_render_target` 在 (w,h) 变化时重建深度/模板目标（2048² 阴影 RT ↔ 693×411 倒影 RT 每帧来回切）：
+   `CityShadow.render` 的 `setRT` 3.2–4.0 ms/帧 → 按 (w,h) 缓存（`S3D_RT_DEPTH_SLOTS 4`，满则回收当前绑定的那格，
+   `s3d_destroy` 释放全部）→ 0.00 ms。
+2. 每次 draw 的索引数组整段拷贝进池化上传缓冲 + 无条件 max 扫描 → 新 seam `s3d_bind_index_words`（`S3D_IBC_SLOTS 512`，
+   按 IndexBuffer3D 身份 + 索引数 + `IndexBuffer3D.uploadSerial` 缓存，同顶点流缓存规则；max 扫描归 `ASC_S3D_DUMP`）；
+   Metal / WebGL2 也实现该 seam → 0.000 ms/call。
+3. AS 侧 `NativeShaderRenderer` 每次 draw 按名字解析自动/作者 uniform（5 次 indexOf、for..in、每项 4 次反射查找、
+   `cameraPosition` 每次两个分配）→ 每材质绘制计划（`_buildPlan` / `_planFor`，按 `material.uniforms` 引用 +
+   `material.version` 重建；反射形状编成 int kind；共用的 3 元 scratch 向量）→ auto 7–8 → 2 µs、auth 22 → 16–19 µs；
+   基准 `render` 2.45 → 1.8 ms、倒影 4.3 → 3.9–4.1 ms。
+
+**未解决（遗留）**：动态几何每帧重上传（`VertexBuffer3D_uploadFromVector` 60 次 / 240–250 万顶点 / 2.9–3.1 ms，加上
+D3D12 顶点流缓存对每帧换 serial 的流「原地改写」时围栏未到新建 committed 上传缓冲）；`CityShadow._drawCasters`
+1.0–5.5 ms 随围栏时机波动。尝试给动态流做 2–3 槽上传缓冲轮转**失败并回退**：3 帧在飞时 4–5 s 后
+`DEVICE_HUNG (0x887a0006)`，3500+ 次改写全部满足 `fence ≤ done` / `pending == 0`，根因未明——回退到单槽。
+
+**验收（重编重测）**：nyc-m36 multi-window：p50 17.0 / p95 32 / p99 36 ms、over17ms 74–94 / 512（修前 111–130；同二进制
+多次运行本身 74–130 波动）；ocean-m34 重编后自检 10/10 PASS、p50 17 / p95 18 / p99 19–22 ms、rss 266–267 MB；
+`node --test --test-name-pattern='stage3d/'` 30/30；文档：`docs/zh-cn/native-shader.md`、`docs/en/native-shader.md`
+新增 §6.23；钉子：`stage3d/perf-hot-paths` 增索引缓存 5 条 + RT 深度缓存 1 条。

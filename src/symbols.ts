@@ -8885,6 +8885,9 @@ export class SymbolTable {
           ['capacity', ibf({ kind: 'int' })],
           ['data', ibf({ kind: 'vector', elem: { kind: 'uint' } })],
           ['startIndex', ibf({ kind: 'int' })],
+          // Content serial bumped by uploadFromVector / uploadFromByteArray; keys the
+          // backend's index cache (stage3d_d3d.cc s3d_bind_index_words).
+          ['uploadSerial', ibf({ kind: 'int' })],
         ]),
         methods: new Map([
           ['uploadFromVector', ibm({ kind: 'void' }, [

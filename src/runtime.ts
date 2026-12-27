@@ -21140,6 +21140,11 @@ extern int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigne
                                  const uint32_t* words, int stride, int offset, int components,
                                  int bytes4, int startVertex, int numVertices);
 extern int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices);
+// Bind the index buffer straight from the IndexBuffer3D's words, cached per
+// (buffer, content serial) in the backend: an unchanged index buffer is a rebind
+// instead of a full copy per draw (see stage3d_d3d.cc s3d_bind_index_words).
+extern int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
+                                const uint32_t* data, int numIndices);
 extern int s3d_upload_constants(void* ctx, int isFragment, const double* data, int count);
 extern void* s3d_upload_texture(void* ctx, int unit, int width, int height, const uint32_t* argb);
 extern void* s3d_upload_cube_texture(void* ctx, int unit, int size, const uint32_t* const* argb);
@@ -21490,6 +21495,14 @@ static inline int as_s3d_upload_index(void* ctx, const uint32_t* data, int numIn
     return s3d_upload_index(ctx, data, numIndices);
 #else
     (void)ctx; (void)data; (void)numIndices; return 0;
+#endif
+}
+static inline int as_s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
+                                          const uint32_t* data, int numIndices) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_bind_index_words(ctx, key, serial, data, numIndices);
+#else
+    (void)ctx; (void)key; (void)serial; (void)data; (void)numIndices; return 0;
 #endif
 }
 static inline int as_s3d_upload_constants(void* ctx, int isFragment, const double* data, int count) {

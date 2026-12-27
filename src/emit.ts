@@ -29543,8 +29543,13 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('}');
     this.indent--;
     this.line('}');
-    this.line('void IndexBuffer3D_ctor(IndexBuffer3D* o) { Object_ctor((Object*)o); o->numIndices = 0; o->capacity = 0; o->data = NULL; o->startIndex = 0; }');
+    this.line('void IndexBuffer3D_ctor(IndexBuffer3D* o) { Object_ctor((Object*)o); o->numIndices = 0; o->capacity = 0; o->data = NULL; o->startIndex = 0; o->uploadSerial = 0; }');
     this.line('IndexBuffer3D* IndexBuffer3D_new(void) { IndexBuffer3D* o = (IndexBuffer3D*)gc_alloc(GCT_CLASS, sizeof(IndexBuffer3D)); o->vtable = &IndexBuffer3D_vt; IndexBuffer3D_ctor(o); return o; }');
+    // Content serial for the backend's index cache (s3d_bind_index_words): same role as
+    // VertexBuffer3D's as_vb_upload_serial -- a fresh buffer at a recycled address can
+    // never match a stale cached GPU copy, and an index buffer that is never re-uploaded
+    // keeps hitting the cache.
+    this.line('static unsigned as_ib_upload_serial = 0;');
     this.line('void IndexBuffer3D_uploadFromVector(void* _this, as_vector_uint* data, int startIndex, int numIndices) {');
     this.indent++;
     this.line('IndexBuffer3D* o = (IndexBuffer3D*)_this;');
@@ -29565,6 +29570,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('for (int i = 0; i < numIndices; i++) o->data->data[startIndex + i] = data->data[i];');
     this.line('o->startIndex = startIndex;');
     this.line('o->numIndices = numIndices;');
+    this.line('o->uploadSerial = ++as_ib_upload_serial;');
     this.indent--;
     this.line('}');
     this.indent--;
@@ -29598,6 +29604,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('for (int i = 0; i < numIndices; i++) dst[i] = (unsigned int)src[i*2] | ((unsigned int)src[i*2+1] << 8);');
     this.line('o->startIndex = startIndex;');
     this.line('o->numIndices = numIndices;');
+    this.line('o->uploadSerial = ++as_ib_upload_serial;');
     this.indent--;
     this.line('}');
     this.indent--;
@@ -30975,7 +30982,9 @@ void FileStream_writeObject(void* _this, as_value v) {
       this.line('}');
     }
     // Upload the index buffer (Vector.<uint> is uint32).
-    this.line('if (indexBuffer != NULL && indexBuffer->data != NULL) as_s3d_upload_index(o->gpu, indexBuffer->data->data + indexBuffer->startIndex, indexBuffer->numIndices);');
+    // Same reasoning as the stream binds above: hand the backend the buffer identity
+    // and its content serial so an unchanged index buffer is a rebind, not a copy.
+    this.line('if (indexBuffer != NULL && indexBuffer->data != NULL) as_s3d_bind_index_words(o->gpu, (const void*)indexBuffer, indexBuffer->uploadSerial, indexBuffer->data->data + indexBuffer->startIndex, indexBuffer->numIndices);');
     // Upload vertex/fragment constants (double -> float4 arrays).
     this.line('if (o->vc != NULL && o->vc->length > 0) as_s3d_upload_constants(o->gpu, 0, o->vc->data, o->vc->length);');
     this.line('if (o->fc != NULL && o->fc->length > 0) as_s3d_upload_constants(o->gpu, 1, o->fc->data, o->fc->length);');

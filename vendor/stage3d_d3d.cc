@@ -104,6 +104,7 @@ extern "C" {
 #define S3D_MAX_PSOVAR 16
 #define S3D_MAX_RTV 64
 #define S3D_MAX_DSV 16
+#define S3D_RT_DEPTH_SLOTS 4
 // Sampler descriptor blocks: ONE immutable 2*S3D_MAX_TEX-descriptor block per
 // distinct state vector -- descriptors 0..15 are the AGAL arm's shared table
 // (and the native vertex stage), 16..31 are the native fragment stage. 64 x 32
@@ -392,6 +393,25 @@ typedef struct {
   int stream, stride, offset, components, bytes4, sv, nv;
 } S3DVBEntry;
 
+// One cached GPU index buffer (s3d_bind_index_words). s3d_upload_index copied the
+// whole index array into a pooled upload buffer on EVERY draw (10-23 us per draw on
+// nyc-m36, 159 draws a frame) -- the same per-draw re-upload the stream cache above
+// removed for vertices. Keyed by (IndexBuffer3D*, numIndices) with the buffer's
+// content serial: same serial is a rebind, a changed serial rewrites the slot in
+// place (a fresh buffer + defer-release only while the previous batch may read it).
+#define S3D_IBC_SLOTS 512
+typedef struct {
+  ID3D12Resource* res;
+  void* map;
+  UINT cap;
+  uint64_t fence;
+  int pending;
+  int used;
+  const void* key;        // IndexBuffer3D*
+  unsigned serial;
+  int numIndices;
+} S3DIBEntry;
+
 // Deferred release: a resource handed to the GPU is not freed when the CPU
 // replaces it (the generated C re-uploads its vertex buffer on every submit),
 // only once the fence says every submission that could reference it completed.
@@ -461,6 +481,13 @@ typedef struct S3DContext {
   S3DTexture* depth;               // depth/stencil for `target`
   S3DTexture* rtDepth;             // depth/stencil for `renderOverride`
   int rtDepthW, rtDepthH;
+  // Depth/stencil targets cached per (w,h). The nyc scene renders a 2048x2048
+  // shadow map and a half-res planar reflection every frame; recreating the depth
+  // resource + DSV on each size change cost 3.2-4.0 ms per shadow pass (measured),
+  // so a switch now looks the matching entry up instead.
+  S3DTexture* rtDepths[S3D_RT_DEPTH_SLOTS];
+  int rtDepthSize[S3D_RT_DEPTH_SLOTS][2];
+  int nRtDepths;
   S3DTexture* dummy;               // 1x1 stand-in for unbound sampler units
   // --- G-B video zero-copy bridge ---
   S3DVideoBridge vbridge[S3D_MAX_VIDEO];
@@ -510,6 +537,7 @@ typedef struct S3DContext {
   int indexBytes;
   int indexUb;                     // which pooled buffer owns indexBuffer
   S3DVBEntry* vbc;                 // persistent stream cache (s3d_bind_vertex_words)
+  S3DIBEntry* ibc;                 // persistent index cache (s3d_bind_index_words)
   S3DUploadBuf ubuf[S3D_UBUF_MAX];
   int nubuf;                       // entries ever handed out (a freed one keeps its slot)
   ID3D12Resource* vcBuf[S3D_FRAMES_IN_FLIGHT];
@@ -1961,6 +1989,11 @@ void s3d_destroy(void* ctx) {
     free(c->vbc);
     c->vbc = NULL;
   }
+  if (c->ibc != NULL) {
+    for (int i = 0; i < S3D_IBC_SLOTS; i++) if (c->ibc[i].res) c->ibc[i].res->Release();
+    free(c->ibc);
+    c->ibc = NULL;
+  }
   for (int i = 0; i < S3D_FRAMES_IN_FLIGHT; i++) {
     if (c->vcBuf[i]) c->vcBuf[i]->Release();
     if (c->fcBuf[i]) c->fcBuf[i]->Release();
@@ -1972,7 +2005,9 @@ void s3d_destroy(void* ctx) {
   s3d_prog_release(&c->keyless);
   s3d_free_texture(c, c->target);
   s3d_free_texture(c, c->depth);
-  s3d_free_texture(c, c->rtDepth);
+  for (int i = 0; i < c->nRtDepths; i++) s3d_free_texture(c, c->rtDepths[i]);
+  c->nRtDepths = 0;
+  c->rtDepth = NULL;
   s3d_free_texture(c, c->dummy);
   // c->renderOverride and c->textures[i] are BORROWED: their lifetime belongs to
   // the AS texture object (released by s3d_destroy_texture).
@@ -2173,6 +2208,10 @@ static void s3d_stamp_uploads(S3DContext* c, uint64_t v) {
   if (c->vbc != NULL) {
     for (int i = 0; i < S3D_VBC_SLOTS; i++)
       if (c->vbc[i].pending) { c->vbc[i].pending = 0; c->vbc[i].fence = v; }
+  }
+  if (c->ibc != NULL) {
+    for (int i = 0; i < S3D_IBC_SLOTS; i++)
+      if (c->ibc[i].pending) { c->ibc[i].pending = 0; c->ibc[i].fence = v; }
   }
 }
 
@@ -2393,8 +2432,128 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
 
 static unsigned s3d_dbg_max_index = 0;
 static int s3d_dbg_num_indices = 0;
+// Bind the index buffer WITHOUT re-uploading it when nothing changed. The cached GPU
+// copy is keyed like the stream cache above (s3d_bind_vertex_words): buffer identity
+// + content serial. Returns 1 when bound, 0 when rejected (the pool fallback inside
+// still binds; 0 means nothing was bound).
+int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
+                         const uint32_t* data, int numIndices) {
+  if (ctx == NULL || key == NULL || data == NULL || numIndices <= 0) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (s3d_env("ASC_S3D_DUMP")) {
+    unsigned mx = 0;
+    for (int q = 0; q < numIndices; q++) if (data[q] > mx) mx = data[q];
+    s3d_dbg_max_index = mx; s3d_dbg_num_indices = numIndices;
+  }
+  const size_t nbytes = (size_t)numIndices * sizeof(uint32_t);
+  const UINT cap = (UINT)((nbytes + 255u) & ~(size_t)255u);
+  if (c->ibc == NULL) c->ibc = (S3DIBEntry*)calloc(S3D_IBC_SLOTS, sizeof(S3DIBEntry));
+  S3DIBEntry* e = NULL;
+  if (c->ibc != NULL) {
+    unsigned long long h = 1469598103934665603ULL;
+    h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
+    const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_IBC_SLOTS - 1);
+    for (unsigned k = 0; k < 16; k++) {
+      S3DIBEntry* c2 = &c->ibc[(home + k) & (S3D_IBC_SLOTS - 1)];
+      if (!c2->used) { e = c2; break; }
+      if (c2->res != NULL && c2->key == key && c2->numIndices == numIndices) {
+        if (c2->serial == serial) {
+          // Hit: same index words. Rebinding is all a draw needs.
+          if (c->listOpen) c2->pending = 1;
+          c->indexBuffer = c2->res;
+          c->indexUb = -1;
+          c->numIndices = numIndices;
+          c->indexBytes = numIndices * 4;
+          return 1;
+        }
+        // Same buffer, new contents: rewrite this slot in place (see the stream
+        // cache for why a fresh slot per upload leaks).
+        e = c2;
+        break;
+      }
+    }
+    if (e == NULL) {
+      S3DIBEntry* c2 = &c->ibc[home];
+      const uint64_t done0 = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
+      if (!c2->pending && (c2->fence == 0 || c2->fence <= done0)) e = c2;
+    }
+  }
+  const uint64_t done = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
+  const int reuse = e != NULL && e->used && e->res != NULL && e->cap >= cap &&
+                    !e->pending && (e->fence == 0 || e->fence <= done);
+  ID3D12Resource* res = NULL;
+  void* map = NULL;
+  int own = 0;
+  if (reuse) {
+    res = e->res;
+    map = e->map;
+  }
+  if (map == NULL && c->device != NULL) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = cap;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* nr = NULL;
+    void* nm = NULL;
+    D3D12_RANGE rr = { 0, 0 };
+    if (SUCCEEDED(c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                     __uuidof(ID3D12Resource), (void**)&nr)) &&
+        nr != NULL && SUCCEEDED(nr->Map(0, &rr, &nm)) && nm != NULL) {
+      res = nr;
+      map = nm;
+      own = 1;
+    } else if (nr != NULL) {
+      nr->Release();
+    }
+  }
+  const int cached = map != NULL && e != NULL;
+  int ub = -1;
+  if (cached) {
+    if (own) {
+      if (e->used && e->res != NULL && e->res != res) s3d_defer_release(c, (IUnknown*)e->res);
+      e->res = res;
+      e->map = map;
+      e->cap = cap;
+      e->fence = 0;
+    }
+    e->used = 1;
+    e->key = key;
+    e->serial = serial;
+    e->numIndices = numIndices;
+    e->pending = 1;
+  } else {
+    // Pooled per-draw fallback (same bytes, no caching), for an OOM or an
+    // unsupported device -- never a silently dropped draw.
+    S3DUploadBuf* b = s3d_acquire_upload(c, (UINT)nbytes);
+    if (b == NULL) return 0;
+    res = b->res;
+    map = b->map;
+    ub = (int)(b - c->ubuf);
+    b->pending = 1;
+    if (c->listOpen && c->indexBuffer != NULL && c->indexUb >= 0)
+      s3d_mark_batch_ref(c, c->indexUb);
+  }
+  memcpy(map, data, nbytes);
+  c->indexBuffer = res;
+  c->indexUb = ub;
+  c->numIndices = numIndices;
+  c->indexBytes = numIndices * 4;
+  return 1;
+}
+
 int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
-  {
+  // The max-index scan that used to run here on every upload fed only the
+  // ASC_S3D_DUMP print in s3d_draw: it walked the whole array (60k entries on the
+  // big city chunks) inside every draw's submit. Computed only when that debug
+  // dump is on.
+  if (s3d_env("ASC_S3D_DUMP")) {
     unsigned mx = 0;
     for (int q = 0; q < numIndices; q++) if (data[q] > mx) mx = data[q];
     s3d_dbg_max_index = mx; s3d_dbg_num_indices = numIndices;
@@ -4617,11 +4776,41 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
     }
     if (enableDepthAndStencil &&
         (c->rtDepth == NULL || c->rtDepthW != t->width || c->rtDepthH != t->height)) {
-      S3DTexture* old = c->rtDepth;
-      c->rtDepth = s3d_make_texture(c, t->width, t->height, 1, 1, 0, 1);
-      c->rtDepthW = t->width;
-      c->rtDepthH = t->height;
-      if (c->rtDepth != NULL && old != NULL) s3d_free_texture(c, old);
+      // Look the size up in the per-(w,h) cache first: switching between two RT
+      // sizes used to free and recreate the depth texture on every pass.
+      S3DTexture* pick = NULL;
+      for (int i = 0; i < c->nRtDepths; i++) {
+        if (c->rtDepthSize[i][0] == t->width && c->rtDepthSize[i][1] == t->height) {
+          pick = c->rtDepths[i];
+          break;
+        }
+      }
+      if (pick == NULL) {
+        if (c->nRtDepths < S3D_RT_DEPTH_SLOTS) {
+          pick = s3d_make_texture(c, t->width, t->height, 1, 1, 0, 1);
+          if (pick != NULL) {
+            c->rtDepths[c->nRtDepths] = pick;
+            c->rtDepthSize[c->nRtDepths][0] = t->width;
+            c->rtDepthSize[c->nRtDepths][1] = t->height;
+            c->nRtDepths++;
+          }
+        } else if (c->rtDepth != NULL) {
+          // Cache full: recycle the slot of the depth target bound right now.
+          for (int i = 0; i < c->nRtDepths; i++) {
+            if (c->rtDepths[i] == c->rtDepth) {
+              c->rtDepths[i] = s3d_make_texture(c, t->width, t->height, 1, 1, 0, 1);
+              c->rtDepthSize[i][0] = t->width;
+              c->rtDepthSize[i][1] = t->height;
+              s3d_free_texture(c, c->rtDepth);
+              pick = c->rtDepths[i];
+              break;
+            }
+          }
+        }
+      }
+      c->rtDepth = pick;
+      c->rtDepthW = (pick != NULL) ? t->width : 0;
+      c->rtDepthH = (pick != NULL) ? t->height : 0;
     }
   }
   // No batch retirement here: the open command list records the switch at the next
