@@ -29782,6 +29782,8 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('Object_ctor((Object*)o);');
     this.line('o->vertexSource = NULL; o->fragmentSource = NULL;');
     this.line('o->translatedVertex = NULL; o->translatedFragment = NULL;');
+    this.line('o->translatedCompute = NULL; o->isCompute = false;');
+    this.line('o->localSizeX = 1; o->localSizeY = 1; o->localSizeZ = 1;');
     this.line('o->infoLog = NULL; o->ok = false; o->colorAttachments = 1; o->disposed = false;');
     this.line('o->bindingNames = as_array_new(); gc_write_barrier((void*)o->bindingNames);');
     this.line('o->bindingKinds = as_array_new(); gc_write_barrier((void*)o->bindingKinds);');
@@ -29856,7 +29858,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent--;
     this.line('}');
     this.line('char* Context3DNative_getInfoLog(void* _this, NativeProgram3D* p) { (void)_this; return p != NULL ? as_shader_or_empty(p->infoLog) : (char*)""; }');
-    this.line('char* Context3DNative_getTranslatedSource(void* _this, NativeProgram3D* p, bool vertex) { (void)_this; if (p == NULL) return (char*)""; return vertex ? as_shader_or_empty(p->translatedVertex) : as_shader_or_empty(p->translatedFragment); }');
+    this.line('char* Context3DNative_getTranslatedSource(void* _this, NativeProgram3D* p, bool vertex) { (void)_this; if (p == NULL) return (char*)""; if (p->isCompute) return as_shader_or_empty(p->translatedCompute); return vertex ? as_shader_or_empty(p->translatedVertex) : as_shader_or_empty(p->translatedFragment); }');
     // Every consumer of a failed program reports instead of drawing nothing. AIR has no
     // counterpart so there is no code to copy; id 0 with a named message is this
     // codebase's convention for engine-level errors (see the AMF3 throws above).
@@ -29903,10 +29905,43 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('as_s3d_native_layout(self->context->gpu, names, kinds, stages, slots, baseTypes, comps, sizes, n);');
     this.indent--;
     this.line('}');
+    // Compute programs have no useProgram: every compute entry point (bindStorageTexture,
+    // setUniform, dispatch) calls this first, so the backend's live compute program is
+    // always the one the operation belongs to. s3d_compute_use clears the previous
+    // program's storage bindings and staged `$Globals` only on a real program CHANGE,
+    // and this call happens BEFORE the binding is recorded -- so a switch never wipes
+    // a binding made for the new program.
+    this.line('static void as_shader_ensure_compute(Context3DNative* self, NativeProgram3D* p, const char* what) {');
+    this.indent++;
+    this.line('if (self == NULL || self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
+    this.line('if (p == NULL || !p->isCompute) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.%s: the program is a vertex/fragment program, not a compute program", what != NULL ? what : "(compute)");');
+    this.line('as_throw(ArgumentError_new(msg, 2004));');
+    this.indent--;
+    this.line('}');
+    this.line('as_shader_require_ok(p, what);');
+    this.line('char err[512]; err[0] = 0;');
+    this.line('if (!as_s3d_compute_use(self->context->gpu, p->translatedCompute, err, (int)sizeof(err))) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.%s: the backend rejected the compute program: %s", what != NULL ? what : "(compute)", err[0] != 0 ? err : "(no message)");');
+    this.line('p->ok = false; p->infoLog = as_str_dup(msg); gc_write_barrier((void*)p->infoLog);');
+    this.line('as_throw(Error_new(msg, 0));');
+    this.indent--;
+    this.line('}');
+    this.line('as_shader_apply_layout(self, p);');
+    this.indent--;
+    this.line('}');
     this.line('void Context3DNative_useProgram(void* _this, NativeProgram3D* p) {');
     this.indent++;
     this.line('as_shader_require_ok(p, "useProgram");');
     this.line('Context3DNative* self = (Context3DNative*)_this;');
+    // A compute program has no "current program" state: dispatch binds it itself,
+    // and silently accepting it here would leave the graphics pipeline pointing at
+    // a program with no vertex/fragment stages.
+    this.line('if (p->isCompute) as_throw(ArgumentError_new((char*)"Context3DNative.useProgram: a compute program is bound by dispatch(program, ...), not useProgram", 2004));');
     this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
     this.line('char err[512]; err[0] = 0;');
     this.line('if (!as_s3d_native_use(self->context->gpu, p->translatedVertex, p->translatedFragment, p->colorAttachments, err, (int)sizeof(err))) {');
@@ -29974,7 +30009,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('as_shader_require_ok(p, "setUniform");');
     this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
     this.line('int found = 0;');
-    this.line('for (int stage = 0; stage < 2; stage++) {');
+    this.line('for (int stage = 0; stage < 3; stage++) {');
     this.indent++;
     this.line('int slot = -1, usize = 0, ucomps = 0;');
     this.line('if (!as_shader_find_uniform(p, name, stage, &slot, &usize, &ucomps)) continue;');
@@ -29990,6 +30025,22 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent--;
     this.line('}');
     this.line('char err[256]; err[0] = 0;');
+    this.line('if (stage == 2) {');
+    this.indent++;
+    // Stage 2 is the compute stage (M43): its uniforms live in the compute root
+    // signature's own cbuffer, not the graphics per-stage ones. The backend needs
+    // the program live before its `$Globals` offsets resolve (ensure is idempotent).
+    this.line('as_shader_ensure_compute(self, p, "setUniform");');
+    this.line('if (!as_s3d_compute_uniform(self->context->gpu, slot, f, nf, err, (int)sizeof(err))) {');
+    this.indent++;
+    this.line('char msg2[512];');
+    this.line('snprintf(msg2, sizeof(msg2), "Context3DNative.setUniform: the backend refused compute uniform \'%s\' (slot %d): %s", name != NULL ? name : "null", slot, err[0] != 0 ? err : "(no message)");');
+    this.line('as_throw(Error_new(msg2, 0));');
+    this.indent--;
+    this.line('}');
+    this.line('continue;');
+    this.indent--;
+    this.line('}');
     this.line('if (!as_s3d_native_uniform(self->context->gpu, stage, slot, f, nf, err, (int)sizeof(err))) {');
     this.indent++;
     this.line('char msg[512];');
@@ -30136,6 +30187,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent++;
     this.line('Context3DNative* self = (Context3DNative*)_this;');
     this.line('as_shader_require_ok(p, "bindTexture");');
+    this.line('if (p->isCompute) as_throw(ArgumentError_new((char*)"Context3DNative.bindTexture: a compute program has no samplers -- bind storage images with bindStorageTexture", 2004));');
     this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
     this.line('void* gpu = (tex != NULL && tex->vtable == (void*)&Texture_vt) ? ((Texture*)tex)->gpu : NULL;');
     this.line('int found = 0;');
@@ -30152,6 +30204,122 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('char msg[512];');
     this.line('snprintf(msg, sizeof(msg), "Context3DNative.bindTexture: no sampler named \'%s\'", name != NULL ? name : "null");');
     this.line('as_throw(ArgumentError_new(msg, 2008));');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
+    // ---- compute stage (M43, docs/gpu-compute-design.md) ---------------------
+    // The same three-link chain as the graphics half: a NativeProgram3D whose `ok`
+    // and `infoLog` carry the cross-compiler's verdict, the reflection pushed into
+    // the SAME parallel arrays (with stage = 2), and every backend refusal turned
+    // into an exception that carries the backend's own text.
+    this.line('bool Context3DNative_isComputeSupported_static(void) { return as_s3d_compute_available(NULL) != 0; }');
+    this.line('NativeProgram3D* Context3DNative_uploadComputeProgram(void* _this, char* source) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('NativeProgram3D* p = NativeProgram3D_new();');
+    this.line('p->isCompute = true;');
+    this.line('p->vertexSource = source; gc_write_barrier((void*)source);');
+    this.line('asc_shader_compute_program sp;');
+    this.line('memset(&sp, 0, sizeof(sp));');
+    this.line('int ok = as_shader_translate_compute_program(self->context != NULL ? self->context->gpu : NULL, source, &sp);');
+    this.line('p->ok = ok != 0;');
+    this.line('if (!ok) {');
+    this.indent++;
+    this.line('p->infoLog = as_str_dup(sp.error[0] != 0 ? sp.error : "native shader: compute translation failed"); gc_write_barrier((void*)p->infoLog);');
+    this.line('asc_shader_compute_free(&sp);');
+    this.line('return p;');
+    this.indent--;
+    this.line('}');
+    this.line('p->translatedCompute = as_str_dup(sp.compute_source != NULL ? sp.compute_source : source); gc_write_barrier((void*)p->translatedCompute);');
+    this.line('p->localSizeX = sp.local_size[0]; p->localSizeY = sp.local_size[1]; p->localSizeZ = sp.local_size[2];');
+    this.line('p->infoLog = as_str_dup(""); gc_write_barrier((void*)p->infoLog);');
+    this.line('for (int i = 0; i < sp.binding_count; i++) {');
+    this.indent++;
+    this.line('as_array_push(p->bindingNames, as_v_str(as_str_dup(sp.bindings[i].name != NULL ? sp.bindings[i].name : "")));');
+    this.line('as_array_push(p->bindingKinds, as_v_num((double)sp.bindings[i].kind));');
+    this.line('as_array_push(p->bindingSlots, as_v_num((double)sp.bindings[i].binding));');
+    this.line('as_array_push(p->bindingStages, as_v_num((double)sp.bindings[i].stage));');
+    this.line('as_array_push(p->bindingComponents, as_v_num((double)sp.bindings[i].components));');
+    this.line('as_array_push(p->bindingBaseTypes, as_v_num((double)sp.bindings[i].base_type));');
+    this.line('as_array_push(p->bindingSizes, as_v_num((double)sp.bindings[i].size));');
+    this.indent--;
+    this.line('}');
+    this.line('asc_shader_compute_free(&sp);');
+    this.line('(void)self;');
+    this.line('return p;');
+    this.indent--;
+    this.line('}');
+    // A storage IMAGE (image2D) bound by reflected name. Only a texture the
+    // native channel created (a Texture with a GPU handle) can be a UAV; a null or
+    // foreign object is an ArgumentError, never an unbound descriptor.
+    this.line('void Context3DNative_bindStorageTexture(void* _this, NativeProgram3D* p, char* name, TextureBase* tex) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('as_shader_ensure_compute(self, p, "bindStorageTexture");');
+    this.line('int slot = NativeProgram3D_findSlot(p, name, ASC_SHADER_KIND_STORAGE_IMAGE, -1);');
+    this.line('if (slot < 0) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.bindStorageTexture: no storage image named \'%s\'", name != NULL ? name : "null");');
+    this.line('as_throw(ArgumentError_new(msg, 2008));');
+    this.indent--;
+    this.line('}');
+    this.line('if (tex == NULL || tex->vtable != (void*)&Texture_vt || ((Texture*)tex)->gpu == NULL) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.bindStorageTexture: \'%s\' needs a Texture created by Context3DNative.createTexture (renderable: true)", name != NULL ? name : "null");');
+    this.line('as_throw(ArgumentError_new(msg, 2004));');
+    this.indent--;
+    this.line('}');
+    this.line('as_s3d_compute_bind_storage_texture(self->context->gpu, slot, ((Texture*)tex)->gpu);');
+    this.indent--;
+    this.line('}');
+    // A read-only storage BUFFER: the payload is uploaded as the SRV's bytes at the
+    // reflected slot and copied by the backend, so the caller may reuse the array.
+    this.line('void Context3DNative_bindStorageBuffer(void* _this, NativeProgram3D* p, char* name, ByteArray* data) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('as_shader_ensure_compute(self, p, "bindStorageBuffer");');
+    this.line('int slot = NativeProgram3D_findSlot(p, name, ASC_SHADER_KIND_STORAGE_BUFFER, -1);');
+    this.line('if (slot < 0) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.bindStorageBuffer: no storage buffer named \'%s\'", name != NULL ? name : "null");');
+    this.line('as_throw(ArgumentError_new(msg, 2008));');
+    this.indent--;
+    this.line('}');
+    this.line('if (data == NULL || data->data == NULL || data->length <= 0) as_throw(ArgumentError_new((char*)"Context3DNative.bindStorageBuffer: data is null or empty", 2004));');
+    this.line('char err[256]; err[0] = 0;');
+    this.line('if (!as_s3d_compute_bind_storage_buffer(self->context->gpu, slot, data->data, data->length, err, (int)sizeof(err))) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.bindStorageBuffer(\'%s\'): %s", name != NULL ? name : "null", err[0] != 0 ? err : "the backend refused the upload");');
+    this.line('as_throw(Error_new(msg, 0));');
+    this.indent--;
+    this.line('}');
+    this.indent--;
+    this.line('}');
+    // Dispatch: bind the program, hand the reflected layout to the backend, then
+    // dispatch gx x gy x gz workgroups of the program's declared local size. The
+    // workgroup size comes back from reflection (layout(local_size_x/y/z)), never
+    // from a caller argument -- a dispatch that disagrees with the shader's own
+    // local_size is a wrong result with no error, so it is not expressible here.
+    this.line('void Context3DNative_dispatch(void* _this, NativeProgram3D* p, int gx, int gy, int gz) {');
+    this.indent++;
+    this.line('Context3DNative* self = (Context3DNative*)_this;');
+    this.line('as_shader_ensure_compute(self, p, "dispatch");');
+    this.line('if (gx < 0 || gy < 0 || gz < 0) as_throw(ArgumentError_new((char*)"Context3DNative.dispatch: group counts must be >= 0", 2004));');
+    this.line('if (gx > 0 && gy > 0 && gz > 0) {');
+    this.indent++;
+    this.line('char derr[512]; derr[0] = 0;');
+    this.line('if (!as_s3d_compute_dispatch(self->context->gpu, gx, gy, gz, p->localSizeX, p->localSizeY, p->localSizeZ, derr, (int)sizeof(derr))) {');
+    this.indent++;
+    this.line('char msg[512];');
+    this.line('snprintf(msg, sizeof(msg), "Context3DNative.dispatch: %s", derr[0] != 0 ? derr : "the backend refused the dispatch");');
+    this.line('as_throw(Error_new(msg, 0));');
+    this.indent--;
+    this.line('}');
     this.indent--;
     this.line('}');
     this.indent--;
@@ -30181,6 +30349,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent++;
     this.line('Context3DNative* self = (Context3DNative*)_this;');
     this.line('as_shader_require_ok(p, "drawTriangles");');
+    this.line('if (p->isCompute) as_throw(ArgumentError_new((char*)"Context3DNative.drawTriangles: a compute program cannot be drawn -- call dispatch(program, ...)", 2004));');
     this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
     this.line('if (numTriangles < 0) {');
     this.indent++;
@@ -30227,6 +30396,7 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.indent++;
     this.line('Context3DNative* self = (Context3DNative*)_this;');
     this.line('as_shader_require_ok(p, "drawTrianglesInstanced");');
+    this.line('if (p->isCompute) as_throw(ArgumentError_new((char*)"Context3DNative.drawTrianglesInstanced: a compute program cannot be drawn -- call dispatch(program, ...)", 2004));');
     this.line('if (self->context == NULL) as_throw(Error_new((char*)"Context3DNative: not bound to a Context3D", 0));');
     this.line('if (numTriangles < 0) {');
     this.indent++;

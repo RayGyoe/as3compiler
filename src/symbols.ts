@@ -8708,6 +8708,10 @@ export class SymbolTable {
         // map would be emitted as an instance method and called with a bogus `this`.
         staticMethods: new Map([
           ['isAvailable', stm({ kind: 'bool' }, [])],
+          // Compute capability query (M43). true on D3D12 / Metal, false on WebGL2
+          // (the spec has no compute shaders) -- asked before uploadComputeProgram so
+          // a caller can choose its own fallback instead of catching.
+          ['isComputeSupported', stm({ kind: 'bool' }, [])],
           // The ONLY way to obtain one. A built-in stays non-constructible through a
           // Class value on purpose (`new (cls)(ctx)` is a loud #1063 -- see the
           // registry loop in emit.ts), so the honest entry point is a named factory:
@@ -8717,6 +8721,21 @@ export class SymbolTable {
         ]),
         methods: new Map([
           ['uploadProgram', im({ kind: 'object', className: 'NativeProgram3D' }, [p('vertexSource', 'String'), p('fragmentSource', 'String')])],
+          // Compute stage (M43): ONE GLSL ES 3.00 compute source -> a NativeProgram3D
+          // whose reflection carries stage 2 entries (uniforms / storage images /
+          // storage buffers) and whose localSize* fields are the declared workgroup.
+          ['uploadComputeProgram', im({ kind: 'object', className: 'NativeProgram3D' }, [p('source', 'String')])],
+          // Bind a storage image (image2D) by reflected name. The texture must be a
+          // Context3DNative one created with `renderable: true` (the carrier of the
+          // UAV / MTLTextureUsageShaderWrite bit).
+          ['bindStorageTexture', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('texture', 'TextureBase')])],
+          // Bind a read-only storage buffer (layout(std430) readonly buffer) by name.
+          // The payload is the buffer's bytes; it is copied, so the caller may reuse it.
+          ['bindStorageBuffer', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('name', 'String'), p('data', 'ByteArray')])],
+          // Dispatch the program's declared workgroup gx x gy x gz times. Implies
+          // use: compute has no "current program", so the caller never calls
+          // useProgram for a compute program (and doing so is an ArgumentError).
+          ['dispatch', im({ kind: 'void' }, [p('program', 'NativeProgram3D'), p('groupsX', 'int'), p('groupsY', 'int'), p('groupsZ', 'int', { kind: 'Num', value: 1, isInt: true })])],
           ['getInfoLog', im({ kind: 'string' }, [p('program', 'NativeProgram3D')])],
           ['getTranslatedSource', im({ kind: 'string' }, [p('program', 'NativeProgram3D'), p('vertex', 'Boolean', { kind: 'Bool', value: false })])],
           ['useProgram', im({ kind: 'void' }, [p('program', 'NativeProgram3D')])],
@@ -8795,6 +8814,14 @@ export class SymbolTable {
           ['fragmentSource', { type: { kind: 'string' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['translatedVertex', { type: { kind: 'string' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['translatedFragment', { type: { kind: 'string' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
+          // Compute program (M43): the translated compute source and the declared
+          // workgroup size (layout(local_size_x/y/z)); 0 when the program is a
+          // vertex/fragment pair.
+          ['translatedCompute', { type: { kind: 'string' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
+          ['isCompute', { type: { kind: 'bool' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
+          ['localSizeX', { type: { kind: 'int' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
+          ['localSizeY', { type: { kind: 'int' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
+          ['localSizeZ', { type: { kind: 'int' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['infoLog', { type: { kind: 'string' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['ok', { type: { kind: 'bool' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['colorAttachments', { type: { kind: 'int' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],

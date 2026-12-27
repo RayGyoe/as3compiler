@@ -989,6 +989,72 @@ mip blit 那对 shader 每上下文只编一次且由上下文持有，调用处
 
 ---
 
+### 6.25 GPU compute 通道（M43 / 阶段四百九十九，v0.4.480 → v0.4.481）
+
+设计文档在 `asaot3d/docs/gpu-compute-design.md`（§49 落库），落地要点记在 `asaot3d/three-api-design.md` §50。
+这里只记**编译器侧与三臂**，以及本轮踩到的三条硬规则。
+
+#### 6.25.1 交叉编译（M1，`vendor/shader_compiler.{h,cc}`）
+
+- kind 新增 `ASC_SHADER_KIND_STORAGE_IMAGE 5` / `ASC_SHADER_KIND_STORAGE_BUFFER 6`；
+  新结构 `asc_shader_compute_program { compute_source, bindings, binding_count, local_size[3], error }`；
+  新入口 `asc_shader_translate_compute(cs, target, out)` / `asc_shader_compute_free(p)`。
+- 单个 `TShader`（`EShLangCompute`）→ glslang → SPIRV-Cross HLSL `cs_5_1` / MSL `kernel`；反射的
+  `stage` 是 **2**；入口名由 `main` 改为 `compute_main`；`local_size[3]` 从 SPIR-V `OpExecutionMode LocalSize` 读出。
+- **每个 storage image 一律进 UAV**（`SPVC_COMPILER_OPTION_HLSL_NONWRITABLE_UAV_TEXTURE_AS_SRV` 保持 FALSE）：
+  `readonly image2D` 在 HLSL 侧也是 `RWTexture2D`，否则类型与 SPIR-V 绑定对不上。
+- HLSL compute 的寄存器按 `SpvDecorationBinding` 逐资源重钉（`register(u0, space0)` / `register(t0, space0)`）；
+  compute 里的 `sampler2D` 直接拒（`texture sampling is not supported in a compute shader`，带绑定名）。
+- 独立 C 测试 `temp/shc-compute/{main.c,run.cjs}` → **24/24 PASS**（HLSL/MSL 文本、`numthreads`、寄存器表、
+  `compute_main`、`local_size`、错误路径）。
+
+#### 6.25.2 AS3 面 + C 缝（M2，`src/{runtime,symbols,emit}.ts`）
+
+- `Context3DNative`（`--features native-shader` 之内，**不进 `Context3D``）：静态 `isComputeSupported()`、
+  `uploadComputeProgram(source):NativeProgram3D`、`bindStorageTexture(program, name, texture)`、
+  `bindStorageBuffer(program, name, data:ByteArray)`、`dispatch(program, gx, gy, gz = 1)`；
+  `NativeProgram3D` 新增 `translatedCompute / isCompute / localSizeX|Y|Z`；uniform 沿用反射名（stage = 2）。
+- C 缝六个符号：`s3d_compute_available / use / uniform / bind_storage_texture / bind_storage_buffer / dispatch`；
+  `runtime.ts` 的 `as_s3d_compute_*` 包一层（`ASC_RENDER_STAGE3D` 关闭时保持可链接的空壳）。
+- `as_shader_ensure_compute` 是「让这个 compute 程序成为 live」的唯一入口，`bindStorageTexture` /
+  `bindStorageBuffer` / `dispatch` / `setUniform(stage 2)` 都先调它；`s3d_compute_use` 只在**程序真的换了**时清
+  上一程序的绑定，且先 use 后记绑定。
+- compute 程序不是图形程序：`useProgram` 抛 `ArgumentError 2004`（`a compute program is bound by dispatch(program, ...), not useProgram`）、
+  `drawTriangles` / `drawTrianglesInstanced` 抛 `2004: a compute program cannot be drawn`、`bindTexture` 抛
+  `a compute program has no samplers`；未知的 storage 名 `2008`，负组数 `2004`，dispatch 时未绑的槽报出槽号与名字。
+- **GLSL ES 3.00 的三条硬规则（R137 / R138，实测）**：
+  1. compute 源开头必须同时写 `precision highp float;` 与 `precision highp image2D;`（glslang：
+     `'sampler/image' : type requires declaration of default precision qualifier`）；
+  2. `layout(rgba32f)` 的 image 必须带 `readonly` 或 `writeonly`
+     （`'rgba32f' : format requires readonly or writeonly memory qualifier`）；
+  3. **读写 image 只能 `r32f` / `r32i` / `r32ui`**（ESSL 3.00 §4.10）；两者都不写也会被 glslang 拒
+     （`image variables not declared 'writeonly' and without a format layout qualifier : not supported with this profile: es`）。
+- 默认构建不发射任何 compute 体（它们都在 `#if ASC_HAS_NATIVE_SHADER` 之内）；WebGL2 目标在 translate 时直接报
+  `WebGL2 has no compute stage`，不会链接只存在于原生侧的 `asc_shader_translate_compute`。
+
+#### 6.25.3 三臂（M3 / M4，`vendor/stage3d_*.{cc,mm}`）
+
+| 臂 | 状态 | 要点 |
+|---|---|---|
+| D3D12 | **真机验收通过** | `cs_5_1`（shim 的 `register(u0, space0)` 要求寄存器空间，5.0 报 X3721）；专属 compute 根签名（CBV b0 + UAV 表 u0..u3 + SRV 表 t0..t3）；PSO LRU 16 格（key + 内容哈希）；dispatch 记在自己的批里，绑定的 storage image 前后做 `UNORDERED_ACCESS` ↔ `PIXEL_SHADER_RESOURCE` 转换，`$Globals` 复用片元 CB 环；**描述符表的每个槽都必须有有效视图**（未用的 UAV 槽填 1×1 `rgba32f` `uavDummy`，未用的 buffer 槽填常零 256 B，NULL 视图会把设备移除，R135）；`c->nr` 是图形/compute 共用的反射指针 → 每次 `s3d_compute_use` 都恢复它，`s3d_compute_uniform` 由 `computeLive` 取反射（R136） |
+| Metal | 源码对齐，**未实跑** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`；非深度纹理 usage 加 `MTLTextureUsageShaderWrite`；同一 command buffer 里开 `computeCommandEncoder`，32 槽 `setBytes:/setBuffer:/setTexture:` 后 `dispatchThreadgroups:threadsPerThreadgroup:` |
+| WebGL2 | 明确不支持（未实跑） | 六个符号齐备；`s3d_compute_available` 恒 0；其余返回 0 并写 `WebGL2 has no compute stage`；不做 transform-feedback 假实现 |
+
+**未验证**：Metal 臂（本机无 macOS 工具链）与 WebGL2 臂（本机无 emsdk）都只做了源码对齐，不宣称通过。
+
+#### 6.25.4 验收与钉子
+
+- `asaot3d/apps/compute-m43/`（D3D12 真机）**A0–E8 全 PASS**：能力查询 / upload（`localSize 4x4x1`）/
+  `imageStore` 读回 / `r32f` 读写链（含同一次 dispatch 内写后读）/ 只读 storage buffer /
+  graphics↔compute 双向交接 / 8 条报错路径（含 `rgba32f` 读写被拒）。
+- `asaot3d/apps/ocean-m34`（M5）：整条 16 级 FFT 蝶形链可切 compute（**按 C，opt-in，默认 render pass**），
+  与 render pass 链的 A/B 逐 texel 相同（`max = 0.00e+0`），自检 **11/11 PASS**。
+- 单测：`test/unit/native-shader.ts` 新组 `native-shader/compute`（shim kind / compute 入口 / `local_size[3]`、
+  AS3 面与六个 C 缝符号、门控、三条「compute 不是图形程序」拒绝、三臂符号齐全、`cs_5_1`、`uavDummy`、WebGL2 拒绝文案）
+  → `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**。
+
+---
+
 ## 7. AS 侧（asaot3d）要动的清单
 
 AS 侧是「引擎」，把编译器暴露的管道接成 three.js 风格的作者 API。本节先回答文档此前**没说清**的一件事：

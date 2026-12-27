@@ -987,6 +987,80 @@ compile per distinct text).
 
 ---
 
+### 6.25 GPU compute channel (M43 / stage 499, v0.4.480 -> v0.4.481)
+
+The design lives in `asaot3d/docs/gpu-compute-design.md` (landed in §49); what shipped is recorded in
+`asaot3d/three-api-design.md` §50. This section covers the **compiler side and the three arms**, plus the three hard
+rules this round measured.
+
+#### 6.25.1 Cross-compile (M1, `vendor/shader_compiler.{h,cc}`)
+
+- New kinds `ASC_SHADER_KIND_STORAGE_IMAGE 5` / `ASC_SHADER_KIND_STORAGE_BUFFER 6`; new struct
+  `asc_shader_compute_program { compute_source, bindings, binding_count, local_size[3], error }`; new entry points
+  `asc_shader_translate_compute(cs, target, out)` / `asc_shader_compute_free(p)`.
+- One `TShader` (`EShLangCompute`) -> glslang -> SPIRV-Cross HLSL `cs_5_1` / MSL `kernel`; the reflection's
+  `stage` is **2**; the entry is renamed `main` -> `compute_main`; `local_size[3]` comes from the SPIR-V
+  `OpExecutionMode LocalSize`.
+- **Every storage image becomes a UAV** (`SPVC_COMPILER_OPTION_HLSL_NONWRITABLE_UAV_TEXTURE_AS_SRV` stays FALSE):
+  a `readonly image2D` is a `RWTexture2D` in HLSL too, or the binding type disagrees with the SPIR-V decoration.
+- HLSL compute registers are re-pinned per resource from `SpvDecorationBinding` (`register(u0, space0)` /
+  `register(t0, space0)`); a `sampler2D` in compute is refused at translate time
+  (`texture sampling is not supported in a compute shader`, with the binding's name).
+- Standalone C test `temp/shc-compute/{main.c,run.cjs}` -> **24/24 PASS** (HLSL/MSL text, `numthreads`,
+  the register table, `compute_main`, `local_size`, error paths).
+
+#### 6.25.2 AS3 surface + C seam (M2, `src/{runtime,symbols,emit}.ts`)
+
+- `Context3DNative` (inside `--features native-shader`, **not** on `Context3D`): static `isComputeSupported()`,
+  `uploadComputeProgram(source):NativeProgram3D`, `bindStorageTexture(program, name, texture)`,
+  `bindStorageBuffer(program, name, data:ByteArray)`, `dispatch(program, gx, gy, gz = 1)`; `NativeProgram3D` gains
+  `translatedCompute / isCompute / localSizeX|Y|Z`; uniforms keep the reflected-name path (stage = 2).
+- Six seam symbols: `s3d_compute_available / use / uniform / bind_storage_texture / bind_storage_buffer / dispatch`,
+  with `as_s3d_compute_*` wrappers in `runtime.ts` (linkable no-ops when `ASC_RENDER_STAGE3D` is off).
+- `as_shader_ensure_compute` is the one place that makes a compute program live: `bindStorageTexture`,
+  `bindStorageBuffer`, `dispatch` and `setUniform(stage 2)` all call it first. `s3d_compute_use` clears the
+  previous program's bindings only on a real program CHANGE, and the use happens before the binding is recorded.
+- A compute program is never a graphics program: `useProgram` throws `ArgumentError 2004`
+  (`a compute program is bound by dispatch(program, ...), not useProgram`), `drawTriangles` / `drawTrianglesInstanced`
+  throw `2004: a compute program cannot be drawn`, `bindTexture` throws `a compute program has no samplers`;
+  an unknown storage name is `2008`, a negative group count is `2004`, and an unbound slot names the u/t slot and the
+  variable.
+- **Three GLSL ES 3.00 rules (R137 / R138, measured)**: (1) a compute source must declare `precision highp float;` AND
+  `precision highp image2D;` (glslang: `'sampler/image' : type requires declaration of default precision qualifier`);
+  (2) a `layout(rgba32f)` image must be `readonly` or `writeonly`
+  (`'rgba32f' : format requires readonly or writeonly memory qualifier`); (3) a **read-write image is only legal as
+  `r32f` / `r32i` / `r32ui`** (ESSL 3.00 §4.10) -- omitting both qualifier and format is refused too
+  (`image variables not declared 'writeonly' and without a format layout qualifier : not supported with this profile: es`).
+- A default build emits no compute body at all (all of it sits inside `#if ASC_HAS_NATIVE_SHADER`); the WebGL2 target
+  refuses at translate time with `WebGL2 has no compute stage` and never links the native-only
+  `asc_shader_translate_compute`.
+
+#### 6.25.3 The three arms (M3 / M4, `vendor/stage3d_*.{cc,mm}`)
+
+| Arm | Status | Notes |
+|---|---|---|
+| D3D12 | **verified on hardware** | `cs_5_1` (the shim emits `register(u0, space0)`; fxc rejects `space` for 5.0 with X3721); dedicated compute root signature (CBV b0 + UAV table u0..u3 + SRV table t0..t3); 16-entry PSO LRU (key + content hash); a dispatch is recorded in its own batch, bound storage images transition `UNORDERED_ACCESS` <-> `PIXEL_SHADER_RESOURCE`, `$Globals` reuses the fragment CB ring; **every descriptor-table slot must carry a valid view** (unused UAV slots get a 1x1 `rgba32f` `uavDummy`, unused buffer slots the always-zero 256 B buffer -- a NULL view removes the device, R135); `c->nr` is shared with the graphics path, so `s3d_compute_use` restores it on every use and `s3d_compute_uniform` resolves the reflection from `computeLive` (R136) |
+| Metal | source-aligned, **not run** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`; non-depth texture usage gains `MTLTextureUsageShaderWrite`; a `computeCommandEncoder` in the same command buffer, 32 slots via `setBytes:/setBuffer:/setTexture:`, then `dispatchThreadgroups:threadsPerThreadgroup:` |
+| WebGL2 | explicit refusal (not run) | all six symbols present; `s3d_compute_available` is always 0; the rest return 0 and write `WebGL2 has no compute stage`; no transform-feedback fake |
+
+**Not verified**: the Metal arm (no macOS toolchain on this host) and the WebGL2 arm (no emsdk) are source-aligned only
+and are not claimed to pass.
+
+#### 6.25.4 Verification and pins
+
+- `asaot3d/apps/compute-m43/` (D3D12, real hardware) **A0-E8 all PASS**: capability / upload (`localSize 4x4x1`) /
+  `imageStore` read-back / an `r32f` read-write chain (including write-then-read inside one dispatch) / a read-only
+  storage buffer / graphics<->compute handoff both ways / 8 refusal paths (including the `rgba32f` read-write upload).
+- `asaot3d/apps/ocean-m34` (M5): the whole 16-stage FFT butterfly chain can run on compute (**C key, opt-in, default
+  stays the render pass**); the A/B against the render-pass chain is texel-identical (`max = 0.00e+0`); self-test
+  **11/11 PASS**.
+- Units: new group `native-shader/compute` in `test/unit/native-shader.ts` (shim kinds / compute entry /
+  `local_size[3]`, the AS3 surface and six seam symbols, the gate, the three "a compute program is not a graphics
+  program" refusals, all three arms carrying the symbols, `cs_5_1`, `uavDummy`, the WebGL2 refusal text) ->
+  `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**.
+
+---
+
 ## 7. AS side (asaot3d) work list
 
 The AS side is the engine: wire the compiler's pipe into a three.js-style author API. This section first

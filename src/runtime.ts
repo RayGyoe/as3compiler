@@ -21254,6 +21254,11 @@ extern void* s3d_get_render_target(void* ctx);
 // A std140 uniform block: uploaded as raw BYTES at its slot
 // (Context3DNative.setUniformBlock), never through the float/int uniform path.
 #define ASC_SHADER_KIND_BLOCK 4
+// Compute stage (M43, asaot3d/docs/gpu-compute-design.md): a storage image
+// (image2D -> HLSL RWTexture2D / MSL texture2d<T, access::write|read_write>) and
+// a read-only storage buffer. Bound by reflected NAME, exactly like a texture.
+#define ASC_SHADER_KIND_STORAGE_IMAGE 5
+#define ASC_SHADER_KIND_STORAGE_BUFFER 6
 // Scalar category of a uniform. A float uploaded into an int slot is read as a
 // BIT PATTERN (2.0f == 1073741824), so the host must know which one it has.
 #define ASC_SHADER_BASE_FLOAT 0
@@ -21283,6 +21288,19 @@ typedef struct {
 extern int asc_shader_translate(const char* vs, const char* fs, int target, asc_shader_program* out);
 extern void asc_shader_program_free(asc_shader_program* p);
 extern const char* asc_shader_backend_info(void);
+// The compute stage's pure-C face (M43). One stage, not a pair: the workgroup size
+// (layout(local_size_x/y/z)) is not part of the emitted HLSL/MSL text, so it comes
+// back here as three ints. Reflection uses the same asc_shader_binding shape with
+// stage fixed at 2 (0 = vertex, 1 = fragment).
+typedef struct {
+  char* compute_source;
+  asc_shader_binding* bindings;
+  int binding_count;
+  int local_size[3];
+  char error[1024];
+} asc_shader_compute_program;
+extern int asc_shader_translate_compute(const char* cs, int target, asc_shader_compute_program* out);
+extern void asc_shader_compute_free(asc_shader_compute_program* p);
 // The WebGL2 arm's reflection source: the DRIVER, not a cross-compiler. It compiles
 // and links the pair with the real GL context, then answers
 // glGetActiveUniform/glGetActiveAttrib -- so the table describes the program the GPU
@@ -21326,6 +21344,22 @@ static inline int as_shader_translate_program(void* gpu, const char* vs, const c
 #else
     (void)gpu;
     return asc_shader_translate(vs, fs, AS_SHADER_BACKEND_TARGET, out);
+#endif
+}
+
+// The compute half of the same question. WebGL2 has NO compute shaders (the
+// spec has none), so the GL arm reports the absent capability instead of
+// translating something the driver could never compile -- and it must not name
+// asc_shader_translate_compute, which a wasm link does not carry.
+static inline int as_shader_translate_compute_program(void* gpu, const char* cs, asc_shader_compute_program* out) {
+#ifdef ASC_S3D_GLSL
+    (void)gpu; (void)cs;
+    snprintf(out->error, sizeof out->error,
+             "native shader: compute: this backend has no compute shaders (WebGL2 has no compute stage)");
+    return 0;
+#else
+    (void)gpu;
+    return asc_shader_translate_compute(cs, AS_SHADER_BACKEND_TARGET, out);
 #endif
 }
 
@@ -21952,6 +21986,67 @@ static inline void as_s3d_generate_mips(void* ctx, void* tex) {
     s3d_generate_mips(ctx, tex);
 #else
     (void)ctx; (void)tex;
+#endif
+}
+// ---- compute channel (M43) ----
+// Declared here for the same reason every other native seam is: this preamble
+// is the one place a bare s3d_* name appears. All three backends export the
+// same six symbols; WebGL2 answers available = 0 and refuses use with a
+// message (never a fake transform-feedback path).
+extern int s3d_compute_available(void* ctx);
+extern int s3d_compute_use(void* ctx, const char* cs, char* err, int errcap);
+extern int s3d_compute_uniform(void* ctx, int slot, const float* f, int nfloats, char* err, int errcap);
+extern void s3d_compute_bind_storage_texture(void* ctx, int slot, void* tex);
+extern int s3d_compute_bind_storage_buffer(void* ctx, int slot, const void* bytes, int nbytes, char* err, int errcap);
+extern int s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int lz, char* err, int errcap);
+static inline int as_s3d_compute_available(void* ctx) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_compute_available(ctx);
+#else
+    (void)ctx; return 0;
+#endif
+}
+static inline int as_s3d_compute_use(void* ctx, const char* cs, char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_compute_use(ctx, cs, err, errcap);
+#else
+    (void)ctx; (void)cs;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
+#endif
+}
+static inline int as_s3d_compute_uniform(void* ctx, int slot, const float* f, int nfloats, char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_compute_uniform(ctx, slot, f, nfloats, err, errcap);
+#else
+    (void)ctx; (void)slot; (void)f; (void)nfloats;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
+#endif
+}
+static inline void as_s3d_compute_bind_storage_texture(void* ctx, int slot, void* tex) {
+#ifdef ASC_RENDER_STAGE3D
+    s3d_compute_bind_storage_texture(ctx, slot, tex);
+#else
+    (void)ctx; (void)slot; (void)tex;
+#endif
+}
+static inline int as_s3d_compute_bind_storage_buffer(void* ctx, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_compute_bind_storage_buffer(ctx, slot, bytes, nbytes, err, errcap);
+#else
+    (void)ctx; (void)slot; (void)bytes; (void)nbytes;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
+#endif
+}
+static inline int as_s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int lz, char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_compute_dispatch(ctx, gx, gy, gz, lx, ly, lz, err, errcap);
+#else
+    (void)ctx; (void)gx; (void)gy; (void)gz; (void)lx; (void)ly; (void)lz;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
 #endif
 }
 #endif  // ASC_HAS_NATIVE_SHADER

@@ -314,6 +314,19 @@ typedef struct {
   int dirty;
 } S3DRttMsaa;
 
+// One compiled compute program (M43): the MTLComputePipelineState built from the
+// MSL `kernel void compute_main`, keyed by the translated text (pointer + hash).
+// S3D_MAX_CPROGS is small on purpose -- a title has a handful of kernels.
+#define S3D_MAX_CPROGS 16
+#define S3D_MAX_CSLOTS 32     // [[texture(n)]] / [[buffer(n)]] index space of one kernel
+typedef struct {
+  int used;
+  void* key;
+  unsigned long long hash;
+  id<MTLComputePipelineState> pso;
+  unsigned long stamp;
+} S3DComputeProg;
+
 struct S3DContext {
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
@@ -512,6 +525,18 @@ struct S3DContext {
   // encoders reference until it completes — so releasing the context's own +1
   // during the frame cannot free memory the GPU still reads.
   id<MTLCommandBuffer> batch;      // open command buffer (nil = nothing pending)
+  // ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) ----
+  id<MTLComputePipelineState> cpso;   // live compute pipeline (retained by a cprogs slot)
+  void* cprogKey;                     // the translated text the live program was built from
+  unsigned long long cprogHash;
+  unsigned char cuniform[S3D_MAX_CSLOTS][S3D_MAX_NATIVE_PAYLOAD];  // by [[buffer(n)]] index
+  unsigned char cuniformSet[S3D_MAX_CSLOTS];
+  id<MTLTexture> ctex[S3D_MAX_CSLOTS];  // storage images by [[texture(n)]] index
+  id<MTLBuffer> cbuf[S3D_MAX_CSLOTS];   // read-only storage buffers by [[buffer(n)]] index
+  int cbufLen[S3D_MAX_CSLOTS];
+  S3DComputeProg cprogs[S3D_MAX_CPROGS];
+  int ncprogs;
+  unsigned long cprogstamp;
 };
 
 // Blend-variant pipeline cache (defined with the blend-factor mapping further
@@ -1028,6 +1053,7 @@ static void s3d_unbind_texture_everywhere(id<MTLTexture> t) {
         if (c->textures[st][i] == t) { c->textures[st][i] = nil; c->texHasMips[st][i] = 0; }
     if (c->renderOverride == t) c->renderOverride = nil;
     for (int i = 0; i < 4; i++) if (c->rtSlots[i] == t) c->rtSlots[i] = nil;
+    for (int i = 0; i < S3D_MAX_CSLOTS; i++) if (c->ctex[i] == t) c->ctex[i] = nil;
   }
 }
 
@@ -1295,6 +1321,11 @@ void s3d_destroy(void* ctx) {
   c->vfn = nil; c->ffn = nil; c->progKey = NULL;
   for (int i = 0; i < c->nprogs; i++) s3d_prog_release(&c->progs[i]);
   c->nprogs = 0;
+  // M43 compute: the cached pipelines and the storage buffers bound to the live one.
+  c->cpso = nil;
+  for (int i = 0; i < c->ncprogs; i++) if (c->cprogs[i].pso != nil) [c->cprogs[i].pso release];
+  c->ncprogs = 0;
+  for (int i = 0; i < S3D_MAX_CSLOTS; i++) { if (c->cbuf[i] != nil) [c->cbuf[i] release]; c->cbuf[i] = nil; c->ctex[i] = nil; }
   if (c->target != nil) [c->target release];
   if (c->depthStencil != nil) [c->depthStencil release];
   if (c->rtDepthStencil != nil) [c->rtDepthStencil release];
@@ -3032,10 +3063,10 @@ void* s3d_create_texture_fmt(void* ctx, int width, int height, int fmtId, int re
   if (d == nil) return NULL;
   const int isDepth = (fmtId == 9 || fmtId == 10);
   if (renderable) {
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (isDepth ? 0 : MTLTextureUsageShaderWrite);
     d.storageMode = MTLStorageModePrivate;
   } else {
-    d.usage = MTLTextureUsageShaderRead;
+    d.usage = MTLTextureUsageShaderRead | (isDepth ? 0 : MTLTextureUsageShaderWrite);
   }
   id<MTLTexture> t = [c->device newTextureWithDescriptor:d];
   if (t == nil) return NULL;
@@ -3333,6 +3364,190 @@ void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) 
   for (int i = 0; i < n; i++) {
     if (c->nativeColor[i] != nil) c->nativeColorFmt[i] = (int)c->nativeColor[i].pixelFormat;
   }
+}
+
+// ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) --------------
+//
+// Metal's compute route is three objects: an MTLComputePipelineState built from the
+// MSL `kernel void compute_main`, an MTLComputeCommandEncoder appended to the
+// frame's command buffer (so a dispatch is queue-ordered between the draws encoded
+// before and after it -- Metal tracks texture hazards across encoders on one
+// queue), and a threadgroup launch. The threadgroup size comes from the shader's
+// layout(local_size_*) (the shim reported it back, the emitted C passes it here),
+// the group counts from the caller.
+//
+// Resource table: SPIRV-Cross puts loose uniforms, storage buffers and storage
+// images at automatic [[buffer(n)]] / [[texture(n)]] indices -- the same ones
+// reflect_msl_compute reads back, so the AS3 side's reflected slot IS the index
+// to bind at. Source-aligned with the D3D12 arm; this host has no macOS toolchain
+// to run it (docs/gpu-compute-design.md, D-7).
+
+int s3d_compute_available(void* ctx) {
+  (void)ctx;
+  return 1;
+}
+
+int s3d_compute_use(void* ctx, const char* cs_src, char* err, int errcap) {
+  if (ctx == NULL || cs_src == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute use: no context or no source");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  unsigned long long h = 1469598103934665603ULL;
+  for (const char* p = cs_src; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+  for (int i = 0; i < c->ncprogs; i++) {
+    S3DComputeProg* e = &c->cprogs[i];
+    if (e->used && e->hash == h) {
+      if (c->cpso != e->pso || c->cprogKey != cs_src) {
+        c->cpso = e->pso;
+        c->cprogKey = cs_src;
+        c->cprogHash = h;
+        memset(c->cuniform, 0, sizeof c->cuniform);
+        memset(c->cuniformSet, 0, sizeof c->cuniformSet);
+        for (int s = 0; s < S3D_MAX_CSLOTS; s++) {
+          c->ctex[s] = nil;
+          c->cbuf[s] = nil;
+          c->cbufLen[s] = 0;
+        }
+      }
+      e->key = cs_src;
+      e->stamp = ++c->cprogstamp;
+      return 1;
+    }
+  }
+  int idx = -1;
+  for (int i = 0; i < c->ncprogs; i++) if (!c->cprogs[i].used) { idx = i; break; }
+  if (idx < 0) {
+    if (c->ncprogs < S3D_MAX_CPROGS) idx = c->ncprogs++;
+    else {
+      idx = 0;
+      for (int i = 1; i < c->ncprogs; i++) if (c->cprogs[i].stamp < c->cprogs[idx].stamp) idx = i;
+      if (c->cprogs[idx].pso != nil) [c->cprogs[idx].pso release];
+      c->cprogs[idx].pso = nil;
+      c->cprogs[idx].used = 0;
+    }
+  }
+  NSError* e = nil;
+  id<MTLLibrary> lib = [c->device newLibraryWithSource:[NSString stringWithUTF8String:cs_src] options:nil error:&e];
+  if (lib == nil) {
+    fprintf(stderr, "stage3d_glue: compute MSL compile failed: %s\n", [[e localizedDescription] UTF8String]);
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "MSL(compute): %s", [[e localizedDescription] UTF8String]);
+    return 0;
+  }
+  id<MTLFunction> fn = [lib newFunctionWithName:@"compute_main"];
+  if (fn == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "MSL: no compute_main");
+    [lib release];
+    return 0;
+  }
+  id<MTLComputePipelineState> pso = [c->device newComputePipelineStateWithFunction:fn error:&e];
+  [fn release];
+  [lib release];
+  if (pso == nil) {
+    fprintf(stderr, "stage3d_glue: compute pipeline failed: %s\n", [[e localizedDescription] UTF8String]);
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute pipeline: %s", [[e localizedDescription] UTF8String]);
+    return 0;
+  }
+  S3DComputeProg* ne = &c->cprogs[idx];
+  ne->used = 1;
+  ne->key = cs_src;
+  ne->hash = h;
+  ne->pso = pso;
+  ne->stamp = ++c->cprogstamp;
+  c->cpso = pso;
+  c->cprogKey = cs_src;
+  c->cprogHash = h;
+  memset(c->cuniform, 0, sizeof c->cuniform);
+  memset(c->cuniformSet, 0, sizeof c->cuniformSet);
+  for (int s = 0; s < S3D_MAX_CSLOTS; s++) { c->ctex[s] = nil; c->cbuf[s] = nil; c->cbufLen[s] = 0; }
+  return 1;
+}
+
+int s3d_compute_uniform(void* ctx, int slot, const float* f, int nfloats, char* err, int errcap) {
+  if (ctx == NULL || f == NULL || nfloats <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform: no context, no payload, or an empty payload");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (slot < 0 || slot >= S3D_MAX_CSLOTS) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform slot %d is outside this backend's 0..%d range", slot, S3D_MAX_CSLOTS - 1);
+    return 0;
+  }
+  int n = nfloats * 4;
+  if (n > S3D_MAX_NATIVE_PAYLOAD) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform slot %d needs %d bytes but one slot stages at most %d", slot, n, S3D_MAX_NATIVE_PAYLOAD);
+    return 0;
+  }
+  memcpy(c->cuniform[slot], f, (size_t)n);
+  c->cuniformSet[slot] = 1;
+  return 1;
+}
+
+void s3d_compute_bind_storage_texture(void* ctx, int slot, void* tex) {
+  if (ctx == NULL) return;
+  S3DContext* c = (S3DContext*)ctx;
+  if (slot < 0 || slot >= S3D_MAX_CSLOTS) {
+    fprintf(stderr, "stage3d_glue: compute storage image index %d is outside 0..%d; not bound\n", slot, S3D_MAX_CSLOTS - 1);
+    return;
+  }
+  c->ctex[slot] = (id<MTLTexture>)tex;
+}
+
+int s3d_compute_bind_storage_buffer(void* ctx, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+  if (ctx == NULL || bytes == NULL || nbytes <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer: no context, no payload, or an empty payload");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (slot < 0 || slot >= S3D_MAX_CSLOTS) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer index %d is outside this backend's 0..%d range", slot, S3D_MAX_CSLOTS - 1);
+    return 0;
+  }
+  id<MTLBuffer> b = [c->device newBufferWithBytes:bytes length:(NSUInteger)nbytes options:MTLResourceStorageModeShared];
+  if (b == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer %d: the device refused a %d-byte buffer", slot, nbytes);
+    return 0;
+  }
+  if (c->cbuf[slot] != nil) [c->cbuf[slot] release];
+  c->cbuf[slot] = b;
+  c->cbufLen[slot] = nbytes;
+  return 1;
+}
+
+int s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int lz, char* err, int errcap) {
+  if (ctx == NULL) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (gx <= 0 || gy <= 0 || gz <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: group counts must all be >= 1 (got %d x %d x %d)", gx, gy, gz);
+    return 0;
+  }
+  if (c->cpso == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: no compute program is live");
+    return 0;
+  }
+  if (lx < 1) lx = 1;
+  if (ly < 1) ly = 1;
+  if (lz < 1) lz = 1;
+  if (c->batch == nil) c->batch = [[c->queue commandBuffer] retain];
+  if (c->batch == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: no command buffer");
+    return 0;
+  }
+  id<MTLComputeCommandEncoder> enc = [c->batch computeCommandEncoder];
+  if (enc == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: computeCommandEncoder returned nil");
+    return 0;
+  }
+  [enc setComputePipelineState:c->cpso];
+  for (int i = 0; i < S3D_MAX_CSLOTS; i++) {
+    if (c->cuniformSet[i]) [enc setBytes:&c->cuniform[i][0] length:(NSUInteger)S3D_MAX_NATIVE_PAYLOAD atIndex:(NSUInteger)i];
+    if (c->cbuf[i] != nil) [enc setBuffer:c->cbuf[i] offset:0 atIndex:(NSUInteger)i];
+    if (c->ctex[i] != nil) [enc setTexture:c->ctex[i] atIndex:(NSUInteger)i];
+  }
+  [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz)
+        threadsPerThreadgroup:MTLSizeMake((NSUInteger)lx, (NSUInteger)ly, (NSUInteger)lz)];
+  [enc endEncoding];
+  return 1;
 }
 
 void s3d_destroy_texture(void* tex) {

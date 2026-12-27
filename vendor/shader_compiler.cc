@@ -191,15 +191,16 @@ bool parse_pair(const std::string& vs, const std::string& fs,
   return true;
 }
 
-void add_binding(asc_shader_program* out, int* cap, const char* name, int kind, int binding,
-                 int stage, int size, int components = 1, int base_type = ASC_SHADER_BASE_FLOAT) {
+void add_binding_to(asc_shader_binding** items, int* count, int* cap, const char* name, int kind,
+                    int binding, int stage, int size, int components = 1,
+                    int base_type = ASC_SHADER_BASE_FLOAT) {
   if (name == nullptr || name[0] == '\0') return;
-  if (out->binding_count == *cap) {
+  if (*count == *cap) {
     int next = *cap == 0 ? 16 : *cap * 2;
-    out->bindings = (asc_shader_binding*)realloc(out->bindings, sizeof(asc_shader_binding) * next);
+    *items = (asc_shader_binding*)realloc(*items, sizeof(asc_shader_binding) * next);
     *cap = next;
   }
-  asc_shader_binding* b = &out->bindings[out->binding_count++];
+  asc_shader_binding* b = &(*items)[(*count)++];
   b->name = strdup(name);
   b->kind = kind;
   b->binding = binding;
@@ -207,6 +208,12 @@ void add_binding(asc_shader_program* out, int* cap, const char* name, int kind, 
   b->size = size > 0 ? size : 1;
   b->components = components > 0 ? components : 1;
   b->base_type = base_type;
+}
+
+void add_binding(asc_shader_program* out, int* cap, const char* name, int kind, int binding,
+                 int stage, int size, int components = 1, int base_type = ASC_SHADER_BASE_FLOAT) {
+  add_binding_to(&out->bindings, &out->binding_count, cap, name, kind, binding, stage, size,
+                 components, base_type);
 }
 
 // Byte size of a uniform block as the emitted backend declares it. A block is
@@ -995,6 +1002,308 @@ bool cross_compile(const std::vector<uint32_t>& spv, spvc_backend backend, int s
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// compute stage (M1, asaot3d/docs/gpu-compute-design.md)
+//
+// One stage instead of a pair: `EShLangCompute`, SPIR-V execution model
+// GLCompute. The graphics chain's two-stage machinery does not apply (no
+// varyings to pin, no attributes to number); what DOES carry over is the
+// glslang -> SPIR-V -> SPIRV-Cross route, the 310 version upgrade, the OpenGL
+// SPIR-V environment (loose uniforms stay legal) and the HLSL `row_major`
+// matrix patch (a compute shader's mat4 uniform is the same cbuffer layout the
+// graphics path uploads column-major).
+//
+// Two facts that are compute-specific and measured in temp/shc-compute:
+//   * the workgroup size (`layout(local_size_x = ...)`) is a SPIR-V
+//     OpExecutionMode LocalSize. Neither HLSL nor MSL declares it (D3D12 takes
+//     the thread count in Dispatch, Metal in dispatchThreadgroups:...), so it is
+//     read out of the module and returned to the host as three ints;
+//   * compute has no samplers: a `sampler2D` is refused here with a message that
+//     names the binding, instead of being translated into a form the backend
+//     cannot bind (D3D12 compute would need a descriptor-heap sampler table the
+//     compute root signature deliberately does not have).
+
+template <typename P>
+void error_out_into(P* out, const std::string& msg) {
+  snprintf(out->error, sizeof out->error, "%s", msg.c_str());
+}
+
+bool parse_compute(const std::string& cs, std::vector<uint32_t>* spv, std::string* err) {
+  glslang::TShader shader(EShLangCompute);
+  configure(&shader, EShLangCompute);
+  const char* src = cs.c_str();
+  shader.setStrings(&src, 1);
+  shader.setSourceFile("compute shader");
+  const TBuiltInResource* res = GetDefaultResources();
+  if (!shader.parse(res, 310, false, EShMsgDefault)) {
+    *err = "compute: " + trim_log(shader.getInfoLog());
+    return false;
+  }
+  glslang::TProgram program;
+  program.addShader(&shader);
+  if (!program.link(EShMsgDefault)) {
+    *err = "link: " + trim_log(program.getInfoLog());
+    return false;
+  }
+  glslang::SpvOptions spv_options;
+  spv_options.generateDebugInfo = false;
+  spv_options.disableOptimizer = true;
+  glslang::GlslangToSpv(*program.getIntermediate(EShLangCompute), *spv, &spv_options);
+  return true;
+}
+
+// OpExecutionMode LocalSize, read straight out of the SPIR-V words. Every target
+// needs it (the host passes it to Dispatch / dispatchThreadgroups), so it cannot
+// come from one backend's reflection. Returns false when the shader declares no
+// local_size at all -- the host then refuses with a real message instead of
+// dispatching a 0x0x0 grid.
+bool local_size_from_spv(const std::vector<uint32_t>& spv, int out[3]) {
+  if (spv.size() < 5) return false;
+  size_t i = 5;
+  while (i < spv.size()) {
+    const uint32_t w = spv[i];
+    const unsigned opcode = w & 0xFFFFu;
+    const unsigned wc = w >> 16;
+    if (wc == 0 || i + wc > spv.size()) break;
+    // OpExecutionMode = 16; operands: entry point id, ExecutionMode, literals...
+    // LocalSize = 17 with x, y, z literals.
+    if (opcode == 16 && wc >= 6 && spv[i + 2] == 17) {
+      out[0] = (int)spv[i + 3];
+      out[1] = (int)spv[i + 4];
+      out[2] = (int)spv[i + 5];
+      return true;
+    }
+    i += wc;
+  }
+  return false;
+}
+
+// HLSL compute register pinning: storage images are UAVs (uN), read-only storage
+// buffers are SRVs (tN), explicit uniform blocks are CBVs (b8+i, same base as the
+// graphics path). Every resource gets its own SPIR-V binding number first, because
+// the author's `layout(binding = N)` is reused across kinds (`binding = 0` on an
+// image AND on a buffer is legal GLSL) and spvc_hlsl_resource_binding keys on
+// (set, binding) -- two resources sharing a key would pin to one register.
+void pin_hlsl_registers_compute(spvc_compiler comp) {
+  const SpvExecutionModel model = SpvExecutionModelGLCompute;
+  spvc_resources res = nullptr;
+  if (spvc_compiler_create_shader_resources(comp, &res) != SPVC_SUCCESS) return;
+  const spvc_reflected_resource* list = nullptr;
+  size_t count = 0;
+  unsigned next_binding = 0;
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      spvc_compiler_set_decoration(comp, list[i].id, SpvDecorationBinding, next_binding);
+      spvc_hlsl_resource_binding b;
+      memset(&b, 0, sizeof b);
+      b.stage = model;
+      b.desc_set = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationDescriptorSet);
+      b.binding = next_binding;
+      b.cbv.register_space = 0;
+      b.cbv.register_binding = (unsigned)(HLSL_UBO_REGISTER_BASE + (int)i);
+      spvc_compiler_hlsl_add_resource_binding(comp, &b);
+      next_binding++;
+    }
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_IMAGE, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      spvc_compiler_set_decoration(comp, list[i].id, SpvDecorationBinding, next_binding);
+      spvc_hlsl_resource_binding b;
+      memset(&b, 0, sizeof b);
+      b.stage = model;
+      b.desc_set = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationDescriptorSet);
+      b.binding = next_binding;
+      b.uav.register_space = 0;
+      b.uav.register_binding = (unsigned)i;
+      spvc_compiler_hlsl_add_resource_binding(comp, &b);
+      next_binding++;
+    }
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      spvc_compiler_set_decoration(comp, list[i].id, SpvDecorationBinding, next_binding);
+      spvc_hlsl_resource_binding b;
+      memset(&b, 0, sizeof b);
+      b.stage = model;
+      b.desc_set = spvc_compiler_get_decoration(comp, list[i].id, SpvDecorationDescriptorSet);
+      b.binding = next_binding;
+      b.srv.register_space = 0;
+      b.srv.register_binding = (unsigned)i;
+      spvc_compiler_hlsl_add_resource_binding(comp, &b);
+      next_binding++;
+    }
+  }
+}
+
+void reflect_hlsl_compute(spvc_compiler comp, asc_shader_compute_program* out, int* cap) {
+  spvc_resources res = nullptr;
+  if (spvc_compiler_create_shader_resources(comp, &res) != SPVC_SUCCESS) return;
+  const spvc_reflected_resource* list = nullptr;
+  size_t count = 0;
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_GL_PLAIN_UNIFORM, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count && (int)i < HLSL_MAX_UNIFORM_SLOTS; i++) {
+      int usize = 1, ucomp = 1, ubase = ASC_SHADER_BASE_FLOAT;
+      type_info(comp, list[i].type_id, &usize, &ucomp, &ubase);
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_UNIFORM,
+                     (int)i, 2, usize, ucomp, ubase);
+    }
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++)
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_BLOCK,
+                     HLSL_UBO_REGISTER_BASE + (int)i, 2, block_bytes(comp, list[i].type_id));
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_IMAGE, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++)
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_STORAGE_IMAGE,
+                     (int)i, 2, resource_array_size(comp, list[i].type_id));
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++)
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_STORAGE_BUFFER,
+                     (int)i, 2, resource_array_size(comp, list[i].type_id));
+  }
+}
+
+// MSL: the automatic resource indices SPIRV-Cross assigned during code generation
+// are read back, exactly like reflect_msl does for the graphics stages.
+void reflect_msl_compute(spvc_compiler comp, asc_shader_compute_program* out, int* cap) {
+  spvc_resources res = nullptr;
+  if (spvc_compiler_create_shader_resources(comp, &res) != SPVC_SUCCESS) return;
+  const spvc_reflected_resource* list = nullptr;
+  size_t count = 0;
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_GL_PLAIN_UNIFORM, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      unsigned idx = spvc_compiler_msl_get_automatic_resource_binding(comp, list[i].id);
+      if (idx == (unsigned)-1) continue;
+      int usize = 1, ucomp = 1, ubase = ASC_SHADER_BASE_FLOAT;
+      type_info(comp, list[i].type_id, &usize, &ucomp, &ubase);
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_UNIFORM,
+                     (int)idx, 2, usize, ucomp, ubase);
+    }
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      unsigned idx = spvc_compiler_msl_get_automatic_resource_binding(comp, list[i].id);
+      if (idx == (unsigned)-1) continue;
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_BLOCK,
+                     (int)idx, 2, block_bytes(comp, list[i].type_id));
+    }
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_IMAGE, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      unsigned idx = spvc_compiler_msl_get_automatic_resource_binding(comp, list[i].id);
+      if (idx == (unsigned)-1) continue;
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_STORAGE_IMAGE,
+                     (int)idx, 2, resource_array_size(comp, list[i].type_id));
+    }
+  }
+  if (spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &list, &count) == SPVC_SUCCESS) {
+    for (size_t i = 0; i < count; i++) {
+      unsigned idx = spvc_compiler_msl_get_automatic_resource_binding(comp, list[i].id);
+      if (idx == (unsigned)-1) continue;
+      add_binding_to(&out->bindings, &out->binding_count, cap, list[i].name, ASC_SHADER_KIND_STORAGE_BUFFER,
+                     (int)idx, 2, resource_array_size(comp, list[i].type_id));
+    }
+  }
+}
+
+// The bindings a compute shader may NOT have in this version: anything that
+// samples. Returns the first offender's name, or NULL.
+const char* first_compute_sampler(spvc_compiler comp) {
+  spvc_resources res = nullptr;
+  if (spvc_compiler_create_shader_resources(comp, &res) != SPVC_SUCCESS) return nullptr;
+  const spvc_reflected_resource* list = nullptr;
+  size_t count = 0;
+  const spvc_resource_type bad[3] = { SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
+                                      SPVC_RESOURCE_TYPE_SEPARATE_IMAGE,
+                                      SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS };
+  for (int t = 0; t < 3; t++) {
+    if (spvc_resources_get_resource_list_for_type(res, bad[t], &list, &count) != SPVC_SUCCESS) continue;
+    if (count > 0) return list[0].name != nullptr ? list[0].name : "?";
+  }
+  return nullptr;
+}
+
+bool cross_compile_compute(const std::vector<uint32_t>& spv, spvc_backend backend,
+                           asc_shader_compute_program* out, int* cap, std::string* err) {
+  spvc_context ctx = nullptr;
+  if (spvc_context_create(&ctx) != SPVC_SUCCESS) {
+    *err = "SPIRV-Cross: cannot create context";
+    return false;
+  }
+  spvc_parsed_ir ir = nullptr;
+  if (spvc_context_parse_spirv(ctx, spv.data(), spv.size(), &ir) != SPVC_SUCCESS) {
+    *err = std::string("SPIRV-Cross: ") + spvc_context_get_last_error_string(ctx);
+    spvc_context_destroy(ctx);
+    return false;
+  }
+  spvc_compiler comp = nullptr;
+  if (spvc_context_create_compiler(ctx, backend, ir, SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &comp) != SPVC_SUCCESS) {
+    *err = std::string("SPIRV-Cross: ") + spvc_context_get_last_error_string(ctx);
+    spvc_context_destroy(ctx);
+    return false;
+  }
+  spvc_compiler_options opts = nullptr;
+  if (spvc_compiler_create_compiler_options(comp, &opts) == SPVC_SUCCESS) {
+    if (backend == SPVC_BACKEND_MSL) {
+      spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_VERSION, SPVC_MAKE_MSL_VERSION(2, 1, 0));
+    } else if (backend == SPVC_BACKEND_HLSL) {
+      spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_HLSL_SHADER_MODEL, 51);
+      spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_HLSL_USE_ENTRY_POINT_NAME, SPVC_TRUE);
+      // A storage image is ALWAYS a UAV here, even when the author wrote
+      // `readonly`: the D3D12 compute root signature binds images through one
+      // UAV register table, and a read-only image that came out as a t-register
+      // would land in an unbound space. (Typed UAV LOAD of rgba32f needs the
+      // TypedUAVLoadAdditionalFormats feature bit; the backend checks it before
+      // a shader that READS an image is dispatched.)
+      spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_HLSL_NONWRITABLE_UAV_TEXTURE_AS_SRV, SPVC_FALSE);
+    }
+    spvc_compiler_install_compiler_options(comp, opts);
+  }
+  if (spvc_compiler_build_combined_image_samplers(comp) != SPVC_SUCCESS) {
+    *err = std::string("SPIRV-Cross: ") + spvc_context_get_last_error_string(ctx);
+    spvc_context_destroy(ctx);
+    return false;
+  }
+  const char* bad_sampler = first_compute_sampler(comp);
+  if (bad_sampler != nullptr) {
+    *err = std::string("compute: texture sampling is not supported in a compute shader (binding `") +
+           bad_sampler + "`); use a storage image2D with imageLoad/imageStore instead";
+    spvc_context_destroy(ctx);
+    return false;
+  }
+  spvc_compiler_rename_entry_point(comp, "main", "compute_main", SpvExecutionModelGLCompute);
+  if (backend == SPVC_BACKEND_HLSL) pin_hlsl_registers_compute(comp);
+  const char* src = nullptr;
+  if (spvc_compiler_compile(comp, &src) != SPVC_SUCCESS || src == nullptr) {
+    *err = std::string("SPIRV-Cross: ") + spvc_context_get_last_error_string(ctx);
+    spvc_context_destroy(ctx);
+    return false;
+  }
+  std::string text(src);
+  if (backend == SPVC_BACKEND_MSL) normalize_msl_param_refs(text);
+  if (backend == SPVC_BACKEND_HLSL) {
+    make_matrices_row_major(text);
+    if (getenv("ASC_SHADER_DUMP")) {
+      fprintf(stderr, "=== HLSL CS ===\n%s\n=== end HLSL CS ===\n", text.c_str());
+    }
+  }
+  out->compute_source = strdup(text.c_str());
+  if (backend == SPVC_BACKEND_MSL) reflect_msl_compute(comp, out, cap);
+  else reflect_hlsl_compute(comp, out, cap);
+  if (getenv("ASC_NATIVE_DUMP_BINDINGS")) {
+    fprintf(stderr, "[bindings] cs: %d\n", out->binding_count);
+    for (int i = 0; i < out->binding_count; i++) {
+      const asc_shader_binding& b = out->bindings[i];
+      fprintf(stderr, "[bindings]   %d kind=%d slot=%d size=%d comp=%d base=%d %s\n", b.stage, b.kind,
+              b.binding, b.size, b.components, b.base_type, b.name);
+    }
+  }
+  spvc_context_destroy(ctx);
+  return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1090,6 +1399,65 @@ int asc_shader_translate(const char* vs, const char* fs, int target, asc_shader_
   if (backend == SPVC_BACKEND_HLSL) align_hlsl_fs_inputs(fres.source, vres.source);
   out->fragment_source = strdup(fres.source.c_str());
   out->color_attachments = fres.color_attachments > 0 ? fres.color_attachments : 1;
+  return 1;
+}
+
+void asc_shader_compute_free(asc_shader_compute_program* p) {
+  if (p == nullptr) return;
+  free(p->compute_source);
+  for (int i = 0; i < p->binding_count; i++) free(p->bindings[i].name);
+  free(p->bindings);
+  memset(p, 0, sizeof *p);
+}
+
+int asc_shader_translate_compute(const char* cs, int target, asc_shader_compute_program* out) {
+  if (out == nullptr) return 0;
+  memset(out, 0, sizeof *out);
+  if (cs == nullptr) {
+    error_out_into(out, "native shader: compute source is required");
+    return 0;
+  }
+  if (target != ASC_SHADER_TARGET_MSL && target != ASC_SHADER_TARGET_GLSL_ES3 && target != ASC_SHADER_TARGET_HLSL) {
+    error_out_into(out, "native shader: unknown target language");
+    return 0;
+  }
+  if (!ensure_glslang()) {
+    error_out_into(out, "native shader: glslang failed to initialise");
+    return 0;
+  }
+  const size_t cs_len = strlen(cs);
+  VersionLine cs_ver;
+  std::string verr = check_version(cs, cs_len, &cs_ver);
+  if (!verr.empty()) {
+    error_out_into(out, "compute shader: " + verr);
+    return 0;
+  }
+  const std::string cs310 = to_spirv_source(cs, cs_len, cs_ver);
+  std::vector<uint32_t> spv;
+  std::string err;
+  if (!parse_compute(cs310, &spv, &err)) {
+    error_out_into(out, "native shader: " + err);
+    return 0;
+  }
+  if (!local_size_from_spv(spv, out->local_size)) {
+    error_out_into(out, "native shader: compute: the shader declares no layout(local_size_x = ...) in;");
+    return 0;
+  }
+  // WebGL2 passthrough: parsed above, then the author's text is returned as-is.
+  if (target == ASC_SHADER_TARGET_GLSL_ES3) {
+    out->compute_source = strdup(cs);
+    return 1;
+  }
+  const spvc_backend backend = (target == ASC_SHADER_TARGET_MSL) ? SPVC_BACKEND_MSL : SPVC_BACKEND_HLSL;
+  int cap = 0;
+  if (!cross_compile_compute(spv, backend, out, &cap, &err)) {
+    // The message survives the cleanup: asc_shader_compute_free memsets the
+    // struct, so reporting before freeing is the same as reporting nothing.
+    std::string msg = "native shader: " + err;
+    asc_shader_compute_free(out);
+    snprintf(out->error, sizeof out->error, "%s", msg.c_str());
+    return 0;
+  }
   return 1;
 }
 

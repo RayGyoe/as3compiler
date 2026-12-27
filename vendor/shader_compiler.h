@@ -37,6 +37,12 @@ extern "C" {
 #define ASC_SHADER_KIND_TEXTURE 2
 #define ASC_SHADER_KIND_ATTRIBUTE 3
 #define ASC_SHADER_KIND_BLOCK 4
+/* Compute stage (M1, asaot3d/docs/gpu-compute-design.md): a storage IMAGE (HLSL
+ * RWTexture2D / MSL texture2d<T, access::write|read_write>) and a read-only
+ * storage BUFFER (HLSL StructuredBuffer/ByteAddressBuffer / MSL const device T*).
+ * Both are bound by reflected NAME on the AS3 side, exactly like a texture. */
+#define ASC_SHADER_KIND_STORAGE_IMAGE 5
+#define ASC_SHADER_KIND_STORAGE_BUFFER 6
 
 /* Scalar category of a uniform, so the host can upload the right BIT PATTERN.
  *
@@ -83,6 +89,32 @@ int asc_shader_translate(const char* vs, const char* fs, int target, asc_shader_
 
 /* Release everything asc_shader_translate allocated. Safe on a zeroed struct. */
 void asc_shader_program_free(asc_shader_program* p);
+
+/* ---- compute stage (M1) ----------------------------------------------------
+ * One stage, not a pair: GLSL ES 3.00 `layout(local_size_*) in;` compute source
+ * -> HLSL `cs_5_0` (D3D12) / MSL `kernel` (Metal) / the author's own GLSL (WebGL2
+ * passthrough, which still parses it so a syntax error is reported at upload).
+ *
+ * The workgroup size is NOT part of the emitted text in either target language
+ * (D3D12 takes the thread count in Dispatch, Metal in dispatchThreadgroups:...),
+ * so it is read out of the SPIR-V OpExecutionMode LocalSize and returned here.
+ *
+ * Reflection uses the same asc_shader_binding shape with stage fixed at 2 (0 =
+ * vertex, 1 = fragment, 2 = compute), plus the two compute kinds above. */
+typedef struct {
+  char* compute_source;   /* owned */
+  asc_shader_binding* bindings;
+  int binding_count;
+  int local_size[3];      /* layout(local_size_x/y/z) */
+  char error[1024];
+} asc_shader_compute_program;
+
+/* Translate one compute shader. Returns 1 on success, 0 on failure (out->error is
+ * filled either way). `out` is zeroed first. */
+int asc_shader_translate_compute(const char* cs, int target, asc_shader_compute_program* out);
+
+/* Release everything asc_shader_translate_compute allocated. Safe on a zeroed struct. */
+void asc_shader_compute_free(asc_shader_compute_program* p);
 
 /* Which compiler this build actually carries, for the build/run banner. */
 const char* asc_shader_backend_info(void);

@@ -25936,3 +25936,40 @@ C 编不过）。阶段一百零九只补了「thunk 发射时临时进入属主
 **兼容性说明（如实报明）**：mxmlc 拒绝的四种形态我们也拒绝，但文案是自定的（方法调用形态落到
 `undefined variable '<name>' in class <Cls>` 再追加归属后缀），不是 AIR 的中文原文。
 
+### 阶段四百九十九：GPU compute 通道 M1–M5（compute 交叉编译 / D3D12 真机 / WebGL2 拒绝 / ocean FFT 迁移，v0.4.480 → v0.4.481）✅ 已完成
+
+上一阶段在 `asaot3d` 落的设计文档（`docs/gpu-compute-design.md`，§49）这一轮**整条实现**，编译器侧与三臂如下
+（设计 vs 落地差异与实测记在 `asaot3d/three-api-design.md` §50，细节在 `docs/{zh-cn,en}/native-shader.md` §6.25）：
+
+1. **M1 交叉编译**（`vendor/shader_compiler.{h,cc}`）：kind 新增 `ASC_SHADER_KIND_STORAGE_IMAGE 5` /
+   `ASC_SHADER_KIND_STORAGE_BUFFER 6`，新 `asc_shader_compute_program`（`local_size[3]`、`error`）与
+   `asc_shader_translate_compute` / `asc_shader_compute_free`；单个 `EShLangCompute` `TShader` → glslang →
+   SPIRV-Cross HLSL `cs_5_1` / MSL `kernel`，反射 `stage == 2`，入口改名 `compute_main`，每个 storage image
+   一律 UAV，compute 里的 `sampler2D` 带绑定名拒绝。独立 C 测试 `temp/shc-compute/` **24/24 PASS**。
+2. **M2 AS3 面 + C 缝**（`src/{runtime,symbols,emit}.ts`）：`Context3DNative`（仍在 `native-shader` 门控内）
+   `isComputeSupported`（静态）/ `uploadComputeProgram` / `bindStorageTexture` / `bindStorageBuffer` /
+   `dispatch(program, gx, gy, gz = 1)`，`NativeProgram3D` 增 `translatedCompute / isCompute / localSizeX|Y|Z`；
+   六个 `s3d_compute_*` 与 `as_s3d_compute_*`；`as_shader_ensure_compute` 统一「先 use 后记绑定」；
+   `useProgram` / `drawTriangles(Instanced)` / `bindTexture` 对 compute 程序抛 `ArgumentError 2004`。
+3. **M3 D3D12 臂**：`cs_5_1`（shim 的 `register(u0, space0)` 要寄存器空间，5.0 被 fxc 拒 X3721）+ 专属 compute
+   根签名 + UAV/SRV 两张描述符表 + PSO LRU 16 格；dispatch 自立一批，storage image 前后 `UNORDERED_ACCESS` ↔
+   `PIXEL_SHADER_RESOURCE`，`$Globals` 复用片元 CB 环。**两个实测坑**：描述符表每个槽必须有有效视图
+   （NULL 描述符移除设备，R135；未用槽填 `uavDummy` / `zeroBuf`）；`c->nr` 是图形/compute 共用反射指针，
+   图形 draw 之后 compute uniform 会报「no compute program is live」（R136，已修：每次 use 都恢复，uniform 从
+   `computeLive` 取反射）。
+4. **M4 Metal / WebGL2**：Metal（`newComputePipelineStateWithFunction` / `computeCommandEncoder` / 纹理
+   `MTLTextureUsageShaderWrite`）**只做源码对齐，未实跑**（本机无 macOS 工具链）；WebGL2 六个符号齐备、
+   `available` 恒 0、translate 直接报 `WebGL2 has no compute stage`（**未实跑**，无 emsdk）。
+5. **M5 第一个真实负载**：`asaot3d/apps/ocean-m34` 的 FFT 蝶形写成 compute kernel（`CS_FFT`，`local_size 16x16`，
+   四张 `rgba32f` image，int 标量 `uSub/uVertical`），**默认仍 render pass，按 C 切换**；自检新增整条 16 级链的
+   A/B（`DIFF_FS` `|a-b|*255` 回读）→ **0.00e+0（逐 texel 相同）**；把 `_useComputeFft` 临时改 true 实跑后整帧
+   读数与 render pass 逐项相同，自检 **11/11 PASS**。
+6. **GLSL ES 3.00 硬规则（R137/R138）**：compute 源必须同时写 `precision highp float;` 与 `precision highp image2D;`；
+   `layout(rgba32f)` 的 image 必须 `readonly`/`writeonly`；**读写 image 只能 `r32f` / `r32i` / `r32ui`**
+   （ESSL 3.00 §4.10）——验收 demo 因此用 `r32f` 验写后读、把 `rgba32f` 读写当 upload 负例。
+
+**验收**：`asaot3d/apps/compute-m43/` D3D12 真机 **A0–E8 全 PASS**；`ocean-m34` 自检 **11/11 PASS**；
+`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**（新组 `native-shader/compute`）；
+全量 `node test.ts`（`temp/node-test-499.log`）。文档：`docs/{zh-cn,en}/native-shader.md` §6.25、
+`asaot3d/three-api-design.md` §50、`asaot3d/docs/gpu-compute-design.md` §10、`asaot3d/README.md`。
+**未验证**：Metal / WebGL2 两臂仅源码对齐（同上）。

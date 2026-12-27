@@ -619,3 +619,108 @@ export function checkNativeShaderWebglOrientation(): string[] {
 }
 
 registerGroup('native-shader/webgl-orientation', checkNativeShaderWebglOrientation);
+
+// ---- M43 GPU compute: the seam, the gate, and the three backend arms ----
+//
+// The compute channel is the one enhancement whose ABSENCE has to be loud: WebGL2
+// has no compute stage at all, so the contract is (1) the AS3 surface exists only
+// inside the native-shader gate, (2) the six s3d_compute_* entry points exist on
+// every backend, and WebGL2 answers available = 0 + a refusal message, (3) a
+// compute program cannot be drawn or textured, and (4) the D3D12 arm really
+// dispatches (cs_5_1, a compute root signature, every descriptor slot valid).
+// Runtime behaviour (dispatch, readback, refusals) is pinned by
+// asaot3d/apps/compute-m43 (A0-E8) and by ocean-m34's compute-FFT A/B.
+export function checkNativeShaderCompute(): string[] {
+  const bad: string[] = [];
+  const header = readNorm(join(root, 'vendor', 'shader_compiler.h'));
+  const shc = readNorm(join(root, 'vendor', 'shader_compiler.cc'));
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const symbols = readNorm(join(root, 'src', 'symbols.ts'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+
+  // (1) M1: the cross-compiler's compute entry and the two storage kinds.
+  if (!header.includes('#define ASC_SHADER_KIND_STORAGE_IMAGE 5')) bad.push('shader_compiler.h: ASC_SHADER_KIND_STORAGE_IMAGE must stay 5');
+  if (!header.includes('#define ASC_SHADER_KIND_STORAGE_BUFFER 6')) bad.push('shader_compiler.h: ASC_SHADER_KIND_STORAGE_BUFFER must stay 6');
+  if (!header.includes('asc_shader_translate_compute(')) bad.push('shader_compiler.h: asc_shader_translate_compute is missing');
+  if (!header.includes('asc_shader_compute_free(')) bad.push('shader_compiler.h: asc_shader_compute_free is missing');
+  if (!header.includes('int local_size[3];')) bad.push('shader_compiler.h: the reflection must carry local_size[3]');
+  if (!shc.includes('asc_shader_translate_compute(')) bad.push('shader_compiler.cc: asc_shader_translate_compute is not defined');
+  if (!shc.includes('compute_main')) bad.push('shader_compiler.cc: the compute entry must be renamed compute_main');
+
+  // (2) M2: the AS3 surface + the C seam, both behind the gate.
+  for (const m of ['isComputeSupported', 'uploadComputeProgram', 'bindStorageTexture', 'bindStorageBuffer']) {
+    if (!symbols.includes("'" + m + "'")) bad.push('symbols.ts: Context3DNative.' + m + ' is missing from the method surface');
+  }
+  if (!/\['dispatch', im\(/.test(symbols)) bad.push('symbols.ts: Context3DNative.dispatch is missing (or is not an instance method)');
+  for (const f of ['translatedCompute', 'isCompute', 'localSizeX', 'localSizeY', 'localSizeZ']) {
+    if (!symbols.includes("['" + f + "',")) bad.push('symbols.ts: NativeProgram3D.' + f + ' is missing');
+  }
+  if (!runtime.includes('#define ASC_SHADER_KIND_STORAGE_IMAGE 5')) bad.push('runtime.ts: ASC_SHADER_KIND_STORAGE_IMAGE must mirror the shim header');
+  if (!runtime.includes('#define ASC_SHADER_KIND_STORAGE_BUFFER 6')) bad.push('runtime.ts: ASC_SHADER_KIND_STORAGE_BUFFER must mirror the shim header');
+  if (!/extern int asc_shader_translate_compute\(/.test(runtime)) bad.push('runtime.ts: asc_shader_translate_compute must be declared');
+  for (const fn of ['s3d_compute_available', 's3d_compute_use', 's3d_compute_uniform', 's3d_compute_bind_storage_texture',
+                    's3d_compute_bind_storage_buffer', 's3d_compute_dispatch']) {
+    if (!new RegExp('extern (int|void) ' + fn + '\\(').test(runtime)) bad.push('runtime.ts: ' + fn + ' must be declared');
+    if (!runtime.includes('as_' + fn)) bad.push('runtime.ts: the AS wrapper as_' + fn + ' is missing');
+  }
+  // The WebGL2 arm must REFUSE at translate time instead of shipping an empty program.
+  if (!/WebGL2 has no compute stage/.test(runtime)) bad.push('runtime.ts: the WebGL2 compute refusal message is missing');
+
+  // (3) the gate: the helpers live inside ASC_HAS_NATIVE_SHADER, the C bodies
+  // behind ASC_HAS_NATIVE_SHADER too, and the default build names none of them.
+  const gateAt = runtime.indexOf('#if ASC_HAS_NATIVE_SHADER');
+  const computeAt = runtime.indexOf('extern int s3d_compute_available');
+  if (gateAt < 0 || computeAt < gateAt) bad.push('runtime.ts: the compute externs must sit inside the ASC_HAS_NATIVE_SHADER gate');
+  const srcCompute = [
+    'package {',
+    '  import flash.display3D.Context3DNative;',
+    '  import flash.display3D.NativeProgram3D;',
+    '  public class Probe {',
+    '    public function Probe(c:Context3DNative, p:NativeProgram3D) {',
+    '      if (Context3DNative.isComputeSupported()) { c.dispatch(p, 2, 2, 1); }',
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
+  const plainProg = parse(SRC_TYPED.replace(/import[^\n]*\n/, '').replace(/var n:Context3DNative = null;/, 'var n:int = 0;'));
+  const plainC = generateC(plainProg, [], [], undefined, [], undefined, undefined, [], []).c;
+  if (/Context3DNative_uploadComputeProgram|Context3DNative_dispatch|Context3DNative_bindStorageTexture|as_shader_ensure_compute/.test(plainC)) {
+    bad.push('a default build must not emit any compute body (the runtime preamble text stays behind #if ASC_HAS_NATIVE_SHADER)');
+  }
+  // The feature build emits the bodies — and only under the #if ASC_HAS_NATIVE_SHADER guard,
+  // because a default build would otherwise reference functions it never declares.
+  const featureC = generateC(parse(srcCompute), [], [], undefined, [], undefined, undefined, [], ['native-shader']).c;
+  for (const name of ['Context3DNative_isComputeSupported_static', 'Context3DNative_uploadComputeProgram',
+                      'Context3DNative_bindStorageTexture', 'Context3DNative_bindStorageBuffer',
+                      'Context3DNative_dispatch', 'as_shader_ensure_compute']) {
+    if (!featureC.includes(name)) bad.push('emit.ts: ' + name + ' is not emitted with --features native-shader');
+  }
+  // A compute program is never a graphics program: useProgram / draw / bindTexture refuse.
+  if (!/a compute program is bound by dispatch\(program, \.\.\.\), not useProgram/.test(emit)) {
+    bad.push('emit.ts: useProgram on a compute program must throw ArgumentError 2004');
+  }
+  if (!/a compute program cannot be drawn/.test(emit)) bad.push('emit.ts: drawTriangles must refuse a compute program');
+  if (!/a compute program has no samplers/.test(emit)) bad.push('emit.ts: bindTexture must refuse a compute program');
+
+  // (4) the three backend arms: same six symbols everywhere; D3D12 and Metal real,
+  // WebGL2 an explicit refusal (available = 0).
+  for (const [name, src] of [['stage3d_d3d.cc', d3d], ['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl]] as const) {
+    for (const fn of ['s3d_compute_available', 's3d_compute_use', 's3d_compute_uniform', 's3d_compute_bind_storage_texture',
+                      's3d_compute_bind_storage_buffer', 's3d_compute_dispatch']) {
+      if (!new RegExp('(int|void) ' + fn + '\\(').test(src)) bad.push(name + ': ' + fn + ' is missing');
+    }
+  }
+  if (!d3d.includes('cs_5_1')) bad.push('stage3d_d3d.cc: the compute PSO target must be cs_5_1 (the shim emits register spaces)');
+  if (!d3d.includes('computeRootSig')) bad.push('stage3d_d3d.cc: the compute root signature is missing');
+  if (!d3d.includes('uavDummy')) bad.push('stage3d_d3d.cc: unused UAV slots must be filled with a valid view (a NULL view removes the device)');
+  if (!metal.includes('newComputePipelineStateWithFunction')) bad.push('stage3d_glue.mm: the Metal compute pipeline is missing');
+  if (!/compute shaders are not available in WebGL2/.test(webgl)) bad.push('stage3d_webgl.cc: the WebGL2 compute refusal message is missing');
+  if (!/int s3d_compute_available\(void\* ctx\) \{\s*[^}]*return 0;/.test(webgl)) bad.push('stage3d_webgl.cc: s3d_compute_available must answer 0');
+
+  return bad;
+}
+
+registerGroup('native-shader/compute', checkNativeShaderCompute);

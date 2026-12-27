@@ -166,6 +166,24 @@ static_assert(S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX <= 2048, "sampler heap exceeds D
 #define S3D_MAX_NVAR 64
 #define S3D_MAX_NRV 64
 
+// ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) --------------
+// Storage images per compute program (HLSL register u0..u3), read-only storage
+// buffers (t0..t3), compiled compute programs kept in the content-keyed cache,
+// and the compute root signature's three root parameter indices. The root
+// signature holds a CBV for `$Globals` (b0), ONE descriptor table for the typed
+// UAVs (u0..) and ONE for the read-only buffers (t0..) -- typed UAVs CANNOT be
+// root descriptors in D3D12 (root descriptors are for buffers only), which is
+// why the table lives in the existing CBV_SRV_UAV heap instead.
+#define S3D_MAX_CIMG 4
+#define S3D_MAX_CSBUF 4
+#define S3D_MAX_CPROGS 16
+#define S3D_CROOT_CB 0
+#define S3D_CROOT_UAV 1
+#define S3D_CROOT_SRV 2
+// Mirror of ASC_SHADER_KIND_STORAGE_IMAGE / _BUFFER (shader_compiler.h).
+#define S3D_KIND_STORAGE_IMAGE 5
+#define S3D_KIND_STORAGE_BUFFER 6
+
 // The live-program slots: `live` is one of these, an index into progs[], or
 // S3D_LIVE_KEYLESS for a program compiled with no Program3D identity to cache
 // under (Program3D.upload always passes one in practice).
@@ -242,6 +260,7 @@ typedef struct {
   int rtvSlot;
   int isDepth;    // DSV slot
   int dsvSlot;
+  int uav;        // ALLOW_UNORDERED_ACCESS (every Context3DNative texture)
 } S3DTexture;
 
 // G-B：VideoTexture 零拷贝桥接条目（定义先于 S3DContext：ctx 内嵌数组）。
@@ -333,7 +352,38 @@ struct S3DNativeProg {
   int nvar;
   int layout;                          // the caller's layout has been declared
   int resolved;                        // var[].offset/bytes resolved against rv[]
+  // M43: 1 when this reflection belongs to a compute program. A compute program
+  // has ONE stage (the shim reports its bindings with stage = 2), so its
+  // `$Globals` lives in rv[0]/globalsSize[0] and s3d_native_layout maps the
+  // stage-2 entries to stage 0 for the offset lookup.
+  int isCompute;
 };
+
+// One compiled compute program (M43): the cs_5_0 bytecode, the pipeline built
+// from the compute root signature and the D3DReflect view of its `$Globals`.
+// Keyed by the translated compute source text's CONTENT hash (a pointer
+// identity check is the fast path, exactly like s3d_compile's graphics cache).
+typedef struct {
+  int used;
+  const void* key;           // the translated compute text the caller owns
+  unsigned long long hash;
+  ID3DBlob* cs;
+  ID3D12PipelineState* pso;
+  S3DNativeProg* native;
+  unsigned long stamp;
+} S3DCProg;
+
+// One read-only storage buffer pending on the compute channel: an UPLOAD-heap
+// resource bound as an SRV. Rewritten in place only once the submission that may
+// still read it has completed (same rule as the vertex upload pool).
+typedef struct {
+  ID3D12Resource* res;
+  void* map;
+  UINT cap;                 // committed byte capacity (256-aligned)
+  UINT size;                // the payload's logical length
+  uint64_t fence;
+  int pending;
+} S3DStorageBuf;
 
 typedef struct {
   ID3D12Resource* buf;     // UPLOAD heap: written by the CPU, read by the IA
@@ -538,6 +588,18 @@ typedef struct S3DContext {
   UINT bcSlotBytes[S3D_FRAMES_IN_FLIGHT];
   UINT bcCur;                              // bump cursor into bcBuf (per frame)
   ID3D12Resource* zeroBuf;                 // bound for a declared block nothing uploaded
+  // ---- compute channel (M43) ----
+  ID3D12RootSignature* computeRootSig;
+  S3DTexture* uavDummy;                    // 1x1 rgba32f UAV target for unused table slots
+  S3DCProg cprogs[S3D_MAX_CPROGS];
+  int ncprogs;
+  int computeLive;                         // index into cprogs, -1 = none
+  int typedUavLoad;                        // D3D12_OPTIONS.TypedUAVLoadAdditionalFormats
+  unsigned char cstage[S3D_CB_REGION];     // CPU staging of the compute `$Globals`
+  S3DTexture* computeTex[S3D_MAX_CIMG];    // bound storage images by u-slot
+  S3DStorageBuf computeBuf[S3D_MAX_CSBUF]; // bound read-only storage buffers by t-slot
+  int computeBufUsed[S3D_MAX_CSBUF];
+  unsigned long cprogstamp;
   S3DProg progs[S3D_MAX_PROGRAMS];
   int nprogs;
   S3DProg keyless;
@@ -640,6 +702,7 @@ static void s3d_unbind_texture_everywhere(S3DTexture* t) {
     S3DContext* c = s3d_live[k];
     for (int i = 0; i < S3D_MAX_TEX; i++)
       if (c->textures[i] == t) { c->textures[i] = NULL; c->texHasMips[i] = 0; }
+    for (int i = 0; i < S3D_MAX_CIMG; i++) if (c->computeTex[i] == t) c->computeTex[i] = NULL;
     if (c->renderOverride == t) { c->renderOverride = NULL; c->boundRT = NULL; }
     for (int i = 0; i < 4; i++) if (c->rtSlots[i] == t) { c->rtSlots[i] = NULL; }
     for (int i = 0; i < 4; i++) if (c->boundRTs[i] == t) { c->boundRTs[i] = NULL; }
@@ -1017,6 +1080,73 @@ static int s3d_make_root_sig(S3DContext* c) {
   return 1;
 }
 
+// ---- compute root signature (M43) ------------------------------------------
+// Three root parameters, in this order:
+//   [0] CBV b0    -- the compute program's `$Globals` (the shim emits loose uniforms
+//                    there, exactly as it does for a vertex/fragment program)
+//   [1] UAV table -- typed storage images u0..u3. MUST be a descriptor table: D3D12
+//                    allows root descriptors for buffers only, never typed UAVs.
+//   [2] SRV table -- read-only ByteAddressBuffers t0..t3
+// FLAG_NONE (no input assembler). A compute PSO built against this signature cannot
+// be set on the graphics path and vice versa -- that separation is the point.
+static int s3d_make_compute_root_sig(S3DContext* c) {
+  D3D12_DESCRIPTOR_RANGE rng[2] = {};
+  rng[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+  rng[0].NumDescriptors = S3D_MAX_CIMG;
+  rng[0].BaseShaderRegister = 0;      // u0
+  rng[0].RegisterSpace = 0;
+  rng[0].OffsetInDescriptorsFromTableStart = 0;
+  rng[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  rng[1].NumDescriptors = S3D_MAX_CSBUF;
+  rng[1].BaseShaderRegister = 0;      // t0
+  rng[1].RegisterSpace = 0;
+  rng[1].OffsetInDescriptorsFromTableStart = 0;
+
+  D3D12_ROOT_PARAMETER p[3] = {};
+  p[S3D_CROOT_CB].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+  p[S3D_CROOT_CB].Descriptor.ShaderRegister = 0;   // b0
+  p[S3D_CROOT_CB].Descriptor.RegisterSpace = 0;
+  p[S3D_CROOT_CB].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  p[S3D_CROOT_UAV].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  p[S3D_CROOT_UAV].DescriptorTable.NumDescriptorRanges = 1;
+  p[S3D_CROOT_UAV].DescriptorTable.pDescriptorRanges = &rng[0];
+  p[S3D_CROOT_UAV].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  p[S3D_CROOT_SRV].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  p[S3D_CROOT_SRV].DescriptorTable.NumDescriptorRanges = 1;
+  p[S3D_CROOT_SRV].DescriptorTable.pDescriptorRanges = &rng[1];
+  p[S3D_CROOT_SRV].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+  D3D12_ROOT_SIGNATURE_DESC d = {};
+  d.NumParameters = 3;
+  d.pParameters = p;
+  d.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+  ID3DBlob* blob = NULL;
+  ID3DBlob* err = NULL;
+  HRESULT hr = D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
+  if (FAILED(hr) || blob == NULL) {
+    fprintf(stderr, "stage3d_d3d: SerializeRootSignature(compute) failed: %s\n",
+            err ? (const char*)err->GetBufferPointer() : "(no message)");
+    if (err) err->Release();
+    return 0;
+  }
+  hr = c->device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                      __uuidof(ID3D12RootSignature), (void**)&c->computeRootSig);
+  blob->Release();
+  if (err) err->Release();
+  if (FAILED(hr)) {
+    fprintf(stderr, "stage3d_d3d: CreateRootSignature(compute) failed: 0x%08lx\n", (unsigned long)hr);
+    return 0;
+  }
+  // Reading a typed UAV (imageLoad on rgba32f) needs this optional feature; writing
+  // does not. Queried once here so a read-capable kernel can say so up front instead
+  // of reading zeros on an old device.
+  D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
+  c->typedUavLoad = SUCCEEDED(c->device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof opts))
+                        && opts.TypedUAVLoadAdditionalFormats;
+  return 1;
+}
+
 // ---- textures --------------------------------------------------------------
 
 // `forced` overrides the historic two-format choice (BGRA8 / RGBA16F / D24S8): the
@@ -1025,7 +1155,7 @@ static int s3d_make_root_sig(S3DContext* c) {
 // DXGI_FORMAT_UNKNOWN keeps every pre-existing caller's behaviour.
 static S3DTexture* s3d_make_texture_fmt(S3DContext* c, int w, int h, int mips, int faces,
                                         int isRT, int isDepth, int fmtHalf,
-                                        DXGI_FORMAT forced) {
+                                        DXGI_FORMAT forced, int uav) {
   if (w <= 0 || h <= 0) return NULL;
   if (mips < 1) mips = 1;
   if (faces != 6) faces = 1;
@@ -1038,6 +1168,7 @@ static S3DTexture* s3d_make_texture_fmt(S3DContext* c, int w, int h, int mips, i
   t->owner = c;
   t->rtvSlot = -1;
   t->dsvSlot = -1;
+  t->uav = (uav && !isDepth) ? 1 : 0;
   // fmtHalf selects the RGBA16F surface used by Context3DTextureFormat.RGBA_HALF_FLOAT
   // (sampler-only and render-target alike). The format is part of the RESOURCE
   // descriptor -- immutable -- so it cannot be changed after creation; the drawing
@@ -1058,7 +1189,8 @@ static S3DTexture* s3d_make_texture_fmt(S3DContext* c, int w, int h, int mips, i
   d.SampleDesc.Count = 1;
   d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   d.Flags = isDepth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
-                    : (isRT ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+                    : (D3D12_RESOURCE_FLAGS)((isRT ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : 0u)
+                       | (t->uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : 0u));
 
   D3D12_HEAP_PROPERTIES hp = {};
   hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1119,7 +1251,7 @@ static S3DTexture* s3d_make_texture_fmt(S3DContext* c, int w, int h, int mips, i
 // except the rgbaHalfFloat paths wants.
 static S3DTexture* s3d_make_texture(S3DContext* c, int w, int h, int mips, int faces,
                                     int isRT, int isDepth) {
-  return s3d_make_texture_fmt(c, w, h, mips, faces, isRT, isDepth, 0, DXGI_FORMAT_UNKNOWN);
+  return s3d_make_texture_fmt(c, w, h, mips, faces, isRT, isDepth, 0, DXGI_FORMAT_UNKNOWN, 0);
 }
 
 // A texture object outlives a shared-device rebuild at the AS3 level. Revive its
@@ -1135,13 +1267,14 @@ static int s3d_revive_texture(S3DContext* c, S3DTexture* t) {
   S3DTexture* fresh = s3d_make_texture_fmt(c, t->width, t->height, t->mips, t->faces,
                                           t->isRT, t->isDepth,
                                           t->format == DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                          t->format);
+                                          t->format, t->uav);
   if (fresh == NULL) return 0;
   t->res = fresh->res;
   t->owner = c;
   t->state = fresh->state;
   t->rtvSlot = fresh->rtvSlot;
   t->dsvSlot = fresh->dsvSlot;
+  t->uav = fresh->uav;
   free(fresh);
   return 1;
 }
@@ -1843,11 +1976,13 @@ static int s3d_init_backend(S3DContext* c) {
   c->fenceEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
   if (c->fenceEvent == NULL) return s3d_init_fail("CreateEventA", (HRESULT)GetLastError());
   if (!s3d_make_heaps(c)) return 0;   // s3d_make_heaps reports its own failure
-  return s3d_make_root_sig(c);        // ... and so does s3d_make_root_sig
+  if (!s3d_make_root_sig(c)) return 0;        // ... and so does s3d_make_root_sig
+  return s3d_make_compute_root_sig(c);        // ... as does the compute signature
 }
 
 // Cleanup for the fatal paths inside s3d_create (defined below).
 void s3d_destroy(void* ctx);
+static void s3d_cprog_release(S3DCProg* cp);   // M43 compute program slot (defined with the compute channel)
 
 static int s3d_ensure_cb(S3DContext* c, int slot, int isFragment, UINT need) {
   ID3D12Resource** slotRes = isFragment ? &c->fcBuf[slot] : &c->vcBuf[slot];
@@ -1886,6 +2021,7 @@ void* s3d_create(int width, int height) {
   c->width = width > 0 ? width : 1;
   c->height = height > 0 ? height : 1;
   c->live = S3D_LIVE_NONE;
+  c->computeLive = -1;
   c->slot = 0;
   c->instanceCount = 1;
   c->clearR = c->clearG = c->clearB = 0.0f;
@@ -2040,6 +2176,15 @@ void s3d_destroy(void* ctx) {
   if (c->zeroBuf) c->zeroBuf->Release();
   for (int i = 0; i < c->nprogs; i++) s3d_prog_release(&c->progs[i]);
   s3d_prog_release(&c->keyless);
+  for (int i = 0; i < c->ncprogs; i++) s3d_cprog_release(&c->cprogs[i]);
+  c->ncprogs = 0;
+  for (int i = 0; i < S3D_MAX_CSBUF; i++) {
+    if (c->computeBuf[i].res != NULL) {
+      if (c->computeBuf[i].map) c->computeBuf[i].res->Unmap(0, NULL);
+      c->computeBuf[i].res->Release();
+      c->computeBuf[i].res = NULL;
+    }
+  }
   for (int i = 0; i < c->stageCacheN; i++) if (c->stageCache[i].blob) c->stageCache[i].blob->Release();
   c->stageCacheN = 0;
   s3d_free_texture(c, c->target);
@@ -2048,6 +2193,7 @@ void s3d_destroy(void* ctx) {
   c->nRtDepths = 0;
   c->rtDepth = NULL;
   s3d_free_texture(c, c->dummy);
+  if (c->uavDummy != NULL) { s3d_free_texture(c, c->uavDummy); c->uavDummy = NULL; }
   // c->renderOverride and c->textures[i] are BORROWED: their lifetime belongs to
   // the AS texture object (released by s3d_destroy_texture).
   s3d_wait_idle(c);
@@ -2059,6 +2205,7 @@ void s3d_destroy(void* ctx) {
   for (int i = 0; i < c->nblitPso; i++) if (c->blitPso[i]) c->blitPso[i]->Release();
   if (c->blitRtvHeap) c->blitRtvHeap->Release();
   if (c->rootSig) c->rootSig->Release();
+  if (c->computeRootSig) c->computeRootSig->Release();
   if (c->srvHeap) c->srvHeap->Release();
   if (c->smpHeap) c->smpHeap->Release();
   if (c->rtvHeap) c->rtvHeap->Release();
@@ -2252,6 +2399,10 @@ static void s3d_stamp_uploads(S3DContext* c, uint64_t v) {
     for (int i = 0; i < S3D_IBC_SLOTS; i++)
       if (c->ibc[i].pending) { c->ibc[i].pending = 0; c->ibc[i].fence = v; }
   }
+  // Compute storage buffers (M43): a buffer a submitted dispatch read is only
+  // rewritable once THAT submission completed (see s3d_compute_bind_storage_buffer).
+  for (int i = 0; i < S3D_MAX_CSBUF; i++)
+    if (c->computeBuf[i].pending) { c->computeBuf[i].pending = 0; c->computeBuf[i].fence = v; }
 }
 
 // The batch being recorded already holds this buffer's GPU virtual address, so it is
@@ -2738,7 +2889,7 @@ static int s3d_upload_region_half(S3DContext* c, S3DTexture* t, int w, int h, co
 void* s3d_texture_from_pixels_half(void* ctx, int width, int height, const void* rgba) {
   if (ctx == NULL || width <= 0 || height <= 0 || rgba == NULL) return NULL;
   S3DContext* c = (S3DContext*)ctx;
-  S3DTexture* t = s3d_make_texture_fmt(c, width, height, 1, 1, 0, 0, 1, DXGI_FORMAT_UNKNOWN);
+  S3DTexture* t = s3d_make_texture_fmt(c, width, height, 1, 1, 0, 0, 1, DXGI_FORMAT_UNKNOWN, 0);
   if (t == NULL) return NULL;
   if (!s3d_upload_region_half(c, t, width, height, rgba)) {
     s3d_free_texture(c, t);
@@ -2860,10 +3011,12 @@ static int s3d_compile_stage(S3DContext* c, const char* src, const char* entry, 
                              ID3DBlob** out, char* errbuf, int errbuf_size) {
   ID3DBlob* blob = NULL;
   ID3DBlob* errs = NULL;
-  const int isPs = (profile != NULL && profile[0] == 'p') ? 1 : 0;
+  // 0 = vs, 1 = ps, 2 = cs (M43). The kind is both part of the cache key and the
+  // discriminator: the same source text cannot be mistaken for another stage.
+  const int isPs = (profile != NULL && profile[0] == 'p') ? 1 : ((profile != NULL && profile[0] == 'c') ? 2 : 0);
   unsigned long long h = 1469598103934665603ULL;
   for (const char* p = src; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
-  h ^= (isPs ? 0x9E3779B97F4A7C15ULL : 0ULL) + 1ULL; h *= 1099511628211ULL;
+  h ^= (isPs == 1 ? 0x9E3779B97F4A7C15ULL : (isPs == 2 ? 0xC2B2AE3D27D4EB4FULL : 0ULL)) + 1ULL; h *= 1099511628211ULL;
   if (c != NULL) {
     for (int i = 0; i < c->stageCacheN; i++) {
       if (c->stageCache[i].hash != h || c->stageCache[i].ps != isPs) continue;
@@ -3729,6 +3882,9 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
     v->name[ln] = 0;
     v->kind = kinds ? kinds[i] : 0;
     v->stage = (stages && stages[i] == 0) ? 0 : 1;
+    // A compute program has ONE stage; the shim reports its bindings (including the
+    // storage kinds 5/6) with stage 2, and they all live in rv[0]/globalsSize[0].
+    if (np->isCompute) v->stage = 0;
     v->slot = slots ? slots[i] : 0;
   }
   np->layout = 1;
@@ -4135,6 +4291,486 @@ void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) 
   for (int i = 0; i < 8; i++) c->nativeColors[i] = (i < n) ? (S3DTexture*)colors[i] : NULL;
   c->nativeNColor = n;
   s3d_set_render_target(ctx, colors[0], (dtex == NULL && depth != NULL) ? 1 : 0);
+}
+
+// ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) --------------
+//
+// D3D12 gives compute its own root signature, its own PSO kind (cs_5_0) and its
+// own record route. A dispatch is recorded into a batch of its own: an open
+// graphics batch is closed first (so the draws before the dispatch are submitted,
+// queue-ordered before it), the bound storage images are transitioned to
+// UNORDERED_ACCESS for the duration of the dispatch and then back to
+// PIXEL_SHADER_RESOURCE -- the frame invariant the compositor and every later
+// draw rely on (see the header comment of this file).
+//
+// The translated compute source is HLSL from the shim: a `compute_main` entry,
+// the loose uniforms folded into `$Globals` (register b0), typed images at
+// `register(u0..)` and ByteAddressBuffers at `register(t0..)`.
+
+static void s3d_write_uav(S3DContext* c, UINT index, S3DTexture* t) {
+  D3D12_CPU_DESCRIPTOR_HANDLE h = c->srvHeap->GetCPUDescriptorHandleForHeapStart();
+  h.ptr += (SIZE_T)index * c->srvInc;
+  if (t == NULL || t->res == NULL) {
+    // Never reached from s3d_compute_dispatch (it substitutes c->uavDummy for every
+    // unused slot): a NULL-resource + NULL-desc UAV is an INVALID_CALL that removes
+    // the device (measured: debug layer "An UnorderedAccessView cannot be created
+    // from a NULL Resource and NULL Desc").
+    return;
+  }
+  D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+  ud.Format = t->format;
+  ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  ud.Texture2D.MipSlice = 0;
+  ud.Texture2D.PlaneSlice = 0;
+  c->device->CreateUnorderedAccessView(t->res, NULL, &ud, h);
+}
+
+// A raw (ByteAddressBuffer) view over a storage buffer's bytes: R32_TYPELESS with
+// the RAW flag, NumElements = byte count / 4 -- exactly what an HLSL
+// `ByteAddressBuffer b : register(tN)` expects to be bound to.
+static void s3d_write_srv_buf(S3DContext* c, UINT index, ID3D12Resource* res, UINT nbytes) {
+  D3D12_CPU_DESCRIPTOR_HANDLE h = c->srvHeap->GetCPUDescriptorHandleForHeapStart();
+  h.ptr += (SIZE_T)index * c->srvInc;
+  if (res == NULL) return;   // unused slots get c->zeroBuf from the caller, never a NULL view
+  D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
+  sd.Format = DXGI_FORMAT_R32_TYPELESS;
+  sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+  sd.Buffer.FirstElement = 0;
+  sd.Buffer.NumElements = (nbytes + 3u) / 4u;
+  sd.Buffer.StructureByteStride = 0;
+  sd.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+  c->device->CreateShaderResourceView(res, &sd, h);
+}
+
+static void s3d_cprog_release(S3DCProg* cp) {
+  if (cp == NULL) return;
+  if (cp->pso) cp->pso->Release();
+  if (cp->cs) cp->cs->Release();
+  if (cp->native) free(cp->native);
+  memset(cp, 0, sizeof *cp);
+}
+
+int s3d_compute_available(void* ctx) {
+  S3DContext* c = (S3DContext*)ctx;
+  // NULL ctx = the static capability query (Context3DNative.isComputeSupported),
+  // asked before any context exists: the answer is then a property of the BACKEND.
+  if (c == NULL) return 1;
+  return (c->device != NULL && c->computeRootSig != NULL) ? 1 : 0;
+}
+
+// Compile (or reuse) the compute program whose translated HLSL is `cs_src`, make it
+// the live compute program and return the reflection in c->nr. On a program CHANGE
+// both the staged `$Globals` and the storage bindings are cleared: a binding made
+// for another program's u0 is a stranger to this one, and the emitted C always
+// re-binds after a switch (as_shader_ensure_compute).
+int s3d_compute_use(void* ctx, const char* cs_src, char* err, int errcap) {
+  if (ctx == NULL || cs_src == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute use: no context or no source");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (c->device == NULL || c->computeRootSig == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute use: this context has no compute root signature");
+    return 0;
+  }
+  unsigned long long h = 1469598103934665603ULL;
+  for (const char* p = cs_src; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+  // Fast path: the same translated text (pointer + content) is already compiled.
+  for (int i = 0; i < c->ncprogs; i++) {
+    S3DCProg* e = &c->cprogs[i];
+    if (e->used && e->key == cs_src && e->hash == h) {
+      if (c->computeLive != i) {
+        c->computeLive = i;
+        memset(c->cstage, 0, sizeof c->cstage);
+        memset(c->computeTex, 0, sizeof c->computeTex);
+        memset(c->computeBufUsed, 0, sizeof c->computeBufUsed);
+      }
+      // The reflection pointer is SHARED with the graphics path (s3d_use overwrites
+      // c->nr), so a graphics draw in between leaves a vertex/fragment reflection
+      // here -- restore it on every use, not only on a program change.
+      c->nr = e->native;
+      e->stamp = ++c->cprogstamp;
+      return 1;
+    }
+  }
+  // Content-equal text from a different object: reuse the entry too (a program may be
+  // re-uploaded; the translated text is the whole key).
+  for (int i = 0; i < c->ncprogs; i++) {
+    S3DCProg* e = &c->cprogs[i];
+    if (e->used && e->hash == h) {
+      if (c->computeLive != i) {
+        c->computeLive = i;
+        memset(c->cstage, 0, sizeof c->cstage);
+        memset(c->computeTex, 0, sizeof c->computeTex);
+        memset(c->computeBufUsed, 0, sizeof c->computeBufUsed);
+      }
+      c->nr = e->native;
+      e->key = cs_src;
+      e->stamp = ++c->cprogstamp;
+      return 1;
+    }
+  }
+  // A free slot, or the LRU when the cache is full.
+  int idx = -1;
+  for (int i = 0; i < c->ncprogs; i++) if (!c->cprogs[i].used) { idx = i; break; }
+  if (idx < 0) {
+    if (c->ncprogs < S3D_MAX_CPROGS) idx = c->ncprogs++;
+    else {
+      idx = 0;
+      for (int i = 1; i < c->ncprogs; i++) if (c->cprogs[i].stamp < c->cprogs[idx].stamp) idx = i;
+      s3d_cprog_release(&c->cprogs[idx]);
+    }
+  }
+  ID3DBlob* cs = NULL;
+  // cs_5_1, not cs_5_0: the shim emits `register(u0, space0)` (register spaces are a
+  // 5.1 feature), and fxc rejects `space` for 5.0 with X3721.
+  if (!s3d_compile_stage(c, cs_src, "compute_main", "cs_5_1", &cs, err, errcap)) {
+    if (err != NULL && errcap > 0 && err[0] == 0) snprintf(err, (size_t)errcap, "cs_5_1 compile failed");
+    return 0;
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {};
+  cd.pRootSignature = c->computeRootSig;
+  cd.CS.pShaderBytecode = cs->GetBufferPointer();
+  cd.CS.BytecodeLength = cs->GetBufferSize();
+  ID3D12PipelineState* pso = NULL;
+  const HRESULT hr = c->device->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void**)&pso);
+  if (FAILED(hr) || pso == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "CreateComputePipelineState failed: 0x%08lx", (unsigned long)hr);
+    fprintf(stderr, "stage3d_d3d: CreateComputePipelineState failed: 0x%08lx\n", (unsigned long)hr);
+    fflush(stderr);
+    cs->Release();
+    return 0;
+  }
+  S3DNativeProg* np = (S3DNativeProg*)calloc(1, sizeof(S3DNativeProg));
+  if (np == NULL) {
+    cs->Release(); pso->Release();
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "out of memory caching the compute reflection");
+    return 0;
+  }
+  np->isCompute = 1;
+  s3d_native_reflect_stage(np, cs, 0);
+  // Explicit uniform blocks on the compute channel are not on the seam yet (the
+  // compute root signature carries ONE CBV, for `$Globals`). Refuse, do not mis-bind.
+  if (np->blkn[0] > 0) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap, "compute shader: explicit uniform block `%s` is not supported on the compute channel yet -- declare its uniforms as loose uniforms (the shim folds those into $Globals)",
+               np->blk[0][0].name);
+    }
+    free(np); cs->Release(); pso->Release();
+    return 0;
+  }
+  if (c->computeLive >= 0 && c->computeLive < S3D_MAX_CPROGS && c->computeLive != idx) {
+    // switching to another program (handled below after storing)
+  }
+  S3DCProg* e = &c->cprogs[idx];
+  e->used = 1;
+  e->key = cs_src;
+  e->hash = h;
+  e->cs = cs;
+  e->pso = pso;
+  e->native = np;
+  e->stamp = ++c->cprogstamp;
+  c->computeLive = idx;
+  c->nr = np;
+  memset(c->cstage, 0, sizeof c->cstage);
+  memset(c->computeTex, 0, sizeof c->computeTex);
+  memset(c->computeBufUsed, 0, sizeof c->computeBufUsed);
+  if (s3d_env("ASC_S3D_DUMP")) {
+    fprintf(stderr, "S3DC(d3d) globals=%u slots=%d\n", (unsigned)np->globalsSize[0], np->nvar);
+    fflush(stderr);
+  }
+  return 1;
+}
+
+// Stage one uniform of the live compute program into the CPU-side `$Globals` copy.
+// The lookup mirrors s3d_native_uniform: kind 1 (UNIFORM), stage 0 (a compute
+// program's single stage), slot = the compiler's enum slot.
+int s3d_compute_uniform(void* ctx, int slot, const float* f, int nfloats, char* err, int errcap) {
+  if (ctx == NULL || f == NULL || nfloats <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform: no context, no payload, or an empty payload");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (slot < 0 || slot >= S3D_MAX_NRV) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform slot %d is outside this backend's 0..%d range", slot, S3D_MAX_NRV - 1);
+    return 0;
+  }
+  // Resolve from the COMPUTE LIVE slot, not c->nr: c->nr is the shared reflection
+  // pointer and the graphics path overwrites it on every useProgram.
+  if (c->computeLive < 0 || c->computeLive >= S3D_MAX_CPROGS || !c->cprogs[c->computeLive].used) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform: no compute program is live");
+    return 0;
+  }
+  S3DNativeProg* np = c->cprogs[c->computeLive].native;
+  if (np == NULL || !np->isCompute) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute uniform: no compute program is live");
+    return 0;
+  }
+  S3DNativeVar* v = NULL;
+  for (int i = 0; i < np->nvar; i++) {
+    if (np->var[i].kind == 1 && np->var[i].stage == 0 && np->var[i].slot == slot) { v = &np->var[i]; break; }
+  }
+  if (v == NULL || !v->found) {
+    static int warned = 0;
+    if (!warned) {
+      warned = 1;
+      fprintf(stderr, "stage3d_d3d: compute uniform %s slot %d is not in the compute `$Globals` -- the write is dropped\n",
+              v ? v->name : "(undeclared)", slot);
+      fflush(stderr);
+    }
+    return 1;
+  }
+  UINT n = (UINT)nfloats * 4u;
+  if (v->bytes != 0 && n > v->bytes) n = v->bytes;
+  if ((UINT)v->offset + n > (UINT)S3D_CB_REGION) {
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap, "compute uniform '%s' does not fit the %d-byte `$Globals` staging region (offset %u + %u bytes)",
+               v->name, (int)S3D_CB_REGION, (unsigned)v->offset, (unsigned)n);
+    }
+    return 0;
+  }
+  memcpy(c->cstage + v->offset, f, n);
+  return 1;
+}
+
+// Bind a storage image to the LIVE compute program's u<slot>. The caller (emit) has
+// already run as_shader_ensure_compute, so the live program is the one the binding
+// is for. A texture that cannot carry a UAV (depth, or a legacy surface made
+// without ALLOW_UNORDERED_ACCESS) is refused loudly rather than bound to nothing.
+void s3d_compute_bind_storage_texture(void* ctx, int slot, void* tex) {
+  if (ctx == NULL) return;
+  S3DContext* c = (S3DContext*)ctx;
+  if (slot < 0 || slot >= S3D_MAX_CIMG) {
+    fprintf(stderr, "stage3d_d3d: compute storage image slot u%d is outside this backend's 0..%d range; not bound\n",
+            slot, S3D_MAX_CIMG - 1);
+    fflush(stderr);
+    return;
+  }
+  S3DTexture* t = (S3DTexture*)tex;
+  if (t != NULL && (!t->uav || t->isDepth)) {
+    fprintf(stderr, "stage3d_d3d: compute storage image u%d: the texture has no UAV (a depth texture, or one created without ALLOW_UNORDERED_ACCESS); not bound\n", slot);
+    fflush(stderr);
+    return;
+  }
+  c->computeTex[slot] = t;
+}
+
+// Stage a read-only storage buffer's bytes into an UPLOAD-heap resource bound as a
+// raw SRV. Grow-only with a deferred release of the old resource: a buffer the
+// previous submission may still read is never overwritten in place.
+int s3d_compute_bind_storage_buffer(void* ctx, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+  if (ctx == NULL || bytes == NULL || nbytes <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer: no context, no payload, or an empty payload");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  if (slot < 0 || slot >= S3D_MAX_CSBUF) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer slot t%d is outside this backend's 0..%d range", slot, S3D_MAX_CSBUF - 1);
+    return 0;
+  }
+  S3DStorageBuf* b = &c->computeBuf[slot];
+  const UINT need = s3d_align256((UINT)nbytes);
+  const int reusable = (b->res != NULL && b->cap >= need
+                        && (b->fence == 0 || c->fence == NULL || c->fence->GetCompletedValue() >= b->fence));
+  if (reusable) {
+    memcpy(b->map, bytes, (size_t)nbytes);
+    if (need > (UINT)nbytes) memset((char*)b->map + nbytes, 0, (size_t)(need - (UINT)nbytes));
+    b->size = (UINT)nbytes;
+    b->pending = 1;
+    c->computeBufUsed[slot] = 1;
+    return 1;
+  }
+  D3D12_HEAP_PROPERTIES hp = {};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = need;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource* res = NULL;
+  const HRESULT hr = c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                        __uuidof(ID3D12Resource), (void**)&res);
+  if (FAILED(hr) || res == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer t%d: CreateCommittedResource(%u bytes) failed: 0x%08lx", slot, need, (unsigned long)hr);
+    return 0;
+  }
+  void* map = NULL;
+  D3D12_RANGE rr = { 0, 0 };
+  if (FAILED(res->Map(0, &rr, &map)) || map == NULL) {
+    res->Release();
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute storage buffer t%d: Map failed", slot);
+    return 0;
+  }
+  memcpy(map, bytes, (size_t)nbytes);
+  if (need > (UINT)nbytes) memset((char*)map + nbytes, 0, (size_t)(need - (UINT)nbytes));
+  if (b->res != NULL) s3d_defer_release(c, (IUnknown*)b->res);
+  b->res = res;
+  b->map = map;
+  b->cap = need;
+  b->size = (UINT)nbytes;
+  b->fence = 0;
+  b->pending = 1;
+  c->computeBufUsed[slot] = 1;
+  return 1;
+}
+
+// Record one Dispatch. The group counts come from the caller, the thread-group size
+// is baked into the CS ([numthreads]) by the shim -- lx/ly/lz are already-reflected
+// values and are unused here on purpose.
+int s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int lz, char* err, int errcap) {
+  (void)lx; (void)ly; (void)lz;
+  if (ctx == NULL) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (gx <= 0 || gy <= 0 || gz <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: group counts must all be >= 1 (got %d x %d x %d)", gx, gy, gz);
+    return 0;
+  }
+  if (c->computeLive < 0 || c->computeLive >= S3D_MAX_CPROGS || !c->cprogs[c->computeLive].used) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: no compute program is live");
+    return 0;
+  }
+  S3DCProg* cp = &c->cprogs[c->computeLive];
+  S3DNativeProg* np = cp->native;
+  if (np == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: the live compute program has no reflection");
+    return 0;
+  }
+  // Every storage resource the program DECLARES must be bound: dispatching with an
+  // unbound u/t register is a shader/backend mismatch, not a soft default.
+  for (int i = 0; i < np->nvar; i++) {
+    S3DNativeVar* v = &np->var[i];
+    if (v->kind == S3D_KIND_STORAGE_IMAGE) {
+      if (v->slot < 0 || v->slot >= S3D_MAX_CIMG || c->computeTex[v->slot] == NULL) {
+        if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: storage image u%d (`%s`) is not bound -- call bindStorageTexture first", v->slot, v->name);
+        return 0;
+      }
+    } else if (v->kind == S3D_KIND_STORAGE_BUFFER) {
+      if (v->slot < 0 || v->slot >= S3D_MAX_CSBUF || !c->computeBufUsed[v->slot] || c->computeBuf[v->slot].res == NULL) {
+        if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: storage buffer t%d (`%s`) is not bound -- call bindStorageBuffer first", v->slot, v->name);
+        return 0;
+      }
+    }
+  }
+  // Close any open graphics batch so its draws are submitted before the dispatch,
+  // then record the dispatch in a batch of its own.
+  if (c->listOpen) s3d_batch_end(c, 0);
+  if (!s3d_batch_begin(c)) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: could not open a command list");
+    return 0;
+  }
+  // (1) transition every bound storage image to UNORDERED_ACCESS
+  for (int s = 0; s < S3D_MAX_CIMG; s++) {
+    S3DTexture* t = c->computeTex[s];
+    if (t == NULL || t->res == NULL) continue;
+    if (t->state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+      D3D12_RESOURCE_BARRIER b = {};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = t->res;
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b.Transition.StateBefore = t->state;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      c->list->ResourceBarrier(1, &b);
+      t->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+  }
+  // (2) upload the staged `$Globals` into a fresh region of the slot's fragment CB
+  //     buffer (compute has no second stage, so the fragment slot is simply the one
+  //     this context already grows and waits on)
+  if (!s3d_ensure_cb(c, c->slot, 1, S3D_CB_BYTES)) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: constant buffer allocation failed");
+    s3d_batch_end(c, 0);
+    return 0;
+  }
+  if (c->cbCurF + (UINT)S3D_CB_REGION > (UINT)S3D_CB_BYTES) c->cbCurF = 0;
+  const UINT off = c->cbCurF;
+  c->cbCurF = off + (UINT)S3D_CB_REGION;
+  s3d_wait_slot(c, c->slot);   // the previous submission on this slot may still read it
+  {
+    char* base = (char*)c->fcMap[c->slot];
+    if (base == NULL) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: constant buffer is not mapped");
+      s3d_batch_end(c, 0);
+      return 0;
+    }
+    memcpy(base + off, c->cstage, (size_t)S3D_CB_REGION);
+  }
+  // (3) descriptor tables: u0..u3 (typed UAVs) then t0..t3 (raw SRVs) as ONE block.
+  // Every slot gets a VALID view: an unused UAV slot points at a 1x1 rgba32f dummy
+  // and an unused SRV slot at the always-zero buffer. (A NULL view removes the device.)
+  if (c->uavDummy == NULL) {
+    c->uavDummy = s3d_make_texture_fmt(c, 1, 1, 1, 1, 0, 0, 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
+  }
+  if (!s3d_ensure_zero_buf(c)) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "compute dispatch: the zero buffer could not be created");
+    s3d_batch_end(c, 0);
+    return 0;
+  }
+  const UINT descBase = s3d_srv_block_n(c, (UINT)(S3D_MAX_CIMG + S3D_MAX_CSBUF));
+  for (int s = 0; s < S3D_MAX_CIMG; s++)
+    s3d_write_uav(c, descBase + (UINT)s, c->computeTex[s] != NULL ? c->computeTex[s] : c->uavDummy);
+  for (int s = 0; s < S3D_MAX_CSBUF; s++) {
+    S3DStorageBuf* b = &c->computeBuf[s];
+    if (c->computeBufUsed[s] && b->res != NULL) s3d_write_srv_buf(c, descBase + (UINT)(S3D_MAX_CIMG + s), b->res, b->size);
+    else s3d_write_srv_buf(c, descBase + (UINT)(S3D_MAX_CIMG + s), c->zeroBuf, 256);
+  }
+  D3D12_GPU_DESCRIPTOR_HANDLE uavH = c->srvHeap->GetGPUDescriptorHandleForHeapStart();
+  uavH.ptr += (SIZE_T)descBase * c->srvInc;
+  D3D12_GPU_DESCRIPTOR_HANDLE srvH = uavH;
+  srvH.ptr += (SIZE_T)S3D_MAX_CIMG * c->srvInc;
+  ID3D12DescriptorHeap* heaps[1] = { c->srvHeap };
+  c->list->SetDescriptorHeaps(1, heaps);
+  c->list->SetComputeRootSignature(c->computeRootSig);
+  c->list->SetComputeRootConstantBufferView(S3D_CROOT_CB,
+                                            c->fcBuf[c->slot]->GetGPUVirtualAddress() + off);
+  c->list->SetComputeRootDescriptorTable(S3D_CROOT_UAV, uavH);
+  c->list->SetComputeRootDescriptorTable(S3D_CROOT_SRV, srvH);
+  c->list->SetPipelineState(cp->pso);
+  c->list->Dispatch((UINT)gx, (UINT)gy, (UINT)gz);
+  // (4) back to the state every later draw and the compositor expect
+  for (int s = 0; s < S3D_MAX_CIMG; s++) {
+    S3DTexture* t = c->computeTex[s];
+    if (t == NULL || t->res == NULL) continue;
+    if (t->state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+      D3D12_RESOURCE_BARRIER b = {};
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = t->res;
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      c->list->ResourceBarrier(1, &b);
+      t->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+  }
+  c->list->SetComputeRootSignature(NULL);
+  s3d_batch_end(c, 0);
+  if (s3d_env("ASC_COMPUTE_DEBUG")) {
+    s3d_wait_idle(c);
+    fprintf(stderr, "S3DC dispatch %dx%dx%d removed=0x%08lx\n", gx, gy, gz,
+            (unsigned long)c->device->GetDeviceRemovedReason());
+    ID3D12InfoQueue* iq = NULL;
+    if (SUCCEEDED(c->device->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&iq)) && iq != NULL) {
+      const UINT64 n = iq->GetNumStoredMessages();
+      fprintf(stderr, "S3DC infoqueue: %llu message(s)\n", (unsigned long long)n);
+      for (UINT64 i = 0; i < n; i++) {
+        SIZE_T len = 0;
+        iq->GetMessage(i, NULL, &len);
+        if (len == 0) continue;
+        D3D12_MESSAGE* m = (D3D12_MESSAGE*)malloc(len);
+        if (m != NULL && SUCCEEDED(iq->GetMessage(i, m, &len)))
+          fprintf(stderr, "  D3D12[%llu]: %s\n", (unsigned long long)i, (const char*)m->pDescription);
+        free(m);
+      }
+      iq->ClearStoredMessages();
+      iq->Release();
+    }
+    fflush(stderr);
+  }
+  return 1;
 }
 
 // ---- native textures -------------------------------------------------------
@@ -4660,7 +5296,7 @@ void* s3d_create_texture_fmt(void* ctx, int width, int height, int fmtId,
   // (INVALID_CALL, reported at the NEXT CreateCommittedResource). The back buffer
   // depth avoids this by passing isRT=0; do the same for any depth format.
   S3DTexture* t = s3d_make_texture_fmt(c, width, height, mips, 1, (renderable && !isDepth) ? 1 : 0,
-                                       isDepth, 0, fmt);
+                                       isDepth, 0, fmt, !isDepth);
   if (t != NULL) t->hasChain = (mips > 1) ? 1 : 0;
   return (void*)t;
 }
@@ -4792,7 +5428,7 @@ void* s3d_create_render_texture_fmt(void* ctx, int width, int height, int isHalf
   // drawTriangles renders into it while it is the render override, and setTextureAt
   // can later sample it as fsN.
   return (void*)s3d_make_texture_fmt(c, width, height, 1, 1, 1, 0, isHalf ? 1 : 0,
-                                     DXGI_FORMAT_UNKNOWN);
+                                     DXGI_FORMAT_UNKNOWN, 1);
 }
 
 // Bytes of texture this backend will attempt in ONE allocation: what is left of the

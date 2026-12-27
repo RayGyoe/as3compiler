@@ -2966,6 +2966,59 @@ void s3d_flush_all_async(void) {
   glFlush();
 }
 
+// ---- compute channel (M43, docs/gpu-compute-design.md) --------------------
+//
+// WebGL2 has NO compute shaders: the GLES 3.0 spec defines no compute stage, and
+// the extensions that exist (transform feedback, draw_buffers) have a different
+// binding shape from image2D + storage buffers. So the capability query answers
+// 0, every entry point refuses with a sentence that names the reason, and
+// nothing pretends to run -- the same rule the native channel follows on a
+// backend that lacks it (AGENTS.md §0 / §1.5).
+//
+// The symbols still exist so the generated C links identically on all three
+// backends (runtime.ts declares them unconditionally under ASC_HAS_NATIVE_SHADER).
+int s3d_compute_available(void* ctx) {
+  (void)ctx;
+  return 0;
+}
+
+int s3d_compute_use(void* ctx, const char* cs, char* err, int errcap) {
+  (void)ctx; (void)cs;
+  const char* msg = "compute shaders are not available in WebGL2 (the API has no compute stage)";
+  if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "stage3d_webgl: %s", msg);
+  fprintf(stderr, "stage3d_webgl: %s\n", msg);
+  fflush(stderr);
+  return 0;
+}
+
+int s3d_compute_uniform(void* ctx, int slot, const float* f, int nfloats, char* err, int errcap) {
+  (void)ctx; (void)slot; (void)f; (void)nfloats;
+  if (err != NULL && errcap > 0) {
+    snprintf(err, (size_t)errcap, "compute uniform: WebGL2 has no compute stage (s3d_compute_available() is 0)");
+  }
+  return 0;
+}
+
+void s3d_compute_bind_storage_texture(void* ctx, int slot, void* tex) {
+  (void)ctx; (void)slot; (void)tex;
+}
+
+int s3d_compute_bind_storage_buffer(void* ctx, int slot, const void* bytes, int nbytes, char* err, int errcap) {
+  (void)ctx; (void)slot; (void)bytes; (void)nbytes;
+  if (err != NULL && errcap > 0) {
+    snprintf(err, (size_t)errcap, "compute storage buffer: WebGL2 has no compute stage (s3d_compute_available() is 0)");
+  }
+  return 0;
+}
+
+int s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int lz, char* err, int errcap) {
+  (void)ctx; (void)gx; (void)gy; (void)gz; (void)lx; (void)ly; (void)lz;
+  if (err != NULL && errcap > 0) {
+    snprintf(err, (size_t)errcap, "compute dispatch: WebGL2 has no compute stage (s3d_compute_available() is 0)");
+  }
+  return 0;
+}
+
 }  // extern "C"
 
 #else  // !__EMSCRIPTEN__
