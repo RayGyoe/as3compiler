@@ -1113,6 +1113,46 @@ table with the vertex streams), so a 35-uniform material would be refused there 
 moved into one constant/argument buffer; there is no macOS toolchain on this host, so it is recorded as a known
 limitation rather than changed blind.
 
+#### 6.25.7 The WebGL2 program pool 16 -> 128 (stage 502)
+
+The first fps measurement after the web sweep was green: `nyc-m36` ran at **2.7 fps** on the web (59.6 fps on
+D3D12 native), while every simple demo (rotating-cube, scene-m20, ocean-m34 ...) held 60 fps -- so not "wasm is
+slow", but one path of this one scene. Toggling shadows / reflection / HUD+minimap changed nothing, so not one
+pass either. A CDP CPU profile put 65% in `getShaderParameter` and 18% in `getProgramParameter` (with
+`shaderSource` / `getActiveUniform` / `deleteProgram` also listed) => shaders were being compiled every frame.
+Counting the GL calls: 1754 `glCreateProgram` / 3508 `glCompileShader` in ~5 s against 1960 draws.
+
+Root cause: `S3D_MAX_PROGRAMS` was still **16** on WebGL2 and Metal (D3D12 had 96 since the 2026-11-14 bug;
+nyc has grown from 31 native materials to 39 mirrored + 55 native = **94** live programs). An LRU smaller than
+the live set does not degrade, it thrashes: a cyclic walk over N > cap always evicts the entry the walk is
+about to reuse, so every draw re-links.
+
+Fix: `S3D_MAX_PROGRAMS` 16 -> **128** in `stage3d_webgl.cc` and `stage3d_glue.mm` (~270 KB per context).
+Measured: the same page holds **60.3 fps** (rAF-capped), 134 `glCreateProgram` in the whole run
+(`glCompileShader` 3508 -> 268). The `stage3d/program-cache` pin moved from `#define S3D_MAX_PROGRAMS 16` to
+">= 96" for all three arms. **Metal is aligned in source only -- not verifiable on this host.**
+
+#### 6.25.8 The WebGL2 stream / index cache (stage 502)
+
+After the pool fix: 2.7 -> **36.9 fps**; the frame was still CPU bound (~27 ms, profile saturated). With debug
+names (`c-flags: ["-g"]` through `--manifest` -- `--air-app` rewrites build.json and drops a hand edit):
+`__memcpy` 36% inside `s3d_bind_vertex_words` and `glBufferData` 12.3%, stack `Context3DNative_drawTriangles →
+Context3D_submit_ex → s3d_bind_vertex_words → __memcpy`; 141817 `glBufferData` in ~10 s (~384 per frame).
+The seam said so itself: "no caching on this arm" -- every draw de-interleaved into a malloc'd float array
+and re-uploaded it; the D3D12 arm has carried `S3D_VBC_SLOTS 2048` + `S3D_IBC_SLOTS 512` since its VB cache.
+
+Fix: the D3D12 key semantics (buffer pointer + content serial + binding signature) ported to GL -- `S3DWebVbc` /
+`S3DWebIbc` tables (2048 / 512, 16-slot linear probe, never evicting; a full window falls back to the old
+per-draw upload), a hit only repoints `c->vbo[stream]` / `c->ibo`, a new serial re-uploads into the same GL
+buffer, and the uncached path uses its own `vboScratch[]` / `iboScratch` buffers (it used to write
+`c->vbo[stream]`, which would now overwrite a buffer a cache hit points at). No fence bookkeeping: GL commands
+are ordered and rewriting an in-flight buffer with glBufferData is what the old path already did every frame.
+
+Measured: nyc-m36 web **60.2 fps** (worst gap 17 ms), `glBufferData` 141817 -> 7882; `endtime-m37` 33 -> 60 fps;
+eight more sampled demos all 60 fps; full web rebuild 31/31, `verify-web` 31/31 PASS, 10 native demos OK.
+New unit group `stage3d/webgl-stream-cache` (7 pins). **The Metal arm is still `(void)key; (void)serial;
+// no caching on this arm`** (no macOS toolchain here -- not changed blind) and is pinned as a known gap.
+
 ---
 
 ## 7. AS side (asaot3d) work list

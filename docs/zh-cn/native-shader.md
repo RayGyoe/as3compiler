@@ -1102,6 +1102,53 @@ Stage3DApp frame error: Context3DNative.setUniform: the backend refused 'toneMap
 见该文件头注释），nyc-m36 这种 35-uniform 材质在 Metal 臂上同样会被拒——不是改一个宏能修的（要把松散 uniform 收进
 一个常量缓冲 / argument buffer）。本机没有 macOS 工具链无法验证，登记为已知限制。
 
+#### 6.25.7 WebGL2 臂的程序池 16 → 128（阶段五百零二）
+
+web 全量验收 31/31 PASS 之后第一次量帧率：`nyc-m36` 的 web 页 **2.7 fps**（同一场景 D3D12 原生 59.6 fps）——
+但简单 demo（rotating-cube、scene-m20、ocean-m34…）都是 60 fps，所以不是「wasm 慢」，是 nyc 这一条场景路径。
+用 `G` / `R` / `H` `M` 关掉阴影 / 反射 / HUD+小地图，帧率不动 ⇒ 也不是某一个 pass。
+
+CPU profile（CDP `Profiler`，无符号表也认得出 GL 调用）：65% 在 `getShaderParameter`、18% 在
+`getProgramParameter`，`shaderSource` / `getActiveUniform` / `deleteProgram` 都在榜上 ⇒ 每帧在重编 shader。
+往 GL 里数：~5 s 内 `glCreateProgram` 1754 次、`glCompileShader` 3508 次，而 draw 只有 1960 次 ——
+几乎一 draw 一程序。
+
+根因：`S3D_MAX_PROGRAMS` 在 WebGL2 与 Metal 臂仍是 **16**（D3D12 早已是 96，其注释写「nyc-m36 实测 35 个
+程序」；那时 nyc 只有 31 个原生材质，后来是「39 mirrored + 55 native」= **94** 个程序）。LRU 比活跃集小
+不会「变慢」而是**抖动**：循环访问 N > cap 永远驱逐下一步要用的那个，于是每个 draw 重新 link
+（与 D3D12 2026-11-14 那次的失效模式相同，只是那边是 DXC/PSO、这边是 GL 驱动）。
+
+改法：`stage3d_webgl.cc` 与 `stage3d_glue.mm` 的 `S3D_MAX_PROGRAMS` 16 → **128**（每槽 `uniVC`/`uniFC`
+2 KB ⇒ 128 槽 ≈ 270 KB/上下文）。验收：同一页面 **60.3 fps**（rAF 60 封顶），整轮 `glCreateProgram`
+134 次（compileShader 3508 → 268），`getShaderParameter` 一类掉出榜单。单测 `stage3d/program-cache`
+的 pin 从 `#define S3D_MAX_PROGRAMS 16` 改成「≥ 96」（三臂同一下界）。**Metal 同值对齐但本机无法验证**。
+
+#### 6.25.8 WebGL2 臂的流/索引缓冲缓存（阶段五百零二）
+
+程序池修完 2.7 → **36.9 fps**，剩余差距仍在 CPU（每帧 ~27 ms，profile 100% 忙）。这次带符号表
+（`--manifest` 叠 `c-flags: ["-g"]`；注意 `--air-app` 每次重写 build.json，直接改它会被冲掉）：
+`__memcpy` 36%（在 `s3d_bind_vertex_words` 里）+ `glBufferData` 12.3%，栈
+`Context3DNative_drawTriangles → Context3D_submit_ex → s3d_bind_vertex_words → __memcpy`。
+数数：~10 s 里 `glBufferData` **141817** 次（≈ 384 次/帧）。根因就在 seam 自己的注释上：
+「no caching on this arm」—— 每 draw 把交错 words 反交错进 malloc 的临时 float 数组再整段上传；
+D3D12 自 VB cache 那一轮就有 `S3D_VBC_SLOTS 2048` + `S3D_IBC_SLOTS 512` 的持久缓存。
+
+改法：把 D3D12 的键语义（buffer 指针 + 内容 serial + 绑定签名）搬到 GL：
+- `S3DWebVbc` / `S3DWebIbc` 两张表（2048 / 512，16 槽线性探测，永不驱逐；窗满回退到旧的每 draw
+  上传，不丢 draw）；
+- 命中只把 `c->vbo[stream]` / `c->ibo` 指向该项（`s3d_draw` 每 draw 从它们 rebind 属性指针与 EBO，
+  所以这就是 rebind）；serial 变了就**原地**重传进同一个 GL buffer（动态流不涨槽位）；
+- 旧的每 draw 上传路径改用 `vboScratch[]` / `iboScratch` 独立缓冲（它以前写的是 `c->vbo[stream]`，
+  缓存上线后会把某个命中项正指着的 buffer 覆盖掉）；`s3d_destroy` 一并释放。
+- GL 不需要 D3D 的 fence/pending 账本：命令在单一上下文里有序，`glBufferData` 重写仍在飞的 buffer
+  本来就是旧路径每帧在做的事（驱动保副本）。
+
+验收：nyc-m36 web **60.2 fps**（worst gap 17 ms），`glBufferData` 141817 → 7882；`endtime-m37`
+33 → 60 fps；另 8 个抽样 demo 全部 60 fps；web 全量重编 31/31、`verify-web` 31/31 PASS、原生
+10 demo 回归 OK。单测新组 `stage3d/webgl-stream-cache`（7 条）。**Metal 臂仍是
+`(void)key; (void)serial;   // no caching on this arm`**（本机无 macOS 工具链，不盲改），
+在 `stage3d/webgl-stream-cache` 里钉成「已知缺口」。
+
 ---
 
 ## 7. AS 侧（asaot3d）要动的清单

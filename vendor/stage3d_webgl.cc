@@ -219,7 +219,19 @@ struct S3DContext;
 // was also 512 glGetUniformLocation string lookups + a glDeleteProgram per draw.
 // The compiled program is therefore cached per Program3D identity and merely
 // SELECTED on a switch (see s3d_compile), exactly like AIR's program bind.
-#define S3D_MAX_PROGRAMS 16
+//
+// 16 -> 128 (stage 501). The pool is an LRU, and an LRU smaller than the live set
+// does not degrade: a cyclic walk over N > cap evicts the entry the walk is about to
+// reuse, so EVERY draw re-links. Measured on the web build of apps/nyc-m36 (the
+// first demo that uses more than a handful of programs on this arm: 55 native
+// materials + 39 mirrored AGAL materials): 1754 glCreateProgram / 3508 glCompileShader
+// in ~5 s against 1960 draws, 65% of the CPU profile in getShaderParameter /
+// getProgramParameter, 2.7 fps -- while the same scene runs 59.6 fps on D3D12 (whose
+// pool is 96). 128 leaves room for the whole live set plus the one-off programs a
+// render-to-texture pass adds; each slot carries uniVC/uniFC (2 KB), so 128 is ~270 KB
+// per context and costs nothing until programs exist. If a scene ever needs more
+// than this the refusal is silent thrash again -- watch glCreateProgram, not fps.
+#define S3D_MAX_PROGRAMS 128
 
 struct S3DProgramCache {
   void* key;              // Program3D identity (never cleared: the slot's name)
@@ -231,6 +243,47 @@ struct S3DProgramCache {
   int ncolor;             // MRT：该片元程序的输出数（stash/load 随迁）
   unsigned long stamp;    // LRU stamp
 };
+
+// ---- stream / index GPU cache (s3d_bind_vertex_words / s3d_bind_index_words) ----
+//
+// The D3D12 arm has carried this since its VB cache (S3D_VBC_SLOTS / S3D_IBC_SLOTS in
+// stage3d_d3d.cc); THIS arm used to de-interleave and re-upload every vertex stream on
+// EVERY draw ("no caching on this arm"). Measured on the web build of apps/nyc-m36 once
+// the program pool was big enough to stop re-linking: the frame then sat 36% in
+// __memcpy inside s3d_bind_vertex_words and 12% in glBufferData (141k glBufferData per
+// ~10 s against 18929 + 4741 draws), at 37 fps.
+//
+// One entry is the de-interleaved float copy of ONE attribute of ONE VertexBuffer3D.
+// key is the buffer identity, serial its content serial, plus the binding signature
+// (stream, stride, offset, components, bytes4, startVertex, numVertices). A hit is a
+// rebind (c->vbo[stream] is pointed at the entry, which is all s3d_draw reads); a new
+// serial on the same binding re-uploads into the SAME GL buffer (a dynamic stream would
+// otherwise take a fresh slot every frame); a fresh binding takes the first empty slot
+// in a 16-wide probe window. The table never evicts -- like the D3D12 one -- and a full
+// window falls back to the old per-draw upload, never to a dropped draw.
+//
+// No fence bookkeeping: GL commands are ordered on this one context, and rewriting a
+// buffer with glBufferData while an earlier draw still references it is exactly what the
+// old per-stream VBO already did every frame (the driver keeps the in-flight copy).
+#define S3D_VBC_SLOTS 2048
+typedef struct {
+  int used;
+  const void* key;        // VertexBuffer3D identity
+  unsigned serial;        // its content serial
+  int stream, stride, offset, components, bytes4, sv, nv;
+  GLuint vbo;             // owned by the entry
+  int capFloats;          // the last upload size, for the stats probe
+} S3DWebVbc;
+
+#define S3D_IBC_SLOTS 512
+typedef struct {
+  int used;
+  const void* key;        // IndexBuffer3D identity
+  unsigned serial;
+  int numIndices;
+  GLuint ibo;             // owned by the entry
+  int capIndices;
+} S3DWebIbc;
 
 // An offscreen render target that can also be sampled: a color texture plus its
 // own framebuffer (the back buffer's FBO is `fbo`; a render texture gets one
@@ -286,6 +339,13 @@ struct S3DContext {
   int numStreams;
   GLuint ibo;
   int numIndices;
+  // Uncached-upload scratch buffers, kept apart from the cache's buffers: the old
+  // code wrote every upload into c->vbo[stream] / c->ibo, which after the cache exists
+  // would overwrite a cached buffer a hit is still pointing at.
+  GLuint vboScratch[S3D_MAX_ATTR];
+  GLuint iboScratch;
+  S3DWebVbc* vbc;         // lazily calloc'd (S3D_VBC_SLOTS entries)
+  S3DWebIbc* ibc;         // lazily calloc'd (S3D_IBC_SLOTS entries)
   // Constant registers (float4 array indexed by register * 4 + component).
   float vcData[256 * 4];
   int vcCount;      // doubles (components), as handed to s3d_upload_constants
@@ -658,8 +718,16 @@ void s3d_destroy(void* ctx) {
   for (int i = 0; i < c->nprogs; i++) s3d_prog_release(&c->progs[i]);
   c->nprogs = 0;
   c->progKey = NULL;
-  for (int i = 0; i < S3D_MAX_ATTR; i++) if (c->vbo[i] != 0) glDeleteBuffers(1, &c->vbo[i]);
-  if (c->ibo != 0) glDeleteBuffers(1, &c->ibo);
+  for (int i = 0; i < S3D_MAX_ATTR; i++) if (c->vboScratch[i] != 0) glDeleteBuffers(1, &c->vboScratch[i]);
+  if (c->iboScratch != 0) glDeleteBuffers(1, &c->iboScratch);
+  if (c->vbc != NULL) {
+    for (int i = 0; i < S3D_VBC_SLOTS; i++) if (c->vbc[i].used && c->vbc[i].vbo != 0) glDeleteBuffers(1, &c->vbc[i].vbo);
+    free(c->vbc);
+  }
+  if (c->ibc != NULL) {
+    for (int i = 0; i < S3D_IBC_SLOTS; i++) if (c->ibc[i].used && c->ibc[i].ibo != 0) glDeleteBuffers(1, &c->ibc[i].ibo);
+    free(c->ibc);
+  }
   if (c->fbo != 0) glDeleteFramebuffers(1, &c->fbo);
   if (c->color != 0) glDeleteTextures(1, &c->color);
   if (c->depthStencil != 0) glDeleteRenderbuffers(1, &c->depthStencil);
@@ -703,16 +771,19 @@ int s3d_max_texture_size(void) {
 
 // ---- buffers ---------------------------------------------------------------
 
-// Give stream `stream` a VBO holding `numVertices * components` floats.
+// Give stream `stream` a SCRATCH VBO holding `numVertices * components` floats.
+// This is the uncached path (s3d_upload_vertex and the two s3d_bind_*_words fallbacks);
+// it owns c->vboScratch[stream] and never touches a cached buffer.
 static int s3d_gl_stream_f32(S3DContext* c, int stream, const float* floats,
                              int numVertices, int components) {
   size_t n = (size_t)numVertices * (size_t)components;
-  if (c->vbo[stream] == 0) glGenBuffers(1, &c->vbo[stream]);
-  glBindBuffer(GL_ARRAY_BUFFER, c->vbo[stream]);
+  if (c->vboScratch[stream] == 0) glGenBuffers(1, &c->vboScratch[stream]);
+  glBindBuffer(GL_ARRAY_BUFFER, c->vboScratch[stream]);
   // orphaning + data: Starling re-uploads every batch each frame, so the same
   // buffer object is reused rather than reallocated.
   glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * sizeof(float)), floats, GL_DYNAMIC_DRAW);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
+  c->vbo[stream] = c->vboScratch[stream];
   c->components[stream] = components;
   c->numVertices[stream] = numVertices;
   if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
@@ -733,24 +804,12 @@ int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices
   return ok;
 }
 
-// Seam parity with the D3D12 arm: bind a stream from the interleaved 32-bit words of
-// a VertexBuffer3D (the persistent per-(buffer, binding) GPU cache lives in
-// stage3d_d3d.cc). Here the words are de-interleaved straight into floats and
-// uploaded per draw -- the behaviour before that cache existed.
-int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
-                          const uint32_t* words, int stride, int offset, int components,
-                          int bytes4, int startVertex, int numVertices) {
-  (void)key; (void)serial;   // no caching on this arm
-  if (ctx == NULL || stream < 0 || stream >= S3D_MAX_ATTR) return 0;
-  S3DContext* c = (S3DContext*)ctx;
-  if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
-      startVertex < 0 || numVertices <= 0)
-    return 0;
-  if (bytes4) components = 4;
-  if (offset + components > stride) return 0;
-  size_t n = (size_t)numVertices * (size_t)components;
-  float* tmp = (float*)malloc(n * sizeof(float));
-  if (tmp == NULL) return 0;
+// De-interleave the `numVertices` words of one attribute into `tmp` (n floats): floats
+// copy as raw words (the source already holds float32); bytes4 expands each byte to
+// [0,1] in RGBA lane order -- the same conversion the D3D12 arm does straight into its
+// mapped upload buffer.
+static void s3d_web_deinterleave(const uint32_t* words, int stride, int offset, int components,
+                                 int bytes4, int startVertex, int numVertices, float* tmp) {
   if (bytes4) {
     for (int v = 0; v < numVertices; v++) {
       unsigned w = words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset];
@@ -765,6 +824,77 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
         memcpy(&tmp[v * components + k],
                &words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset + (size_t)k], 4);
   }
+}
+
+// Seam parity with the D3D12 arm: bind a stream from the interleaved 32-bit words of
+// a VertexBuffer3D. The persistent per-(buffer, binding) GPU cache is S3DWebVbc (see
+// its comment): a hit rebinds, a new content serial re-uploads in place, and the
+// per-draw de-interleave remains only as the fallback for a key-less or full-table bind.
+int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
+                          const uint32_t* words, int stride, int offset, int components,
+                          int bytes4, int startVertex, int numVertices) {
+  if (ctx == NULL || stream < 0 || stream >= S3D_MAX_ATTR) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
+      startVertex < 0 || numVertices <= 0)
+    return 0;
+  if (bytes4) components = 4;
+  if (offset + components > stride) return 0;
+  const size_t n = (size_t)numVertices * (size_t)components;
+  if (key != NULL) {
+    if (c->vbc == NULL) c->vbc = (S3DWebVbc*)calloc(S3D_VBC_SLOTS, sizeof(S3DWebVbc));
+    S3DWebVbc* e = NULL;
+    if (c->vbc != NULL) {
+      unsigned long long h = 1469598103934665603ULL;
+      h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
+      h = (h ^ (unsigned long long)(unsigned)(stream * 131 + offset * 17 + components * 5 + bytes4)) * 1099511628211ULL;
+      h = (h ^ (unsigned long long)(unsigned)(stride * 1000003 + startVertex * 7 + numVertices)) * 1099511628211ULL;
+      const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_VBC_SLOTS - 1);
+      for (unsigned k = 0; k < 16; k++) {
+        S3DWebVbc* e2 = &c->vbc[(home + k) & (S3D_VBC_SLOTS - 1)];
+        if (!e2->used) { e = e2; break; }
+        if (e2->key == key && e2->stream == stream && e2->stride == stride && e2->offset == offset &&
+            e2->components == components && e2->bytes4 == bytes4 &&
+            e2->sv == startVertex && e2->nv == numVertices) {
+          if (e2->serial == serial) {
+            // Hit: same bytes, same binding. Rebinding is all a draw needs.
+            c->vbo[stream] = e2->vbo;
+            c->components[stream] = components;
+            c->numVertices[stream] = numVertices;
+            if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+            return 1;
+          }
+          e = e2;   // same binding, new contents: rewrite this slot's buffer in place
+          break;
+        }
+      }
+    }
+    if (e != NULL) {
+      float* tmp = (float*)malloc(n * sizeof(float));
+      if (tmp != NULL) {
+        s3d_web_deinterleave(words, stride, offset, components, bytes4, startVertex, numVertices, tmp);
+        if (e->vbo == 0) glGenBuffers(1, &e->vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, e->vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * sizeof(float)), tmp, GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        free(tmp);
+        e->used = 1; e->key = key; e->serial = serial;
+        e->stream = stream; e->stride = stride; e->offset = offset; e->components = components;
+        e->bytes4 = bytes4; e->sv = startVertex; e->nv = numVertices; e->capFloats = (int)n;
+        c->vbo[stream] = e->vbo;
+        c->components[stream] = components;
+        c->numVertices[stream] = numVertices;
+        if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+        sk_gr_reset_context();
+        return 1;
+      }
+    }
+  }
+  // Fallback (no key, table window full, or OOM): the old per-draw upload into the
+  // stream's scratch buffer -- same bytes, same binding, never a dropped draw.
+  float* tmp = (float*)malloc(n * sizeof(float));
+  if (tmp == NULL) return 0;
+  s3d_web_deinterleave(words, stride, offset, components, bytes4, startVertex, numVertices, tmp);
   int ok = s3d_gl_stream_f32(c, stream, tmp, numVertices, components);
   free(tmp);
   return ok;
@@ -773,25 +903,63 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
 int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
   if (ctx == NULL || numIndices <= 0 || data == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
-  if (c->ibo == 0) glGenBuffers(1, &c->ibo);
+  if (c->iboScratch == 0) glGenBuffers(1, &c->iboScratch);
   // Bind through the VAO: GL_ELEMENT_ARRAY_BUFFER is vertex-array state, so a
   // stray binding on the default VAO would be overwritten by the draw's own.
   glBindVertexArray(c->vao);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->ibo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, c->iboScratch);
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)numIndices * sizeof(uint32_t)), data, GL_DYNAMIC_DRAW);
   glBindVertexArray(0);
   glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+  c->ibo = c->iboScratch;
   c->numIndices = numIndices;
   sk_gr_reset_context();
   return 1;
 }
 
 // Index-buffer seam with the D3D12 backend's cache key (buffer identity + content
-// serial). No cache on this arm: it uploads through s3d_upload_index, so the ABI
-// matches and every arm draws the same bytes.
+// serial). One cached GL buffer per (IndexBuffer3D, numIndices): a hit rebinds, a new
+// serial re-uploads in place, and s3d_upload_index remains the uncached fallback.
 int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
                          const uint32_t* data, int numIndices) {
-  (void)key; (void)serial;
+  if (ctx == NULL || data == NULL || numIndices <= 0) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (key != NULL) {
+    if (c->ibc == NULL) c->ibc = (S3DWebIbc*)calloc(S3D_IBC_SLOTS, sizeof(S3DWebIbc));
+    S3DWebIbc* e = NULL;
+    if (c->ibc != NULL) {
+      unsigned long long h = 1469598103934665603ULL;
+      h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
+      h = (h ^ (unsigned long long)(unsigned)numIndices) * 1099511628211ULL;
+      const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_IBC_SLOTS - 1);
+      for (unsigned k = 0; k < 16; k++) {
+        S3DWebIbc* e2 = &c->ibc[(home + k) & (S3D_IBC_SLOTS - 1)];
+        if (!e2->used) { e = e2; break; }
+        if (e2->key == key && e2->numIndices == numIndices) {
+          if (e2->serial == serial) {
+            c->ibo = e2->ibo;
+            c->numIndices = numIndices;
+            return 1;
+          }
+          e = e2;
+          break;
+        }
+      }
+    }
+    if (e != NULL) {
+      if (e->ibo == 0) glGenBuffers(1, &e->ibo);
+      glBindVertexArray(c->vao);
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e->ibo);
+      glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)numIndices * sizeof(uint32_t)), data, GL_DYNAMIC_DRAW);
+      glBindVertexArray(0);
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+      e->used = 1; e->key = key; e->serial = serial; e->numIndices = numIndices; e->capIndices = numIndices;
+      c->ibo = e->ibo;
+      c->numIndices = numIndices;
+      sk_gr_reset_context();
+      return 1;
+    }
+  }
   return s3d_upload_index(ctx, data, numIndices);
 }
 

@@ -832,8 +832,16 @@ function checkStage3dProgramCache(): string[] {
   const backends: [string, string][] = [['Metal', glue], ['WebGL', webgl]];
   for (const [name, src] of backends) {
     check(`${name}: s3d_compile takes the Program3D key`, /int s3d_compile\(void\* ctx, void\* key, /.test(src));
-    check(`${name}: the entry point keeps a bounded per-Program3D program cache`,
-      /#define S3D_MAX_PROGRAMS 16/.test(src) && /s3d_prog_stash\(/.test(src) && /s3d_prog_load\(/.test(src)
+    // Stage 502: WebGL2 and Metal were still at 16 while the web build of nyc-m36
+    // holds 94 live programs in one frame (55 native materials + 39 mirrored AGAL
+    // materials). An LRU smaller than the live set does not degrade, it thrashes:
+    // 1754 glCreateProgram / 3508 glCompileShader in ~5 s against 1960 draws, 65% of
+    // the CPU profile in getShaderParameter/getProgramParameter and 2.7 fps. At 128
+    // the same page runs 60 fps. So the pool must cover the D3D12 arm's floor (>= 96)
+    // on every arm, not the old 16.
+    const poolCap = /#define S3D_MAX_PROGRAMS (\d+)/.exec(src);
+    check(`${name}: the program pool holds a real native scene (>= 96 live programs)`,
+      poolCap != null && parseInt(poolCap[1], 10) >= 96 && /s3d_prog_stash\(/.test(src) && /s3d_prog_load\(/.test(src)
       && /S3DProgramCache progs\[S3D_MAX_PROGRAMS\];/.test(src));
     check(`${name}: a repeat of the same source is a BIND, not a recompile`,
       /cached >= 0 && c->progs\[cached\]\.srcHash == srchash/.test(src)
@@ -2737,3 +2745,56 @@ export function checkCommentStripper(): string[] {
 }
 
 registerGroup('stage3d/comment-stripper', checkCommentStripper);
+
+// Stage 502: the WebGL2 arm's stream/index cache. The D3D12 arm has carried one since
+// its VB cache; this arm used to de-interleave and re-upload every stream on every
+// draw. Measured on the web build of apps/nyc-m36 after the program pool was raised:
+// 36% of the frame in __memcpy inside s3d_bind_vertex_words, 12% in glBufferData (141k
+// glBufferData per ~10 s against ~24k draws), 37 fps. With the cache: 60 fps.
+//
+// What must not come back: the uncached per-draw upload behind a `(void)key` cast, a
+// cache entry that does not key on the content serial (a re-uploaded buffer would read
+// stale bytes), or cached buffers that the uncached path's scratch upload overwrites.
+function checkStage3dWebglStreamCache(): string[] {
+  const bad: string[] = [];
+  let ok = 0;
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [stage3d] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [stage3d] ${label}`); }
+  };
+  const webgl = readFileSync(join(root, 'vendor', 'stage3d_webgl.cc'), 'utf8').replace(/\r\n/g, '\n');
+  const body = (name: string): string => {
+    const i = webgl.indexOf(`int ${name}(void* ctx`);
+    return i < 0 ? '' : webgl.slice(i, webgl.indexOf('\n}', i) + 2);
+  };
+  const vb = body('s3d_bind_vertex_words');
+  const ib = body('s3d_bind_index_words');
+  check('both bind seams exist', vb.length > 0 && ib.length > 0);
+  check('the stream bind no longer discards the cache key',
+    !/\(void\)key;/.test(vb) && /#define S3D_VBC_SLOTS \d+/.test(webgl) && /S3DWebVbc/.test(webgl));
+  check('the stream bind keys on identity + binding signature + content serial',
+    /e2->key == key/.test(vb) && /e2->serial == serial/.test(vb) && /e2->stride == stride/.test(vb));
+  check('a serial change re-uploads into the same buffer (a dynamic stream does not leak slots)',
+    /e = e2;\s*\/\/ same binding, new contents/.test(vb));
+  check('the index bind is cached too',
+    !/\(void\)key;/.test(ib) && /#define S3D_IBC_SLOTS \d+/.test(webgl) && /S3DWebIbc/.test(webgl)
+    && /e2->serial == serial/.test(ib));
+  check('uncached uploads go to their own scratch buffers, not into c->vbo[] / c->ibo',
+    /c->vboScratch\[stream\]/.test(webgl) && /c->iboScratch/.test(webgl)
+    && !/glBindBuffer\(GL_ARRAY_BUFFER, c->vbo\[stream\]\)/.test(webgl)
+    && /c->vbo\[stream\] = c->vboScratch\[stream\];/.test(webgl)
+    && /c->ibo = c->iboScratch;/.test(webgl));
+  check('teardown frees the scratch buffers and every cached GL buffer',
+    /glDeleteBuffers\(1, &c->vboScratch\[i\]\)/.test(webgl)
+    && /glDeleteBuffers\(1, &c->iboScratch\)/.test(webgl)
+    && /glDeleteBuffers\(1, &c->vbc\[i\]\.vbo\)/.test(webgl)
+    && /glDeleteBuffers\(1, &c->ibc\[i\]\.ibo\)/.test(webgl));
+  // Metal is source-aligned only on this host: record it honestly rather than pretend.
+  const metal = readFileSync(join(root, 'vendor', 'stage3d_glue.mm'), 'utf8');
+  check('the Metal arm is still the uncached upload (known gap, see native-shader.md)',
+    /\(void\)key; \(void\)serial;   \/\/ no caching on this arm/.test(metal));
+  console.log(`     [stage3d] ${ok} check(s) passed`);
+  return bad;
+}
+
+registerGroup('stage3d/webgl-stream-cache', checkStage3dWebglStreamCache);

@@ -26035,3 +26035,25 @@ translate 一侧 runtime 早已用 `#ifdef ASC_S3D_GLSL` 拒绝，free 却是无
 demo 全量构建 31/31（296.73 MB）+ `node tools/verify-web.cjs --shots` 31/31 PASS（同轮修掉的
 `ShaderMaterial.setUniformValue` 新增键不重建绘制计划见 `asaot3d/three-api-design.md` §53.8 / D299）。文档：
 `docs/{zh-cn,en}/native-shader.md` §6.25.3 / §6.25.5、`asaot3d/README.md` 的 web gallery 段。
+
+## 阶段五百零二：WebGL2 臂性能 —— 程序池 16→128 + 流/索引缓冲缓存（v0.4.483 → v0.4.484）
+
+阶段五百零一的 web 全量验收 31/31 是「对」，但不是「快」：`nyc-m36` 的 web 页 **2.7 fps**（原生 59.6）。
+两处 web 臂从来没有跟上 D3D12 的缓存：
+
+1. **程序池 `S3D_MAX_PROGRAMS` 16 → 128**（`stage3d_webgl.cc` + `stage3d_glue.mm`，D3D12 早已 96）：
+   nyc 一帧 **94** 个活程序（55 native + 39 mirrored），LRU 16 每 draw 抖动 ⇒ 每 draw 重 link。
+   实测 ~5 s 内 `glCreateProgram` 1754 次 / `glCompileShader` 3508 次（draw 1960）⇒ 2.7 fps；改后
+   **60.3 fps**、整轮 `glCreateProgram` 134 次。单测 `stage3d/program-cache` 的 pin 16 → 「≥ 96」。
+   （Metal 同值对齐，本机无 macOS 工具链未验证。）
+2. **WebGL2 流/索引缓冲缓存**（D3D12 有 `S3D_VBC_SLOTS 2048` / `S3D_IBC_SLOTS 512`，web 臂注释是
+   「no caching on this arm」）：每 draw 反交错 + `glBufferData` 整段重传（~10 s 141817 次）⇒ 修完
+   程序池后 CPU profile 36% 在 `s3d_bind_vertex_words` 的 `__memcpy`、12% 在 `glBufferData`，36.9 fps。
+   搬 D3D12 的键语义（指针 + 内容 serial + 绑定签名）到 GL：`S3DWebVbc` / `S3DWebIbc`；命只是重指
+   `c->vbo[]` / `c->ibo`；serial 变原地重传；旧上传路径改走 `vboScratch[]` / `iboScratch`。改后
+   **60.2 fps**，`glBufferData` → 7882，`endtime-m37` 33 → 60 fps。新单测组 `stage3d/webgl-stream-cache`。
+   （Metal 臂仍是 `(void)key; (void)serial; // no caching on this arm`，钉为已知缺口。）
+
+验收：web 全量重编 31/31、`verify-web` 31/31 PASS（抽样 9 个 demo 全 60 fps）、原生 10 demo 回归 OK、
+单测 423 项中 421 绿（两红为既有环境红）。文档：`docs/zh-cn|en/native-shader.md` §6.25.7 / §6.25.8；
+`asaot3d/three-api-design.md` §53.8 D300。

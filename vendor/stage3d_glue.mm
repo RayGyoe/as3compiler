@@ -228,7 +228,11 @@ typedef struct {
 // measured 8,000 compiles in 8,000 draws and grew the process ~62 MB/min. The
 // compiled program is therefore cached per Program3D identity and merely
 // SELECTED on a switch (s3d_use_program / s3d_compile), like AIR's program bind.
-#define S3D_MAX_PROGRAMS 16
+//
+// 16 -> 128 (stage 501): same LRU-size bug the D3D12 arm fixed at 96 and the
+// WebGL2 arm measured at 2.7 fps with 16 (apps/nyc-m36: 94 live programs). Metal
+// cannot be run on the development host -- source-aligned with WebGL2, unverified.
+#define S3D_MAX_PROGRAMS 128
 
 typedef struct {
   void* key;                // Program3D identity (never cleared: the slot's name)
