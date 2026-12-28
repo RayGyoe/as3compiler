@@ -6337,3 +6337,20 @@ function checkDefaultArgScope(): string[] {
   return bad;
 }
 registerGroup('unit: emit/DefaultArgScope', checkDefaultArgScope);
+
+// ---- 阶段五百零四：MouseEvent.buttonDown on dispatched events ------------
+// AIR sets buttonDown true on mouseDown and while the primary button is held
+// during a drag (mouseMove), false on mouseUp / click / press-less move. The
+// runtime used to pass false for every event but rightMouseDown, so a listener
+// that gated a drag on `e.buttonDown` (nyc-m36 NycMap pan) never saw a press.
+function checkEmitMouseButtonDown(): string[] {
+  const bad: string[] = [];
+  const c = generateC(parse('trace(1);\n')).c;
+  const line = 'MouseEvent* evt = MouseEvent_new(type, true, false, tlx, tly, NULL, false, false, false, strcmp(type, "rightMouseDown") == 0 || ASC_mouse_down != 0, 0.0);';
+  if (!c.includes(line)) bad.push('dispatch passes buttonDown from ASC_mouse_down');
+  if (!c.includes('if (strcmp(type, "mouseDown") == 0) ASC_mouse_down = 1;')) bad.push('mouseDown sets ASC_mouse_down before the event');
+  if (!c.includes('else if (strcmp(type, "mouseUp") == 0) ASC_mouse_down = 0;')) bad.push('mouseUp clears ASC_mouse_down before the event');
+  console.log(`     [mousedown] ${bad.length === 0 ? 3 : 3 - bad.length} check(s) passed`);
+  return bad;
+}
+registerGroup('unit: emit/MouseButtonDown', checkEmitMouseButtonDown);

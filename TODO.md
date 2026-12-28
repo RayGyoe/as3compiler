@@ -26073,3 +26073,20 @@ demo 全量构建 31/31（296.73 MB）+ `node tools/verify-web.cjs --shots` 31/3
 **验收**：`nyc-m36` 运行日志不再出现 `constant regions exhausted`，p50 17 ms / p95 18 ms / over17ms 45~52；
 单测 `test/unit/stage3d.ts` 新增 pin「the per-frame constant-region budget fits an 80-mesh city in two
 passes（S3D_DRAWS_PER_FRAME=1024）」，`stage3d/` 组 104 项全绿。文档：`docs/zh-cn|en/native-shader.md` §6.26。
+
+## 阶段五百零四：派发的 MouseEvent 补上 `buttonDown`（v0.4.485 → v0.4.486）
+
+`nyc-m36` 第二十六批的 `city/NycMap.as` 把全屏地图的"按下-拖动 = 平移、按下-松开 = 传送"
+门在 `MouseEvent.buttonDown` 上（参考 nyc-map.js 的 `e.button`/拖动状态），实测真实鼠标点击
+永远不进平移分支：`src/emit.ts` 的 `Stage_dispatchMouse` 构事件时把 `buttonDown` 硬写成
+`strcmp(type, "rightMouseDown") == 0`，普通 `mouseDown` / 拖动中的 `mouseMove` 一律 false
+（阶段二百八十九只为右键菜单加了那一条）。`ASC_MOUSE_TRACE=1` 打出的 `mouse mouseDown` 事件
+可见 `buttonDown=false`。
+
+**改法**：`Stage_dispatchMouse` 构事件时改传 `strcmp(type, "rightMouseDown") == 0 ||
+ASC_mouse_down != 0` —— `ASC_mouse_down` 在同函数里**先于**建事件更新（mouseDown → 1、
+mouseUp → 0），所以 mouseDown 为 true、按住拖动中的 mouseMove 为 true、mouseUp / click /
+未按下的 move 为 false。右键保留原子句。新增单测组 `unit: emit/MouseButtonDown`（3 条 pin）。
+
+**验收**：`node --test --test-name-pattern='emit/MouseButtonDown' test/unit/emit.ts` 全绿；
+`nyc-m36` 第二十六批实鼠标验证：地图点击传送日志 `NycM36 map teleport (...)` 出现、弹窗关闭。

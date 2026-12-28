@@ -24715,7 +24715,12 @@ void FileStream_writeObject(void* _this, as_value v) {
     this.line('DisplayObject* o = (DisplayObject*)target;');
     this.line('double tlx = x - o->x, tly = y - o->y;');
     this.line('as_local_point(o, x, y, &tlx, &tly);');
-    this.line('MouseEvent* evt = MouseEvent_new(type, true, false, tlx, tly, NULL, false, false, false, strcmp(type, "rightMouseDown") == 0, 0.0);');
+    // buttonDown (stage 504): AIR sets it true on mouseDown and while the primary
+    // button is held during a drag (mouseMove), false on mouseUp/click/move-with-
+    // out-press. ASC_mouse_down is already updated for THIS event above (1 on
+    // mouseDown, 0 on mouseUp), so the live flag is the whole answer; rightMouseDown
+    // carries no primary button and keeps its own clause (阶段二百八十九).
+    this.line('MouseEvent* evt = MouseEvent_new(type, true, false, tlx, tly, NULL, false, false, false, strcmp(type, "rightMouseDown") == 0 || ASC_mouse_down != 0, 0.0);');
     this.line('evt->stageX = x;');
     this.line('evt->stageY = y;');
     this.line('EventDispatcher_dispatchEvent(target, (Event*)evt);');
