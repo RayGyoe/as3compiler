@@ -240,6 +240,15 @@ export function checkNativeShaderUniformLimits(): string[] {
     if (!new RegExp(`#define ${name} `).test(metal)) bad.push(`stage3d_glue.mm: ${name} is missing`);
     if (!new RegExp(`#define ${name} `).test(webgl)) bad.push(`stage3d_webgl.cc: ${name} is missing`);
   }
+  // Stage 501: the web table must stay as large as the D3D12 one (S3D_MAX_NRV 64).
+  // At 32 a nyc-m36 material (35 fragment uniforms: toneMappingExposure at slot 34)
+  // threw on every frame of the web page before any draw -- calls 0 tris 0 on screen.
+  if (!/#define S3D_MAX_NATIVE_UNIFORM 64\b/.test(webgl)) {
+    bad.push('stage3d_webgl.cc: S3D_MAX_NATIVE_UNIFORM must be 64 (the nyc-m36 probe pass needs 35 fragment uniforms; 32 threw every frame on the web page)');
+  }
+  if (!/#define S3D_MAX_NRV 64\b/.test(d3d)) {
+    bad.push('stage3d_d3d.cc: S3D_MAX_NRV must stay 64 (the web table mirrors it)');
+  }
 
   // The AS3 layer turns both refusals into exceptions.
   if (!/int cap = words > 4 \? words : 4;/.test(emit)) {
@@ -719,6 +728,18 @@ export function checkNativeShaderCompute(): string[] {
   if (!metal.includes('newComputePipelineStateWithFunction')) bad.push('stage3d_glue.mm: the Metal compute pipeline is missing');
   if (!/compute shaders are not available in WebGL2/.test(webgl)) bad.push('stage3d_webgl.cc: the WebGL2 compute refusal message is missing');
   if (!/int s3d_compute_available\(void\* ctx\) \{\s*[^}]*return 0;/.test(webgl)) bad.push('stage3d_webgl.cc: s3d_compute_available must answer 0');
+  // The emitted compute-upload body calls asc_shader_compute_free on both return paths,
+  // translation or not -- so the wasm link needs the definition even though the GL arm
+  // never calls the translator. (Measured: a web build of renderstate-m19 failed with
+  // `undefined symbol: asc_shader_compute_free` before the stub existed.)
+  if (!/void asc_shader_compute_free\(asc_shader_compute_program\* p\)/.test(webgl)) {
+    bad.push('stage3d_webgl.cc: asc_shader_compute_free must be defined (the emitted compute upload calls it unconditionally; without it every wasm link fails)');
+  }
+  // ...and asc_shader_translate_compute must NOT be: the GL arm refuses compute in
+  // runtime.ts (#ifdef ASC_S3D_GLSL) instead of calling the cross-compiler.
+  if (/int asc_shader_translate_compute\(/.test(webgl)) {
+    bad.push('stage3d_webgl.cc: asc_shader_translate_compute must not be defined on the GL arm (runtime.ts refuses compute inside ASC_S3D_GLSL)');
+  }
 
   return bad;
 }

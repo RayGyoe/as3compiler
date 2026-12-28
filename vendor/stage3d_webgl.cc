@@ -186,7 +186,17 @@ struct S3DNativeTarget {
 // AS3 layer turns that into an exception. Both numbers used to be 16 / 64 bytes with
 // a silent `return`, which is how a program with a seventeenth uniform ended up
 // reading 0 with glError == 0.
-#define S3D_MAX_NATIVE_UNIFORM 32
+//
+// 32 -> 64 (stage 501): the D3D12 arm's table is S3D_MAX_NRV 64, and a nyc-m36
+// material reaches 35 fragment uniforms (tone mapping + shadow + probe + fog + ...),
+// which put `toneMappingExposure` at reflected slot 34. With 32 the probe pass threw
+// on EVERY frame of the web page ("native uniform slot 34 is outside this seam's
+// 0..31 range"), the frame aborted before any draw and the city rendered nothing
+// (HUD: calls 0 tris 0) -- while the same program ran fine on D3D12. GL addresses
+// uniforms by name, so the ceiling is only this table: 2 * 64 * 256 B = 32 KB per
+// context. (The Metal arm still caps the fragment stage at 31 -- its buffer table
+// is shared with the vertex streams -- see native-shader.md 6.25.6.)
+#define S3D_MAX_NATIVE_UNIFORM 64
 #define S3D_MAX_NATIVE_PAYLOAD 256   // bytes; 64 floats = mat4[4] / vec4[16]
 
 // Registry entry for a texture object's GL target. A cube map can only ever be
@@ -1859,6 +1869,21 @@ void asc_shader_program_free(asc_shader_program* p) {
   if (p == NULL) return;
   free(p->vertex_source);
   free(p->fragment_source);
+  for (int i = 0; i < p->binding_count; i++) free(p->bindings[i].name);
+  free(p->bindings);
+  memset(p, 0, sizeof *p);
+}
+
+// Same story for the compute side (M43): the emitted Context3DNative_uploadComputeProgram
+// calls asc_shader_compute_free on BOTH return paths, so a web link without this
+// definition fails with "undefined symbol: asc_shader_compute_free" -- measured on a
+// plain `--target wasm --package web` build of a demo that never touches compute.
+// asc_shader_translate_compute is deliberately NOT defined here: the runtime preamble
+// refuses compute on this arm inside #ifdef ASC_S3D_GLSL and must not name the symbol,
+// so the zeroed struct handed in below always has binding_count 0 / NULL pointers.
+void asc_shader_compute_free(asc_shader_compute_program* p) {
+  if (p == NULL) return;
+  free(p->compute_source);
   for (int i = 0; i < p->binding_count; i++) free(p->bindings[i].name);
   free(p->bindings);
   memset(p, 0, sizeof *p);

@@ -1041,10 +1041,12 @@ rules this round measured.
 |---|---|---|
 | D3D12 | **verified on hardware** | `cs_5_1` (the shim emits `register(u0, space0)`; fxc rejects `space` for 5.0 with X3721); dedicated compute root signature (CBV b0 + UAV table u0..u3 + SRV table t0..t3); 16-entry PSO LRU (key + content hash); a dispatch is recorded in its own batch, bound storage images transition `UNORDERED_ACCESS` <-> `PIXEL_SHADER_RESOURCE`, `$Globals` reuses the fragment CB ring; **every descriptor-table slot must carry a valid view** (unused UAV slots get a 1x1 `rgba32f` `uavDummy`, unused buffer slots the always-zero 256 B buffer -- a NULL view removes the device, R135); `c->nr` is shared with the graphics path, so `s3d_compute_use` restores it on every use and `s3d_compute_uniform` resolves the reflection from `computeLive` (R136) |
 | Metal | source-aligned, **not run** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`; non-depth texture usage gains `MTLTextureUsageShaderWrite`; a `computeCommandEncoder` in the same command buffer, 32 slots via `setBytes:/setBuffer:/setTexture:`, then `dispatchThreadgroups:threadsPerThreadgroup:` |
-| WebGL2 | explicit refusal (not run) | all six symbols present; `s3d_compute_available` is always 0; the rest return 0 and write `WebGL2 has no compute stage`; no transform-feedback fake |
+| WebGL2 | explicit refusal (**web build actually run**, see 6.25.5) | all six symbols present; `s3d_compute_available` is always 0; the rest return 0 and write `WebGL2 has no compute stage`; no transform-feedback fake; also needs an `asc_shader_compute_free` stub (stage 501) |
 
-**Not verified**: the Metal arm (no macOS toolchain on this host) and the WebGL2 arm (no emsdk) are source-aligned only
-and are not claimed to pass.
+**Not verified**: the Metal arm (no macOS toolchain on this host) is source-aligned only and is not claimed to pass.
+The earlier "no emsdk" note for the WebGL2 arm was wrong: the SDK is at
+`build-tools/skia-src/third_party/externals/emsdk` (3.1.44), and on 2026-12-28 all 31 web pages were built with it
+and verified in headless Chrome (6.25.5).
 
 #### 6.25.4 Verification and pins
 
@@ -1058,6 +1060,58 @@ and are not claimed to pass.
   `local_size[3]`, the AS3 surface and six seam symbols, the gate, the three "a compute program is not a graphics
   program" refusals, all three arms carrying the symbols, `cs_5_1`, `uavDummy`, the WebGL2 refusal text) ->
   `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**.
+
+#### 6.25.5 The WebGL2 arm was missing a link symbol (stage 501, v0.4.482 -> v0.4.483)
+
+Rebuilding asaot3d's whole web gallery with emcc 3.1.44 from
+`build-tools/skia-src/third_party/externals/emsdk` failed to link on the very first demo:
+`wasm-ld: error: ... undefined symbol: asc_shader_compute_free`.
+
+The emitted compute-upload body calls `asc_shader_compute_free(&sp)` on **both** return paths, and that function --
+like `asc_shader_translate_compute` -- only exists in `vendor/shader_compiler.cc` (the native arm's
+cross-compiler), which a wasm link does not carry. The translate side was already handled by the runtime
+(`as_shader_translate_compute_program` refuses under `#ifdef ASC_S3D_GLSL`), but the free was unconditional, so
+**every** web build with `features: native-shader` (= every demo) failed to link while D3D12 / Metal kept working --
+nobody noticed.
+
+Fix: `vendor/stage3d_webgl.cc` defines `asc_shader_compute_free` next to `asc_shader_program_free` (frees
+`compute_source` / binding names / bindings and zeroes the struct; it always receives a zeroed struct because this
+arm never produces a `compute_source`). `asc_shader_translate_compute` is deliberately NOT defined (the runtime
+refuses compute; the wasm link carries no cross-compiler). Two structure pins were added to the
+`native-shader/compute` group in `test/unit/native-shader.ts`: the web arm must define `asc_shader_compute_free`
+and must not define `int asc_shader_translate_compute(`.
+
+Acceptance (D3D12 host + emcc 3.1.44, 2026-12-28): all 31 asaot3d web demos build (31/31, 296.73 MB) and
+`node tools/verify-web.cjs --shots` reports 31/31 PASS. The same round also found and fixed
+`ShaderMaterial.setUniformValue` not invalidating the native draw plan when a key is added after the first draw
+(`asaot3d/three-api-design.md` 53.8, D299) -- which broke `apps/shader-m33` check A (r=5 g=5) on D3D12 too.
+
+#### 6.25.6 The WebGL2 loose-uniform table 32 -> 64 (stage 501)
+
+In the same web sweep the `nyc-m36` page *looked* fine (the old `verify-web` sampled only the first 12 + last 6 stdout
+lines and the demo's own FAIL lines -- the 92 exceptions in its 1224 lines never landed in that window), yet it was
+throwing on every frame:
+
+```
+Stage3DApp frame error: Context3DNative.setUniform: the backend refused 'toneMappingExposure' (stage 1, slot 34):
+  native uniform slot 34 is outside this seam's 0..31 range
+```
+
+One material drawn by `CityProbe.renderFace` (a full `AGALRenderer.render()`, 55 native materials per frame) declares
+35 loose fragment uniforms (tone mapping + shadow + probe + fog ...); the web reflection numbers uniforms sequentially
+per (kind, stage), so `toneMappingExposure` landed on slot 34, past `S3D_MAX_NATIVE_UNIFORM 32` -> `setUniform` threw,
+the frame aborted before any draw and the page showed only the sky and the HUD (`calls 0 tris 0`). D3D12 was fine:
+its table is `S3D_MAX_NRV 64`.
+
+Fix: `vendor/stage3d_webgl.cc` raises `S3D_MAX_NATIVE_UNIFORM` 32 -> 64 (GL addresses uniforms by name, so the table
+is only our capacity: 2*64*256 B = 32 KB per context). The `native-shader/uniform-limits` group now pins web = 64 and
+D3D `S3D_MAX_NRV` = 64. `asaot3d/tools/verify-web.cjs` also gained a verdict rule: a page whose stdout carries
+`Stage3DApp frame error` may no longer sit in the PASS column.
+
+**Not fixed (Metal)**: `stage3d_glue.mm` caps the fragment stage at 31 (loose uniforms share Metal's 31-entry buffer
+table with the vertex streams), so a 35-uniform material would be refused there too. That needs the loose uniforms
+moved into one constant/argument buffer; there is no macOS toolchain on this host, so it is recorded as a known
+limitation rather than changed blind.
 
 ---
 

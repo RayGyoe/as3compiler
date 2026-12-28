@@ -1038,9 +1038,11 @@ mip blit 那对 shader 每上下文只编一次且由上下文持有，调用处
 |---|---|---|
 | D3D12 | **真机验收通过** | `cs_5_1`（shim 的 `register(u0, space0)` 要求寄存器空间，5.0 报 X3721）；专属 compute 根签名（CBV b0 + UAV 表 u0..u3 + SRV 表 t0..t3）；PSO LRU 16 格（key + 内容哈希）；dispatch 记在自己的批里，绑定的 storage image 前后做 `UNORDERED_ACCESS` ↔ `PIXEL_SHADER_RESOURCE` 转换，`$Globals` 复用片元 CB 环；**描述符表的每个槽都必须有有效视图**（未用的 UAV 槽填 1×1 `rgba32f` `uavDummy`，未用的 buffer 槽填常零 256 B，NULL 视图会把设备移除，R135）；`c->nr` 是图形/compute 共用的反射指针 → 每次 `s3d_compute_use` 都恢复它，`s3d_compute_uniform` 由 `computeLive` 取反射（R136） |
 | Metal | 源码对齐，**未实跑** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`；非深度纹理 usage 加 `MTLTextureUsageShaderWrite`；同一 command buffer 里开 `computeCommandEncoder`，32 槽 `setBytes:/setBuffer:/setTexture:` 后 `dispatchThreadgroups:threadsPerThreadgroup:` |
-| WebGL2 | 明确不支持（未实跑） | 六个符号齐备；`s3d_compute_available` 恒 0；其余返回 0 并写 `WebGL2 has no compute stage`；不做 transform-feedback 假实现 |
+| WebGL2 | 明确不支持（**web 构建已实跑**，见 §6.25.5） | 六个符号齐备；`s3d_compute_available` 恒 0；其余返回 0 并写 `WebGL2 has no compute stage`；不做 transform-feedback 假实现；另需 `asc_shader_compute_free` 桩（阶段五百零一） |
 
-**未验证**：Metal 臂（本机无 macOS 工具链）与 WebGL2 臂（本机无 emsdk）都只做了源码对齐，不宣称通过。
+**未验证**：Metal 臂（本机无 macOS 工具链）只做了源码对齐，不宣称通过。WebGL2 臂此前写的「本机无 emsdk」不成立：
+SDK 在 `build-tools/skia-src/third_party/externals/emsdk`（3.1.44），2026-12-28 用它做了 31 个 web 页面的全量构建 +
+无头 Chrome 验收（§6.25.5）。
 
 #### 6.25.4 验收与钉子
 
@@ -1052,6 +1054,53 @@ mip blit 那对 shader 每上下文只编一次且由上下文持有，调用处
 - 单测：`test/unit/native-shader.ts` 新组 `native-shader/compute`（shim kind / compute 入口 / `local_size[3]`、
   AS3 面与六个 C 缝符号、门控、三条「compute 不是图形程序」拒绝、三臂符号齐全、`cs_5_1`、`uavDummy`、WebGL2 拒绝文案）
   → `node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**。
+
+#### 6.25.5 WebGL2 臂的链接缺符号（阶段五百零一，v0.4.482 → v0.4.483）
+
+用 `build-tools/skia-src/third_party/externals/emsdk` 的 emcc 3.1.44 重编 asaot3d 的全量 web gallery 时，第一个 demo
+就链不上：`wasm-ld: error: ... undefined symbol: asc_shader_compute_free`。
+
+根因是阶段四百九十九的 emitted 代码与 web 臂的符号面不一致：`Context3DNative_uploadComputeProgram` 在**两条返回
+路径**上都调用 `asc_shader_compute_free(&sp)`，而该函数与 `asc_shader_translate_compute` 一样只定义在
+`vendor/shader_compiler.cc`（native 臂的交叉编译器）——web 臂不链接它。`asc_shader_translate_compute` 一侧
+runtime 早已处理（`as_shader_translate_compute_program` 在 `#ifdef ASC_S3D_GLSL` 下直接返回拒绝），
+`asc_shader_compute_free` 却是无条件调用，于是**任何**带 `features: native-shader` 的 web 构建（= 全部 demo）
+都链接失败，而 D3D12 / Metal 两臂照常跑 ⇒ 无人发现。
+
+修法：`vendor/stage3d_webgl.cc` 补一个与 `asc_shader_program_free` 同形的 `asc_shader_compute_free`（释放
+`compute_source` / 绑定名 / 绑定表并清零；它拿到的永远是零结构，因为这一臂从不产出 `compute_source`）。
+`asc_shader_translate_compute` 刻意**不**定义（runtime 已拒绝，且 wasm 链接按设计不带它）。
+`test/unit/native-shader.ts` 的 `native-shader/compute` 组补两条结构钉：web 臂必须有 `asc_shader_compute_free`
+定义、不得有 `int asc_shader_translate_compute(`。
+
+验收（D3D12 主机 + emcc 3.1.44，2026-12-28）：`asaot3d` 31 个 web demo 全量构建 31/31（296.73 MB），
+`node tools/verify-web.cjs --shots` 31/31 PASS —— 同一轮还查出并修了 `ShaderMaterial.setUniformValue` 在首次
+绘制后新增键不触发绘制计划重建的问题（`asaot3d/three-api-design.md` §53.8，D299），该问题在 D3D12 上同样存在
+（`apps/shader-m33` 检查 A r=5 g=5 → r=21 g=148）。
+
+#### 6.25.6 WebGL2 臂的松散 uniform 表 32 → 64（阶段五百零一）
+
+同一个 web 全量验收里，`nyc-m36` 页面看着「有画面」（老 `verify-web` 只取 stdout 首 12 行 + 末 6 行 + fp 的 FAIL 行，
+这里 1224 行里的 92 次异常全落在采样窗口之外），实际上每帧都在抛：
+
+```
+Stage3DApp frame error: Context3DNative.setUniform: the backend refused 'toneMappingExposure' (stage 1, slot 34):
+  native uniform slot 34 is outside this seam's 0..31 range
+```
+
+`CityProbe` 的整场渲染（`renderFace` → `AGALRenderer.render()`，一帧 55 个原生材质）里有一个材质的片元阶段声明了
+35 个松散 uniform（色调映射 + 阴影 + 探针 + 雾…）；web 臂的反射按 (kind, stage) 顺序编号，`toneMappingExposure` 落到
+槽 34，超过 `S3D_MAX_NATIVE_UNIFORM 32` ⇒ `setUniform` 抛异常、那一帧在任何 draw 之前中断：画面只剩天穹与 HUD
+（`calls 0 tris 0`）。同一程序在 D3D12 上没事，因为那边 `S3D_MAX_NRV 64`。
+
+改法：`vendor/stage3d_webgl.cc` 的 `S3D_MAX_NATIVE_UNIFORM 32 → 64`（GL 按名字寻址 uniform，表只是我们的容量：
+2×64×256 B = 32 KB/上下文）。`native-shader/uniform-limits` 组补钉：web 表必须是 64、D3D 的 `S3D_MAX_NRV` 保持 64。
+`asaot3d/tools/verify-web.cjs` 同时补一条判据：stdout 里有 `Stage3DApp frame error` 的页面不得停在 PASS 列——
+这条漏讯号就是这次踩的坑。
+
+**未修（Metal）**：`stage3d_glue.mm` 的片元阶段上限是 31（松散 uniform 与 vertex streams 共用 Metal 的 31 项 buffer 表，
+见该文件头注释），nyc-m36 这种 35-uniform 材质在 Metal 臂上同样会被拒——不是改一个宏能修的（要把松散 uniform 收进
+一个常量缓冲 / argument buffer）。本机没有 macOS 工具链无法验证，登记为已知限制。
 
 ---
 

@@ -26007,3 +26007,31 @@ asaot3d 五个 native demo 重编自检：tonemap-m41 23/23、shadow-intensity-m
 instancing-m40 18/18、ocean-m34 11/11；全量 `node test.ts`（`temp/node-test-500.log`）。文档：
 `docs/{zh-cn,en}/as3-semantics.md` §2 速查行、`README-CN.md` / `README.md` 的 `Vector.<T>` 行、
 `asaot3d/three-api-design.md` §51、`asaot3d/apps/nyc-m36/README.md` 第八批。
+
+### 阶段五百零一：WebGL2 臂补 `asc_shader_compute_free` 桩 —— wasm 链接缺符号（v0.4.482 → v0.4.483）✅ 已完成
+
+用 `build-tools/skia-src/third_party/externals/emsdk` 的 emcc 3.1.44 重编 `asaot3d` 的 web gallery，第一个 demo 就
+链不上：`wasm-ld: error: ... undefined symbol: asc_shader_compute_free`。根因：阶段四百九十九的 emitted 代码里
+`Context3DNative_uploadComputeProgram` 两条返回路径都调用 `asc_shader_compute_free(&sp)`，而它与
+`asc_shader_translate_compute` 一样只定义在 `vendor/shader_compiler.cc`（native 臂交叉编译器，wasm 不链接）；
+translate 一侧 runtime 早已用 `#ifdef ASC_S3D_GLSL` 拒绝，free 却是无条件调用 ⇒ 所有 `features: native-shader`
+（= 全部 demo）的 web 构建都链接失败，D3D12/Metal 照常跑所以没人发现（「WebGL2 臂本机无 emsdk」的旧口径也错）。
+
+修法：`vendor/stage3d_webgl.cc` 在 `asc_shader_program_free` 旁补同形的 `asc_shader_compute_free`（释放
+`compute_source` / 绑定名 / 绑定表并清零；这一臂永远拿到零结构）；`asc_shader_translate_compute` 刻意不定义。
+`test/unit/native-shader.ts` 的 `native-shader/compute` 组补两条钉：web 臂必须有 `asc_shader_compute_free`、
+不得有 `int asc_shader_translate_compute(`。
+
+同一轮全量验收的 `nyc-m36` 页面藏着第二个 web 缺陷（老 `verify-web` 只取样首 12 + 末 6 行，1224 行 stdout 里的
+92 次 `Stage3DApp frame error` 没被看见）：`toneMappingExposure` 落到片元槽 **34**，超过 `S3D_MAX_NATIVE_UNIFORM 32`
+（`native uniform slot 34 is outside this seam's 0..31 range`）—— `CityProbe` 的那场 `AGALRenderer.render()` 在
+任何 draw 之前就抛，web 画面只剩天穹 + HUD（`calls 0 tris 0`）。修法：`vendor/stage3d_webgl.cc` 表 32 → **64**
+（对齐 D3D12 的 `S3D_MAX_NRV 64`，2×64×256 B = 32 KB/上下文）；`native-shader/uniform-limits` 补钉 web=64、D3D=64；
+`asaot3d/tools/verify-web.cjs` 补判据「stdout 含 `Stage3DApp frame error` 不得 PASS」。**未修（Metal）**：片元上限 31
+是 buffer 表结构限制（与 vertex streams 共用），需要把松散 uniform 收进一个常量/argument buffer，无 macOS 工具链，
+登记为已知限制。
+
+**验收**：`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` 7/7；`asaot3d` 31 个 web
+demo 全量构建 31/31（296.73 MB）+ `node tools/verify-web.cjs --shots` 31/31 PASS（同轮修掉的
+`ShaderMaterial.setUniformValue` 新增键不重建绘制计划见 `asaot3d/three-api-design.md` §53.8 / D299）。文档：
+`docs/{zh-cn,en}/native-shader.md` §6.25.3 / §6.25.5、`asaot3d/README.md` 的 web gallery 段。
