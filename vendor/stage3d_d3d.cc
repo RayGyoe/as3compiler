@@ -91,7 +91,20 @@ extern "C" {
 // draw that binds the same textures and sampler states as the draw before it
 // reuses the previous block, so this only bounds texture-SWITCHING draws (a
 // Starling painter issues far fewer than this).
-#define S3D_DRAWS_PER_FRAME 512
+//
+// The SAME count is the per-frame budget of constant-region uploads (see
+// s3d_upload_constants: one region per s3d_upload_constants call, both stages
+// counted, and a pass that draws the scene once burns two uploads per draw).
+// 512 was enough for the AGAL-era starling painter and for nyc-m36 up to batch
+// 18 (57 static meshes), but the city is drawn in the main pass, again in the
+// planar reflection and once more for the shadow casters: after batch 19 (86
+// static meshes, 79 materials) one frame needed more than 512 uploads and the
+// seam printed `constant regions exhausted (512 uploads in one frame)` -- every
+// draw past the budget re-reads region 0's contents, i.e. stale constants. A
+// real 80-mesh scene in two passes is the normal case for a 3D app, not an
+// outlier, so the budget doubles: 1024 regions = 4 MB per stage per frame slot
+// (3 slots x 2 stages = 24 MB), descriptors 16384 -> 32768 per frame slot.
+#define S3D_DRAWS_PER_FRAME 1024
 #define S3D_DESCS_PER_FRAME (S3D_DRAWS_PER_FRAME * S3D_MAX_TEX * 2)
 // nyc-m36 measured 35 programs live in one frame (31 native materials + the AGAL
 // programs the same frame still uses). With the old cap of 16 the LRU evicted the

@@ -1195,6 +1195,13 @@ function checkStage3dD3dGlue(): string[] {
     region != null && Number(region[1]) > 0 && Number(region[1]) % 256 === 0);
   check('each frame slot holds S3D_DRAWS_PER_FRAME constant regions',
     /#define S3D_CB_BYTES \(S3D_CB_REGION \* S3D_DRAWS_PER_FRAME\)/.test(d3d));
+  // 512 regions (one per s3d_upload_constants call, both stages counted) ran out on
+  // nyc-m36 once it reached 86 static meshes: the city draws in the main pass, again
+  // in the planar reflection and once more for the shadow casters, so an 80-mesh
+  // scene needs > 512 uploads and every draw past the budget read stale constants.
+  const drawsPerFrame = /#define S3D_DRAWS_PER_FRAME (\d+)/.exec(d3d);
+  check(`the per-frame constant-region budget fits an 80-mesh city in two passes (${drawsPerFrame == null ? 'missing' : 'S3D_DRAWS_PER_FRAME=' + drawsPerFrame[1]})`,
+    drawsPerFrame != null && Number(drawsPerFrame[1]) >= 1024);
 
   const upload = bodyOfIn(d3d, 'int s3d_upload_constants(');
   check('an upload advances the per-stage cursor and remembers its region',

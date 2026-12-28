@@ -1149,6 +1149,25 @@ D3D12 自 VB cache 那一轮就有 `S3D_VBC_SLOTS 2048` + `S3D_IBC_SLOTS 512` �
 `(void)key; (void)serial;   // no caching on this arm`**（本机无 macOS 工具链，不盲改），
 在 `stage3d/webgl-stream-cache` 里钉成「已知缺口」。
 
+#### 6.26 D3D12 每帧常量区域预算 512 → 1024（阶段五百零三，v0.4.484 → v0.4.485）
+
+`S3D_DRAWS_PER_FRAME`（512）不只是描述符 arena 的容量，它同时是**每帧 `s3d_upload_constants` 的区域预算**：
+一次上传占一个区域，顶点与片元两个阶段各算一次，而一个 3D 场景在「主 pass + 平面反射 + 阴影视锥」里会被
+各画一遍。`nyc-m36` 到第十八批（57 个静态网格 / 58 个原生材质）还刚好挤在上限内；第十九批之后是
+**86 个静态网格 / 79 个原生材质**，一帧的上传次数超过 512，日志出现
+`stage3d_d3d: constant regions exhausted (512 uploads in one frame) -- reusing the first region; the draws
+after this one may read stale constants`：从那一刻起每笔 draw 绑的是区域 0 的旧常量（帧内出现陈旧矩阵/颜色）。
+「画两遍的 80 网格场景」是 3D 应用的常态而不是异常，所以这是预算太小，不是场景太大。
+
+改法：`stage3d_d3d.cc` 的 `S3D_DRAWS_PER_FRAME` **512 → 1024**。随之 `S3D_CB_BYTES` = 4096 × 1024 = 4 MB
+（每阶段每帧槽；3 个在飞槽 × 2 阶段 = 24 MB/上下文，修前 12 MB），`S3D_DESCS_PER_FRAME`
+16384 → 32768（SRV 堆 3 槽 ≈ 3 MB）。**Metal 与 WebGL2 不受影响**：前者 `setVertexBytes` 把常量内联进命令
+缓冲，后者上传即生效，都没有「每帧区域数」这个概念。
+
+验收：`nyc-m36`（第十九批）运行日志不再出现 `constant regions exhausted`，一帧 p50 17 ms / p95 18 ms /
+over17ms 45~52（每 512 帧窗）；单测 pin `test/unit/stage3d.ts` 的「the per-frame constant-region budget
+fits an 80-mesh city in two passes（S3D_DRAWS_PER_FRAME=1024）」，`stage3d/` 组 104 项全绿。
+
 ---
 
 ## 7. AS 侧（asaot3d）要动的清单

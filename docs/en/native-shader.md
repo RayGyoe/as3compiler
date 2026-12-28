@@ -1153,6 +1153,27 @@ eight more sampled demos all 60 fps; full web rebuild 31/31, `verify-web` 31/31 
 New unit group `stage3d/webgl-stream-cache` (7 pins). **The Metal arm is still `(void)key; (void)serial;
 // no caching on this arm`** (no macOS toolchain here -- not changed blind) and is pinned as a known gap.
 
+#### 6.26 The D3D12 per-frame constant-region budget 512 -> 1024 (stage 503, v0.4.484 -> v0.4.485)
+
+`S3D_DRAWS_PER_FRAME` (512) is not only the descriptor arena size: it is also the **per-frame budget of
+`s3d_upload_constants` regions**. One upload takes one region, the vertex and fragment stages count
+separately, and a 3D scene is drawn once in the main pass, again in the planar reflection and once more for
+the shadow frustum. `nyc-m36` still fit at batch 18 (57 static meshes / 58 native materials); after batch 19
+it has **86 static meshes / 79 native materials**, a frame needs more than 512 uploads and the seam prints
+`stage3d_d3d: constant regions exhausted (512 uploads in one frame) -- reusing the first region; the draws
+after this one may read stale constants`: from there on every draw binds region 0 and reads a stale
+matrix/colour. An 80-mesh scene drawn in two passes is the normal case, not an outlier, so the budget was
+too small.
+
+Fix: `S3D_DRAWS_PER_FRAME` **512 -> 1024** in `stage3d_d3d.cc`. `S3D_CB_BYTES` follows: 4096 x 1024 = 4 MB
+(per stage per frame slot; 3 slots x 2 stages = 24 MB per context, was 12 MB); `S3D_DESCS_PER_FRAME`
+16384 -> 32768 (SRV heap ~3 MB over 3 slots). **Metal and WebGL2 are unaffected**: Metal copies constants
+inline with `setVertexBytes` and GL uploads take effect immediately, so neither has a per-frame region count.
+
+Measured: `nyc-m36` (batch 19) no longer logs `constant regions exhausted`; one frame p50 17 ms / p95 18 ms /
+over17ms 45-52 per 512-frame window. New pin in `test/unit/stage3d.ts` ("the per-frame constant-region
+budget fits an 80-mesh city in two passes", `S3D_DRAWS_PER_FRAME=1024`); the `stage3d/` unit group is 104/104.
+
 ---
 
 ## 7. AS side (asaot3d) work list

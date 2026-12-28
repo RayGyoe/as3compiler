@@ -26057,3 +26057,19 @@ demo 全量构建 31/31（296.73 MB）+ `node tools/verify-web.cjs --shots` 31/3
 验收：web 全量重编 31/31、`verify-web` 31/31 PASS（抽样 9 个 demo 全 60 fps）、原生 10 demo 回归 OK、
 单测 423 项中 421 绿（两红为既有环境红）。文档：`docs/zh-cn|en/native-shader.md` §6.25.7 / §6.25.8；
 `asaot3d/three-api-design.md` §53.8 D300。
+
+## 阶段五百零三：D3D12 每帧常量区域预算 512 → 1024（v0.4.484 → v0.4.485）
+
+`nyc-m36` 第十九批（街面物件实一：地铁口 / 热狗车 / 树池）把静态网格 57 → **86**、原生材质 58 → **79**，
+同一帧里主 pass + 平面反射 + 阴影视锥各画一遍，常量上传次数超过 `S3D_DRAWS_PER_FRAME`（512，同时是每帧
+`s3d_upload_constants` 的区域预算，顶点/片元各算一次）⇒ 日志出现 `stage3d_d3d: constant regions exhausted
+(512 uploads in one frame) -- reusing the first region`，此后每笔 draw 读区域 0 的陈旧常量（静默错画面）。
+合成 `n=512` 帧时 p50 17 ms 看不出问题，只有那行 stderr 是证据。
+
+**改法**：`vendor/stage3d_d3d.cc` 的 `S3D_DRAWS_PER_FRAME` **512 → 1024**。`S3D_CB_BYTES` 2 MB → 4 MB
+（每阶段每帧槽，3 槽 × 2 阶段 = 24 MB/上下文），`S3D_DESCS_PER_FRAME` 16384 → 32768。Metal / WebGL2
+无此概念（`setVertexBytes` 内联 / GL 上传即时生效），不受影响。
+
+**验收**：`nyc-m36` 运行日志不再出现 `constant regions exhausted`，p50 17 ms / p95 18 ms / over17ms 45~52；
+单测 `test/unit/stage3d.ts` 新增 pin「the per-frame constant-region budget fits an 80-mesh city in two
+passes（S3D_DRAWS_PER_FRAME=1024）」，`stage3d/` 组 104 项全绿。文档：`docs/zh-cn|en/native-shader.md` §6.26。
