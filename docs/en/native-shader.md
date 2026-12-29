@@ -1174,6 +1174,23 @@ Measured: `nyc-m36` (batch 19) no longer logs `constant regions exhausted`; one 
 over17ms 45-52 per 512-frame window. New pin in `test/unit/stage3d.ts` ("the per-frame constant-region
 budget fits an 80-mesh city in two passes", `S3D_DRAWS_PER_FRAME=1024`); the `stage3d/` unit group is 104/104.
 
+#### 6.27 D3D12 whole-island scene: program pool 256 / constant regions 2048 / high-VRAM adapter (stage 505, v0.4.486 -> v0.4.487)
+
+`nyc-m36` batch 28 (37k island buildings, 70k trees, 394 subway mouths, land/water/park layers) pushes the
+native material count to 90 and static meshes to 412, tripping three D3D12 limits at once:
+
+1. `S3D_DRAWS_PER_FRAME` 1024 -> **2048**: each draw consumes two `s3d_upload_constants` regions (VS/FS),
+   and the main pass + planar reflection + shadow pass run three times -> `constant regions exhausted (1024
+   uploads in one frame)`.
+2. `S3D_MAX_PROGRAMS` 96 -> **256**: 90 ShaderMaterials plus internal programs overflow 96 slots, so the LRU
+   evicts and recompiles live programs every frame (p50 37 ms vs 19 ms with the island hidden); three more leaf
+   materials hung the device (`0x887a0006 DEVICE_HUNG`). At 256 slots p50 drops 37 -> 23-24 ms.
+3. `d3d_hardware_adapter` now enumerates every D3D12-capable adapter, picks the one with the largest
+   `DedicatedVideoMemory`, and logs its name (this host already enumerated the RTX 4090 first; the fix targets
+   hybrid-graphics machines that enumerate the iGPU first).
+
+Pins: `stage3d/program-pool` floor `>= 256`, `stage3d/d3d-glue` constant-region floor `>= 2048`.
+
 ---
 
 ## 7. AS side (asaot3d) work list

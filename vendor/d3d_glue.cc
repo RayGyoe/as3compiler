@@ -487,20 +487,45 @@ static void gpu_trace(const char* what) {
   fflush(stderr);
 }
 
-// Pick the first adapter that can actually create a D3D12 device (the probe SKU
-// check: an adapter that fails D3D12CreateDevice here would fail again for real).
-// Mirrors sk_gpu_test::get_hardware_adapter.
+// Pick the D3D12-capable adapter with the most dedicated VRAM instead of the
+// first DXGI enumerates. On a hybrid-graphics machine EnumAdapters1 lists the
+// integrated GPU first: Skyline's whole-island layer (~1.4 M building vertices)
+// dropped the frame rate to ~25 fps and once hung the device (0x887a0006) on the
+// UHD 770 while the same frame is trivial for the discrete GPU that was sitting
+// at index 1. Falls back to the first capable adapter when no sizes are known.
 static IDXGIAdapter1* d3d_hardware_adapter(IDXGIFactory4* factory) {
+  IDXGIAdapter1* best = nullptr;
+  SIZE_T bestVram = 0;
   for (UINT i = 0;; ++i) {
     IDXGIAdapter1* adapter = nullptr;
-    if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) return nullptr;
-    if (adapter == nullptr) return nullptr;
-    if (SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0,
-                                    __uuidof(ID3D12Device), nullptr))) {
-      return adapter;
+    if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+    if (adapter == nullptr) break;
+    if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0,
+                                 __uuidof(ID3D12Device), nullptr))) {
+      adapter->Release();
+      continue;
     }
-    adapter->Release();
+    DXGI_ADAPTER_DESC1 desc = {};
+    SIZE_T vram = 0;
+    if (SUCCEEDED(adapter->GetDesc1(&desc))) vram = desc.DedicatedVideoMemory;
+    char name[128];
+    int n = 0;
+    for (; n < 127 && desc.Description[n] != 0; ++n) {
+      wchar_t ch = desc.Description[n];
+      name[n] = (ch >= 32 && ch < 127) ? (char)ch : '?';
+    }
+    name[n] = 0;
+    fprintf(stderr, "d3d_glue: adapter %u: %s (%llu MB)\n", i, name,
+            (unsigned long long)(vram / (1024 * 1024)));
+    if (best == nullptr || vram > bestVram) {
+      if (best != nullptr) best->Release();
+      best = adapter;
+      bestVram = vram;
+    } else {
+      adapter->Release();
+    }
   }
+  return best;
 }
 
 // Build the process-wide device/queue/context once. Returns 0 (with a printed

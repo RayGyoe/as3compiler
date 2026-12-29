@@ -104,7 +104,14 @@ extern "C" {
 // real 80-mesh scene in two passes is the normal case for a 3D app, not an
 // outlier, so the budget doubles: 1024 regions = 4 MB per stage per frame slot
 // (3 slots x 2 stages = 24 MB), descriptors 16384 -> 32768 per frame slot.
-#define S3D_DRAWS_PER_FRAME 1024
+// Batch 28 (nyc-m36 whole-island layer): the island adds up to ~35 visible
+// chunk meshes on top of the 93 static city meshes, and every mesh is drawn up
+// to three times per frame (planar reflection, shadow pass, main pass) with two
+// s3d_upload_constants calls per draw -- 1024 regions overflowed again on the
+// first frame the island appeared, so the budget doubles once more: 2048
+// regions = 8 MB per stage per frame slot (3 slots x 2 stages = 48 MB), and
+// descriptors scale with it to 65536 per frame slot.
+#define S3D_DRAWS_PER_FRAME 2048
 #define S3D_DESCS_PER_FRAME (S3D_DRAWS_PER_FRAME * S3D_MAX_TEX * 2)
 // nyc-m36 measured 35 programs live in one frame (31 native materials + the AGAL
 // programs the same frame still uses). With the old cap of 16 the LRU evicted the
@@ -112,8 +119,13 @@ extern "C" {
 // pipeline 35 times per frame -- measured as `comp` growing by exactly 35 per frame
 // and 1.5 fps against 59.9 for the same scene in pure AGAL. The pool is a static
 // array of S3DProg (each ~4.3 KB of PSO-variant cache), so this cap is memory, not
-// time: 96 slots is ~420 KB per context and costs nothing until programs exist.
-#define S3D_MAX_PROGRAMS 96
+// time: 256 slots is ~1.1 MB per context and costs nothing until programs exist.
+// 256 (was 96): the whole-island layer (batch 28) raises the native material count
+// to 90 ShaderMaterials plus the internal sky/shadow/reflection programs; at 96 the
+// LRU began evicting + recompiling live programs every frame (p50 37 ms instead of
+// 20 ms) and a slightly larger set hung D3D12 (0x887a0006). Batch 28 also raised
+// S3D_DRAWS_PER_FRAME above.
+#define S3D_MAX_PROGRAMS 256
 #define S3D_MAX_PSOVAR 16
 #define S3D_MAX_RTV 64
 #define S3D_MAX_DSV 16

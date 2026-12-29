@@ -341,8 +341,8 @@ function checkStage3dProgramPool(): string[] {
   const d3d = readFileSync(join(root, 'vendor', 'stage3d_d3d.cc'), 'utf8');
   const m = d3d.match(/#define S3D_MAX_PROGRAMS (\d+)/);
   check('the program pool is declared once', m != null);
-  check('the program pool holds a real scene (>= 64 live programs)',
-    m != null && parseInt(m[1], 10) >= 64);
+  check('the program pool holds the whole island city (>= 256 live programs; batch 28)',
+    m != null && parseInt(m[1], 10) >= 256);
   // The eviction path must stay an LRU rather than a refusal, and the compile
   // cache must key on both identity AND source hash (Program3D.upload can hand the
   // same slot new bytecode).
@@ -1196,12 +1196,12 @@ function checkStage3dD3dGlue(): string[] {
   check('each frame slot holds S3D_DRAWS_PER_FRAME constant regions',
     /#define S3D_CB_BYTES \(S3D_CB_REGION \* S3D_DRAWS_PER_FRAME\)/.test(d3d));
   // 512 regions (one per s3d_upload_constants call, both stages counted) ran out on
-  // nyc-m36 once it reached 86 static meshes: the city draws in the main pass, again
-  // in the planar reflection and once more for the shadow casters, so an 80-mesh
-  // scene needs > 512 uploads and every draw past the budget read stale constants.
+  // nyc-m36 once it reached 86 static meshes; 1024 ran out again when batch 28 added
+  // the whole-island cells (~35 visible extra meshes drawn in the reflection, shadow
+  // and main passes). The floor moves with the scene: >= 2048 now.
   const drawsPerFrame = /#define S3D_DRAWS_PER_FRAME (\d+)/.exec(d3d);
-  check(`the per-frame constant-region budget fits an 80-mesh city in two passes (${drawsPerFrame == null ? 'missing' : 'S3D_DRAWS_PER_FRAME=' + drawsPerFrame[1]})`,
-    drawsPerFrame != null && Number(drawsPerFrame[1]) >= 1024);
+  check(`the per-frame constant-region budget fits the island city in three passes (${drawsPerFrame == null ? 'missing' : 'S3D_DRAWS_PER_FRAME=' + drawsPerFrame[1]})`,
+    drawsPerFrame != null && Number(drawsPerFrame[1]) >= 2048);
 
   const upload = bodyOfIn(d3d, 'int s3d_upload_constants(');
   check('an upload advances the per-stage cursor and remembers its region',

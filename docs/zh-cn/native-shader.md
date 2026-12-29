@@ -1168,6 +1168,21 @@ after this one may read stale constants`：从那一刻起每笔 draw 绑的是�
 over17ms 45~52（每 512 帧窗）；单测 pin `test/unit/stage3d.ts` 的「the per-frame constant-region budget
 fits an 80-mesh city in two passes（S3D_DRAWS_PER_FRAME=1024）」，`stage3d/` 组 104 项全绿。
 
+#### 6.27 D3D12 全岛场景：程序池 256 / 常量区 2048 / 高显存适配器（阶段五百零五，v0.4.486 → v0.4.487）
+
+`nyc-m36` 第二十八批（全岛 37k 楼 / 70k 树 / 394 地铁口 / 陆海公园层）把原生材质推到 90 个、静态网格
+推到 412 个，D3D12 三处硬上限一起撞上：
+
+1. `S3D_DRAWS_PER_FRAME` 1024 → **2048**：一次 `s3d_upload_constants` 占一个区域、顶点/片元各一次，
+   主通道 + 平面反射 + 阴影视锥三遍 ⇒ 日志 `constant regions exhausted (1024 uploads in one frame)`。
+2. `S3D_MAX_PROGRAMS` 96 → **256**：90 个 ShaderMaterial + 内部程序越过 96 槽后 LRU 每帧驱逐并重编译
+   （p50 37 ms 对隐藏岛层 19 ms），再多 3 个叶子材质时 `GPU device lost 0x887a0006 DEVICE_HUNG`；
+   256 槽下 p50 37 → 23–24 ms。
+3. `d3d_hardware_adapter` 改为枚举所有能建 D3D12 设备的适配器、取 `DedicatedVideoMemory` 最大者并打印
+   （本机先枚举到的已是 RTX 4090；修的是混合显卡机器可能先选核显的情况）。
+
+单测：`stage3d/program-pool` 门槛 `>= 256`、`stage3d/d3d-glue` 的常量区门槛 `>= 2048`。
+
 ---
 
 ## 7. AS 侧（asaot3d）要动的清单

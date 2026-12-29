@@ -26090,3 +26090,23 @@ mouseUp → 0），所以 mouseDown 为 true、按住拖动中的 mouseMove 为 
 
 **验收**：`node --test --test-name-pattern='emit/MouseButtonDown' test/unit/emit.ts` 全绿；
 `nyc-m36` 第二十六批实鼠标验证：地图点击传送日志 `NycM36 map teleport (...)` 出现、弹窗关闭。
+
+## 阶段五百零五：D3D12 全岛场景的程序池 / 常量区 / 适配器选择（v0.4.486 → v0.4.487）
+
+`nyc-m36` 第二十八批把全岛 37,352 栋楼（2 km 单元 116 个网格）、70,680 棵树（1 km 单元 195 个网格）、
+394 个地铁口与陆/海/街区/公园层接入场景，一次把原生材质推到 90 个（此前 77）并让静态网格从 93 增到
+412。D3D12 三处硬上限随即触发：
+
+- `S3D_DRAWS_PER_FRAME` 1024 → **2048**：每 draw 两次 `s3d_upload_constants`（顶点/片元），
+  主通道 + 平面反射 + 阴影视锥把 1024 个区域用尽，日志出现 `constant regions exhausted`。
+- `S3D_MAX_PROGRAMS` 96 → **256**：90 个 ShaderMaterial 加内部天空/阴影/反射程序越过 96 槽后，
+  LRU 每帧驱逐并重编译活程序（512 帧 p50 37 ms 对隐藏岛层 19 ms）；再多 3 个叶子材质时直接
+  `GPU device lost (0x887a0006) DEVICE_HUNG`。256 槽下不再驱逐，p50 37 → 23–24 ms。
+- `d3d_glue.cc` 的 `d3d_hardware_adapter` 从「第一个能建 D3D12 设备的适配器」改成「专用显存最大者」
+  并打印枚举结果（本机 `adapter 0: NVIDIA GeForce RTX 4090 D (3072 MB)`、`adapter 1: Microsoft Basic
+  Render Driver (0 MB)` —— 本机原先已是 adapter 0，性能提升来自程序池；选择器修的是混合显卡机器会先
+  枚举到核显的情况）。
+
+**验收**：`stage3d/program-pool`（门槛 ≥256）与 `stage3d/d3d-glue`（`S3D_DRAWS_PER_FRAME` ≥2048）全绿；
+`nyc-m36` 第二十八批 512 帧 `p50 23 ms`（反射开）/ 20 ms（反射关），无 `constant regions exhausted` /
+`device lost`；文档 `docs/zh-cn|en/native-shader.md` §6.27。
