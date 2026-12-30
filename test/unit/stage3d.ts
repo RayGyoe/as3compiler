@@ -833,15 +833,16 @@ function checkStage3dProgramCache(): string[] {
   for (const [name, src] of backends) {
     check(`${name}: s3d_compile takes the Program3D key`, /int s3d_compile\(void\* ctx, void\* key, /.test(src));
     // Stage 502: WebGL2 and Metal were still at 16 while the web build of nyc-m36
-    // holds 94 live programs in one frame (55 native materials + 39 mirrored AGAL
+    // held 94 live programs in one frame (55 native materials + 39 mirrored AGAL
     // materials). An LRU smaller than the live set does not degrade, it thrashes:
     // 1754 glCreateProgram / 3508 glCompileShader in ~5 s against 1960 draws, 65% of
     // the CPU profile in getShaderParameter/getProgramParameter and 2.7 fps. At 128
-    // the same page runs 60 fps. So the pool must cover the D3D12 arm's floor (>= 96)
-    // on every arm, not the old 16.
+    // the same page ran at 60 fps. Stage 509/510 added the island batches ("132
+    // native materials"): the live set passed 128 again and the web build fell back
+    // to 1.8 fps with 2864 glLinkProgram in ~10 s; both arms are now 512.
     const poolCap = /#define S3D_MAX_PROGRAMS (\d+)/.exec(src);
-    check(`${name}: the program pool holds a real native scene (>= 96 live programs)`,
-      poolCap != null && parseInt(poolCap[1], 10) >= 96 && /s3d_prog_stash\(/.test(src) && /s3d_prog_load\(/.test(src)
+    check(`${name}: the program pool holds the whole island scene (>= 512 live programs; batch 32)`,
+      poolCap != null && parseInt(poolCap[1], 10) >= 512 && /s3d_prog_stash\(/.test(src) && /s3d_prog_load\(/.test(src)
       && /S3DProgramCache progs\[S3D_MAX_PROGRAMS\];/.test(src));
     check(`${name}: a repeat of the same source is a BIND, not a recompile`,
       /cached >= 0 && c->progs\[cached\]\.srcHash == srchash/.test(src)
@@ -2857,3 +2858,60 @@ function checkStage3dWebglStreamCache(): string[] {
 }
 
 registerGroup('stage3d/webgl-stream-cache', checkStage3dWebglStreamCache);
+
+// --------------------------------------------------------------------------
+// Stage 510: WebGL2 native hot path. The web build of nyc-m36 went 1.8 -> 60 fps
+// (vsync-capped) after these four fixes: per-program native layout tables, the
+// pointer compile fast path, the offscreen FBO cache, and the renderer's typed
+// uniform plan on the asaot3d side (pinned there / by verify-web, not here).
+registerGroup('stage3d/webgl-native-hotpath', () => {
+  const bad: string[] = [];
+  const ok = (cond: boolean, label: string): void => { if (!cond) bad.push(label); };
+  const webgl = readFileSync(join(root, 'vendor', 'stage3d_webgl.cc'), 'utf8');
+  const bodyOf = (src: string, sig: string): string => {
+    const i = src.indexOf(sig);
+    if (i < 0) return '';
+    const j = src.indexOf('\n}', i + sig.length);
+    return j < 0 ? src.slice(i) : src.slice(i, j + 2);
+  };
+  // 1. compile pointer fast path (ported from the Metal arm): the slot stores the
+  //    translated source pointers, and the cache probe runs before the FNV hash.
+  ok(/const char\* srcVs;/.test(webgl) && /const char\* srcFs;/.test(webgl)
+    && /const char\* progVs;/.test(webgl) && /const char\* progFs;/.test(webgl)
+    && webgl.includes('vs_glsl == c->progs[cached].srcVs && fs_glsl == c->progs[cached].srcFs')
+    && webgl.includes('e->srcVs = c->progVs;') && webgl.includes('c->progVs = e->srcVs;'),
+    'the web program cache stores the translated source pointers and a switch is a pointer hit');
+  const comp = bodyOf(webgl, 'int s3d_compile(void* ctx, void* key, const char* vs_glsl, const char* fs_glsl, char* errbuf, int errbuf_size) {');
+  const ptr = comp.indexOf('vs_glsl == c->progs[cached].srcVs');
+  const hash = comp.indexOf('s3d_src_hash(vs_glsl, fs_glsl)');
+  ok(ptr > 0 && hash > ptr,
+    'the WebGL pointer cache probe runs BEFORE the source hash');
+  // 2. per-program native layout tables: resolved once per program, carried with
+  //    the cache slot, and replayed on a switch instead of glGetUniformLocation.
+  ok(/int nLoc\[2\]\[S3D_MAX_NATIVE_UNIFORM\];/.test(webgl)
+    && /int nBlockIndex\[2\]\[S3D_MAX_NATIVE_BLOCK\];/.test(webgl)
+    && /int nLayoutValid;/.test(webgl)
+    && /if \(c->nativeLayoutValid && c->nativeLayoutProg == c->prog && c->nativeLayoutHash == h\) return;/.test(webgl)
+    && webgl.includes('e->nLayoutValid = 1;') && webgl.includes('c->nativeLayoutValid = 1;'),
+    'native GL uniform locations are cached per program in S3DProgramCache and replayed on a switch');
+  const stash = bodyOf(webgl, 'static void s3d_prog_stash(S3DContext* c) {');
+  const load = bodyOf(webgl, 'static void s3d_prog_load(S3DContext* c, int idx) {');
+  ok(stash.includes('memcpy(e->nLoc, c->nativeLoc, sizeof(e->nLoc));')
+    && load.includes('memcpy(c->nativeLoc, e->nLoc, sizeof(e->nLoc));')
+    && webgl.includes('c->nativeLayoutValid = 0;'),
+    'stash/load carry the per-program layout tables and a recompile invalidates them');
+  // 3. offscreen FBO cache: no per-switch glCheckFramebufferStatus sync.
+  ok(/#define S3D_RT_CACHE 8/.test(webgl) && /S3DRt\* rtCache\[S3D_RT_CACHE\];/.test(webgl)
+    && /c->rtCache\[c->rtCacheN\+\+\] = rt;/.test(webgl)
+    && /for \(int i = 0; i < c->rtCacheN; i\+\+\) s3d_rt_discard\(c->rtCache\[i\]\);/.test(webgl),
+    'the web render-override FBOs are cached per (slots,w,h,isHalf) and freed at destroy');
+  const rt = bodyOf(webgl, 'void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {');
+  const miss = rt.indexOf('S3DRt* rt = s3d_rt_for');
+  const check = rt.indexOf('GLenum st = glCheckFramebufferStatus', miss);
+  ok(miss > 0 && check > miss && rt.includes('r->ncolors != hi || r->width != w || r->height != h || r->isHalf != isHalf'),
+    'set_render_target_at reuses a cached FBO and only checks completeness when creating a new one');
+  ok(webgl.includes('if (c->overrideRt == r) c->overrideRt = NULL;') && webgl.includes('s3d_rt_discard(r);'),
+    'destroying a render texture drops every FBO cache entry that referenced it');
+  console.log(`     [stage3d] ${ok} check(s) passed`);
+  return bad;
+});

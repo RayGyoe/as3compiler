@@ -199,6 +199,11 @@ struct S3DNativeTarget {
 #define S3D_MAX_NATIVE_UNIFORM 64
 #define S3D_MAX_NATIVE_PAYLOAD 256   // bytes; 64 floats = mat4[4] / vec4[16]
 
+// Cache of bindable offscreen FBOs per (color slots, w, h, isHalf). A fresh FBO on
+// every render-target switch made glCheckFramebufferStatus a per-frame GPU sync
+// (measured 1.3 ms/frame on nyc-m36's web build). See s3d_set_render_target_at.
+#define S3D_RT_CACHE 8
+
 // Registry entry for a texture object's GL target. A cube map can only ever be
 // bound to GL_TEXTURE_CUBE_MAP (and its sampler parameters live on that target),
 // but GL has no "what target is this name" query, so the uploads record it here
@@ -231,15 +236,43 @@ struct S3DContext;
 // render-to-texture pass adds; each slot carries uniVC/uniFC (2 KB), so 128 is ~270 KB
 // per context and costs nothing until programs exist. If a scene ever needs more
 // than this the refusal is silent thrash again -- watch glCreateProgram, not fps.
-#define S3D_MAX_PROGRAMS 128
+//
+// 128 -> 512 (stage 509): the island batches (nyc-m36 "132 native materials") pushed
+// the live set past 128 again, and the same thrash came back -- measured on the web
+// build in real Chrome/Metal: 2864 glLinkProgram in ~10 s against ~7.5k draws,
+// 117k getProgramParameter / 117k getActiveUniform (driver reflection per re-link),
+// 1.8 fps with 83% of the CPU profile inside getShaderParameter. The Metal arm hit
+// the identical cliff and went 11 -> 40 fps at 512. 512 slots x 2 KB of uniform
+// location tables is ~1 MB per context.
+#define S3D_MAX_PROGRAMS 512
 
 struct S3DProgramCache {
   void* key;              // Program3D identity (never cleared: the slot's name)
   unsigned long long srcHash;  // hash of the GLSL this slot was compiled from
+  // Source POINTERS, not just the hash (stage 509): the native path always passes
+  // key == vs_glsl, and one NativeProgram3D owns exactly one immutable translated
+  // pair, so pointer equality is an exact cache probe with no hashing at all.
+  const char* srcVs;
+  const char* srcFs;
   int used;               // whether the slot is allocated
   GLuint prog;            // owned by the slot while it is STASHED
   int uniVC[256];         // constant-register uniform locations (per program!)
   int uniFC[256];
+  // Native-channel slot tables resolved by s3d_native_layout, stored PER PROGRAM
+  // instead of only for the last one (stage 509). They used to live only in the
+  // context and were invalidated by every program switch, so a scene that cycles
+  // through >1 material re-resolved every name with glGetUniformLocation on EVERY
+  // draw (measured in nyc-m36: ~40 lookups + UTF-8 conversions per draw, 16% of
+  // the CPU profile). Copied in/out by s3d_prog_stash/load like uniVC/uniFC.
+  int nLoc[2][S3D_MAX_NATIVE_UNIFORM];
+  int nBase[2][S3D_MAX_NATIVE_UNIFORM];
+  int nComps[2][S3D_MAX_NATIVE_UNIFORM];
+  int nSize[2][S3D_MAX_NATIVE_UNIFORM];
+  int nUnit[2][S3D_MAX_NATIVE_TEX];
+  unsigned char nTexTable[2][S3D_MAX_NATIVE_TEX];
+  int nBlockIndex[2][S3D_MAX_NATIVE_BLOCK];
+  unsigned long long nLayoutHash;
+  int nLayoutValid;
   int ncolor;             // MRT：该片元程序的输出数（stash/load 随迁）
   unsigned long stamp;    // LRU stamp
 };
@@ -299,6 +332,13 @@ struct S3DRt {
   int ncolors;
 };
 
+static void s3d_rt_discard(S3DRt* rt) {
+  if (rt == NULL) return;
+  if (rt->fbo != 0) glDeleteFramebuffers(1, &rt->fbo);
+  if (rt->depthStencil != 0) glDeleteRenderbuffers(1, &rt->depthStencil);
+  delete rt;
+}
+
 struct S3DContext {
   int width, height;
   // Back-buffer target (BGRA8-equivalent RGBA8 + depth24stencil8).
@@ -306,8 +346,10 @@ struct S3DContext {
   GLuint color;
   GLuint depthStencil;
   // Current render override (rendering into a render texture); nil when drawing
-  // to the back buffer.
+  // to the back buffer. Points into rtCache when non-null.
   S3DRt* overrideRt;
+  S3DRt* rtCache[S3D_RT_CACHE];
+  int rtCacheN;
   // MRT slot 表（GL texture name，0 = 空）；overrideRt 是活跃集的组合 FBO。
   GLuint rtSlots[4];
   int rtCount;
@@ -328,6 +370,8 @@ struct S3DContext {
   int nprogs;
   void* progKey;            // identity of the live program (NULL = not cached)
   unsigned long long progHash;   // GLSL source hash of the live program
+  const char* progVs;       // translated sources the live program was compiled from
+  const char* progFs;
   unsigned long progstamp;  // LRU source for the slots
   // Vertex streams: one VBO per stream index, uploaded on s3d_upload_vertex.
   GLuint vbo[S3D_MAX_ATTR];
@@ -442,6 +486,7 @@ struct S3DContext {
   S3DNativeTarget* nativeTarget;          // NULL = draw to the back buffer
   GLuint nativeLayoutProg;                // program the layout table was resolved for
   unsigned long long nativeLayoutHash;    // and the table it was resolved from
+  int nativeLayoutValid;                  // nativeLoc[] holds a resolved table for this prog
 };
 
 // Program-cache helper, defined with s3d_compile further down but needed by the
@@ -469,7 +514,16 @@ static void s3d_unbind_texture_everywhere(GLuint t) {
     for (int i = 0; i < S3D_MAX_TEX; i++) if (c->textures[i] == t) { c->textures[i] = 0; c->texHasMips[i] = 0; }
     for (int s = 0; s < 2; s++)
       for (int i = 0; i < S3D_MAX_NATIVE_TEX; i++) if (c->nativeTex[s][i] == t) c->nativeTex[s][i] = 0;
-    if (c->overrideRt != NULL && c->overrideRt->color == t) c->overrideRt = NULL;
+    for (int i = c->rtCacheN - 1; i >= 0; i--) {
+      S3DRt* r = c->rtCache[i];
+      if (r == NULL) continue;
+      int hit = 0;
+      for (int k = 0; k < r->ncolors; k++) if (r->colors[k] == t) { hit = 1; break; }
+      if (!hit) continue;
+      if (c->overrideRt == r) c->overrideRt = NULL;
+      s3d_rt_discard(r);
+      c->rtCache[i] = c->rtCache[--c->rtCacheN];
+    }
     // A destroyed attachment leaves its cached FBO unusable, and a stale entry would
     // be found again by the identity match (ids are recycled) and drawn into.
     for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++) {
@@ -681,6 +735,7 @@ void* s3d_create(int width, int height) {
   for (int s = 0; s < 2; s++)
     for (int i = 0; i < S3D_MAX_NATIVE_TEX; i++) c->nativeUnit[s][i] = (s == 0) ? (8 + i) : i;
   c->nativeLayoutProg = 0;
+  c->nativeLayoutValid = 0;
   c->nativeTarget = NULL;
   c->uniVC[0] = -1;  // memset already zeroed; -1 marks "not linked yet"
   for (int i = 0; i < 256; i++) { c->uniVC[i] = -1; c->uniFC[i] = -1; }
@@ -718,6 +773,8 @@ void s3d_destroy(void* ctx) {
   for (int i = 0; i < c->nprogs; i++) s3d_prog_release(&c->progs[i]);
   c->nprogs = 0;
   c->progKey = NULL;
+  c->progVs = NULL;
+  c->progFs = NULL;
   for (int i = 0; i < S3D_MAX_ATTR; i++) if (c->vboScratch[i] != 0) glDeleteBuffers(1, &c->vboScratch[i]);
   if (c->iboScratch != 0) glDeleteBuffers(1, &c->iboScratch);
   if (c->vbc != NULL) {
@@ -732,6 +789,9 @@ void s3d_destroy(void* ctx) {
   if (c->color != 0) glDeleteTextures(1, &c->color);
   if (c->depthStencil != 0) glDeleteRenderbuffers(1, &c->depthStencil);
   if (c->vao != 0) glDeleteVertexArrays(1, &c->vao);
+  for (int i = 0; i < c->rtCacheN; i++) s3d_rt_discard(c->rtCache[i]);
+  c->rtCacheN = 0;
+  c->overrideRt = NULL;
   for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++)
     if (c->nativeTargets[i].fbo != 0) glDeleteFramebuffers(1, &c->nativeTargets[i].fbo);
   // c->textures[] and overrideRt->color are BORROWED (owned by Texture->gpu).
@@ -1287,33 +1347,39 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != 0) hi = i + 1;
   if (c->rtSlots[0] == 0) hi = 0;
   c->rtCount = hi;
-  if (c->overrideRt != NULL) {
-    S3DRt* old = c->overrideRt;
-    glDeleteFramebuffers(1, &old->fbo);
-    glDeleteRenderbuffers(1, &old->depthStencil);
-    delete old;
-    c->overrideRt = NULL;
-  }
-  if (hi == 0) { sk_gr_reset_context(); return; }
+  if (hi == 0) { c->overrideRt = NULL; sk_gr_reset_context(); return; }
   int w = 0, h = 0, isHalf = 0;
   for (int i = 0; i < c->rtTexN; i++) {
     if (c->rtTex[i].id == c->rtSlots[0]) {
       w = c->rtTex[i].width; h = c->rtTex[i].height; isHalf = c->rtTex[i].isHalf; break;
     }
   }
-  if (w <= 0 || h <= 0) return;
-  c->overrideRt = s3d_rt_for(c, c->rtSlots[0], w, h);
-  if (c->overrideRt == NULL) return;
-  c->overrideRt->isHalf = isHalf;
+  if (w <= 0 || h <= 0) { c->overrideRt = NULL; return; }
+  // Reuse the cached FBO for this exact (slots, w, h, isHalf). Recreating it per
+  // switch meant a fresh glCheckFramebufferStatus per render-target change, a GPU
+  // sync right before the render command stream (7.7% of nyc-m36's web CPU profile).
+  for (int i = 0; i < c->rtCacheN; i++) {
+    S3DRt* r = c->rtCache[i];
+    if (r == NULL || r->ncolors != hi || r->width != w || r->height != h || r->isHalf != isHalf) continue;
+    int same = 1;
+    for (int k = 0; k < hi; k++) if (r->colors[k] != c->rtSlots[k]) { same = 0; break; }
+    if (!same) continue;
+    c->overrideRt = r;
+    sk_gr_reset_context();
+    return;
+  }
+  S3DRt* rt = s3d_rt_for(c, c->rtSlots[0], w, h);
+  if (rt == NULL) { c->overrideRt = NULL; return; }
+  rt->isHalf = isHalf;
+  rt->ncolors = hi;
+  for (int i = 0; i < hi; i++) rt->colors[i] = c->rtSlots[i];
   if (hi > 1) {
-    glBindFramebuffer(GL_FRAMEBUFFER, c->overrideRt->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, rt->fbo);
     GLenum bufs[4];
     for (int i = 0; i < hi; i++) {
-      c->overrideRt->colors[i] = c->rtSlots[i];
       bufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
       if (i > 0) glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, c->rtSlots[i], 0);
     }
-    c->overrideRt->ncolors = hi;
     glDrawBuffers(hi, bufs);
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1321,6 +1387,13 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
       fprintf(stderr, "stage3d_webgl: MRT FBO incomplete (0x%x)\n", (unsigned)st);
     }
   }
+  if (c->rtCacheN >= S3D_RT_CACHE) {
+    s3d_rt_discard(c->rtCache[0]);
+    for (int i = 1; i < c->rtCacheN; i++) c->rtCache[i - 1] = c->rtCache[i];
+    c->rtCacheN--;
+  }
+  c->rtCache[c->rtCacheN++] = rt;
+  c->overrideRt = rt;
   sk_gr_reset_context();
 }
 
@@ -1352,6 +1425,9 @@ void* s3d_get_render_target(void* ctx) {
 static void s3d_prog_release(S3DProgramCache* e) {
   if (e->prog != 0) { glDeleteProgram(e->prog); e->prog = 0; }
   for (int i = 0; i < 256; i++) { e->uniVC[i] = -1; e->uniFC[i] = -1; }
+  e->nLayoutValid = 0;
+  e->srcVs = NULL;
+  e->srcFs = NULL;
 }
 
 // Move the LIVE program into the cache slot named c->progKey, so a later switch
@@ -1384,10 +1460,32 @@ static void s3d_prog_stash(S3DContext* c) {
   memcpy(e->uniVC, c->uniVC, sizeof(e->uniVC));
   memcpy(e->uniFC, c->uniFC, sizeof(e->uniFC));
   e->srcHash = c->progHash;
+  e->srcVs = c->progVs;
+  e->srcFs = c->progFs;
+  // Take the resolved native layout with the program. It belongs to the GL program
+  // object (locations are per link), so it is valid exactly while this slot owns it.
+  if (c->nativeLayoutValid && c->nativeLayoutProg == c->prog) {
+    memcpy(e->nLoc, c->nativeLoc, sizeof(e->nLoc));
+    memcpy(e->nBase, c->nativeBase, sizeof(e->nBase));
+    memcpy(e->nComps, c->nativeComps, sizeof(e->nComps));
+    memcpy(e->nSize, c->nativeSize, sizeof(e->nSize));
+    memcpy(e->nUnit, c->nativeUnit, sizeof(e->nUnit));
+    memcpy(e->nTexTable, c->nativeTexTable, sizeof(e->nTexTable));
+    memcpy(e->nBlockIndex, c->nativeBlockIndex, sizeof(e->nBlockIndex));
+    e->nLayoutHash = c->nativeLayoutHash;
+    e->nLayoutValid = 1;
+  } else {
+    e->nLayoutValid = 0;
+  }
+  c->nativeLayoutValid = 0;
+  c->nativeLayoutProg = 0;
+  c->nativeLayoutHash = 0;
   e->stamp = ++c->progstamp;
   c->prog = 0;
   for (int i = 0; i < 256; i++) { c->uniVC[i] = -1; c->uniFC[i] = -1; }
   c->progKey = NULL;
+  c->progVs = NULL;
+  c->progFs = NULL;
 }
 
 // Move a cached program's state back into the live slots. The slot keeps its key
@@ -1402,6 +1500,24 @@ static void s3d_prog_load(S3DContext* c, int idx) {
   for (int i = 0; i < 256; i++) { e->uniVC[i] = -1; e->uniFC[i] = -1; }
   c->progKey = e->key;
   c->progHash = e->srcHash;
+  c->progVs = e->srcVs;
+  c->progFs = e->srcFs;
+  if (e->nLayoutValid) {
+    memcpy(c->nativeLoc, e->nLoc, sizeof(e->nLoc));
+    memcpy(c->nativeBase, e->nBase, sizeof(e->nBase));
+    memcpy(c->nativeComps, e->nComps, sizeof(e->nComps));
+    memcpy(c->nativeSize, e->nSize, sizeof(e->nSize));
+    memcpy(c->nativeUnit, e->nUnit, sizeof(e->nUnit));
+    memcpy(c->nativeTexTable, e->nTexTable, sizeof(e->nTexTable));
+    memcpy(c->nativeBlockIndex, e->nBlockIndex, sizeof(e->nBlockIndex));
+    c->nativeLayoutHash = e->nLayoutHash;
+    c->nativeLayoutProg = c->prog;
+    c->nativeLayoutValid = 1;
+  } else {
+    c->nativeLayoutValid = 0;
+    c->nativeLayoutProg = 0;
+    c->nativeLayoutHash = 0;
+  }
   e->stamp = ++c->progstamp;
 }
 
@@ -1432,12 +1548,27 @@ int s3d_compile(void* ctx, void* key, const char* vs_glsl, const char* fs_glsl, 
   // reads it, so it says so through a one-shot flag.
   if (!c->compilingNative) c->nativeMode = 0;
   c->compilingNative = 0;
+  // Pointer fast path before the source hash (stage 509, ported from the Metal
+  // arm): hashing both translated sources on EVERY draw cost ~20% of the web CPU
+  // profile once the stream cache was in place. A native program's translated
+  // text is a pair of immutable strings owned by its NativeProgram3D and a
+  // re-upload makes a new pair, so equal (key, vs, fs) pointers mean equal
+  // content. Any other shape falls through to the FNV check below.
+  if (key != NULL && key == c->progKey && c->prog != 0 && vs_glsl == c->progVs && fs_glsl == c->progFs) return 1;
+  if (key != NULL) {
+    int cached = -1;
+    for (int i = 0; i < c->nprogs; i++) if (c->progs[i].used && c->progs[i].key == key) { cached = i; break; }
+    if (cached >= 0 && vs_glsl == c->progs[cached].srcVs && fs_glsl == c->progs[cached].srcFs) {
+      if (c->progKey == key && vs_glsl == c->progVs && fs_glsl == c->progFs) return 1;
+      if (c->progKey != key) { s3d_prog_stash(c); s3d_prog_load(c, cached); return 1; }
+    }
+  }
   const unsigned long long srchash = s3d_src_hash(vs_glsl, fs_glsl);
   if (key != NULL) {
     int cached = -1;
     for (int i = 0; i < c->nprogs; i++) if (c->progs[i].used && c->progs[i].key == key) { cached = i; break; }
     if (cached >= 0 && c->progs[cached].srcHash == srchash) {
-      if (c->progKey == key && c->progHash == srchash) return 1;
+      if (c->progKey == key && c->progHash == srchash) { c->progVs = vs_glsl; c->progFs = fs_glsl; return 1; }
       if (c->progKey != key) { s3d_prog_stash(c); s3d_prog_load(c, cached); return 1; }
     }
     // Preserve whatever program is live, then drop a stale copy of THIS one.
@@ -1447,6 +1578,12 @@ int s3d_compile(void* ctx, void* key, const char* vs_glsl, const char* fs_glsl, 
   } else {
     // No identity to cache under: the previous program is unreachable.
     if (c->prog != 0) { glDeleteProgram(c->prog); c->prog = 0; }
+    c->progKey = NULL;
+    c->progVs = NULL;
+    c->progFs = NULL;
+    c->nativeLayoutValid = 0;
+    c->nativeLayoutProg = 0;
+    c->nativeLayoutHash = 0;
   }
   GLuint vs = glCreateShader(GL_VERTEX_SHADER);
   glShaderSource(vs, 1, &vs_glsl, NULL);
@@ -1502,6 +1639,11 @@ int s3d_compile(void* ctx, void* key, const char* vs_glsl, const char* fs_glsl, 
   // stashes it under the right slot and a re-upload is detected.
   c->progKey = key;
   c->progHash = srchash;
+  c->progVs = vs_glsl;
+  c->progFs = fs_glsl;
+  c->nativeLayoutValid = 0;
+  c->nativeLayoutProg = 0;
+  c->nativeLayoutHash = 0;
   for (int i = 0; i < c->nprogs; i++) if (c->progs[i].used && c->progs[i].key == key) { c->progs[i].stamp = ++c->progstamp; break; }
   // Cache the constant-register and sampler locations once per program (a per-draw
   // glGetUniformLocation would cost a string lookup for every register).
@@ -2229,7 +2371,7 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds, co
     h ^= (unsigned long long)(kinds[i] * 131 + stages[i] * 17 + slots[i]);
     h *= 1099511628211ULL;
   }
-  if (c->nativeLayoutProg == c->prog && c->nativeLayoutHash == h) return;
+  if (c->nativeLayoutValid && c->nativeLayoutProg == c->prog && c->nativeLayoutHash == h) return;
   GLint prev = 0;
   glGetIntegerv(GL_CURRENT_PROGRAM, &prev);
   glUseProgram(c->prog);
@@ -2327,6 +2469,7 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds, co
   }
   c->nativeLayoutProg = c->prog;
   c->nativeLayoutHash = h;
+  c->nativeLayoutValid = 1;
   if (prev != (GLint)c->prog) glUseProgram((GLuint)prev);
   sk_gr_reset_context();
 }

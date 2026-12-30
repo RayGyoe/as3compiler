@@ -1138,6 +1138,9 @@ Measured: the same page holds **60.3 fps** (rAF-capped), 134 `glCreateProgram` i
 **(Stage 509 measured apps/nyc-m36 on macOS/Metal: 138 live programs, so 128 still thrashed; the Metal pool is now
 512 -- see 6.30.)**
 
+(Stage 510 measured the web build on real GPU Chrome: after the island batches the live set also passed 128 and
+the page fell back to 1.8 fps with 2864 `glLinkProgram` calls in ~10 s, so the WebGL2 pool is 512 too -- see 6.31.)
+
 #### 6.25.8 The WebGL2 stream / index cache (stage 502)
 
 After the pool fix: 2.7 -> **36.9 fps**; the frame was still CPU bound (~27 ms, profile saturated). With debug
@@ -1315,6 +1318,58 @@ after 4; **58 fps** (green HUD; `draws/s ~ 17600`, `gpu ~ 17-20 ms`) after 5, wi
 `endtime-m37` (ALL PASS), `ocean-m34` (all PASS); `npm run test:unit` 74/74 (updated the TRACE format pin in
 `stage3d/program-cache`, the divisor-variant pin in `stage3d/instancing`, and the Metal-cache pin in
 `stage3d/webgl-stream-cache`).
+
+#### 6.31 Web `nyc-m36` performance: program pool 512 + compile fast path + per-program layout tables + FBO cache (stage 510, v0.4.491 -> v0.4.492)
+
+**Context**: after stage 509 fixed macOS/Metal `nyc-m36`, the rebuilt web page (`tools/build-web.cjs --only nyc-m36`)
+measured on headed Chrome (CDP-driven; `ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max)`, 1280x713) ran at **1.8 fps**
+(p50 rAF gap 550 ms). CDP CPU profile: 83% in `getShaderParameter`, 4% in `getProgramParameter`; ~10 s saw `glCreateProgram`
+**2864** times, `glLinkProgram` **2864** times, `getActiveUniform` 117k times against ~7.5k draws -- the stage-502 failure
+mode again: the program pool was too small.
+
+**Five fixes**:
+
+1. **WebGL2 program pool 128 -> 512**: at stage 502 nyc-m36 held 94 live programs (55 native + 39 mirrored AGAL), so 128
+   sufficed; the stage-509 island batches ("132 native materials") pushed the live set past 128 and the LRU thrashed again.
+   Now 512 (~1 MB per context, comment updated), matching the Metal arm (6.30). Result **37.6 fps**, with zero
+   `glCreateProgram/glLinkProgram` delta in steady state. Remaining profile: `s3d_compile` 19%, `s3d_native_layout` +
+   `as_shader_apply_layout` + UTF-8 conversion ~18%, `checkFramebufferStatus` 2.4%, renderer AS3 dynamic access ~15%.
+2. **Compile pointer fast path (ported from the Metal arm)**: `s3d_compile` probes the cache slot by `key` before hashing;
+   the slot stores `srcVs/srcFs` source pointers (live `progVs/progFs`, carried by `stash/load`). Equal `(key, vs, fs)`
+   pointers hit or switch directly without re-hashing tens of KB every draw; other shapes still compare the FNV hash (keeping
+   the `Program3D.upload` re-upload semantics).
+3. **Per-program native layout tables**: `s3d_native_layout` used to cache only the "last program" resolution, invalidated by
+   every program switch, so alternating materials redid `glGetUniformLocation` (~40 names + wasm->JS UTF-8 decoding per draw,
+   16% of the profile). `S3DProgramCache` now carries `nLoc/nBase/nComps/nSize/nUnit/nTexTable/nBlockIndex/nLayoutHash/nLayoutValid`,
+   moved by `s3d_prog_stash/load` like `uniVC/uniFC`, and invalidated on recompile/release/re-resolve. One resolve per program.
+4. **Offscreen FBO cache**: `s3d_set_render_target_at` used to recreate the FBO and call `glCheckFramebufferStatus` on every
+   render-target switch (a GL sync point; twice per frame for nyc-m36's reflection + shadow, 1.3 ms/frame). New
+   `S3D_RT_CACHE 8` caches `S3DRt` by `(colors[], w, h, isHalf)`; a hit only switches `overrideRt`; completeness is checked
+   once when a FBO is created; destroying a texture drops entries referencing it; `s3d_destroy` frees all of them.
+5. **Renderer hot loop (asaot3d)**: `NativeShaderRenderer._buildPlan`'s plan is now the typed class `NativeUniformPlan`
+   (`seam/asaot/three/NativeUniformPlan.as`) instead of a dynamic `Object`; `_applySamplerStates` uses parallel arrays instead of
+   per-sampler objects in `texList`, and no longer allocates `{}` per draw when `material.samplers == null`. Measured
+   `as_dyn_get` 502 -> 366 ms / 4 s, profile idle 11% -> 16%.
+
+**Measured** (headed Chrome, real GPU, rAF over 4 s):
+
+| Stage | fps | rAF p50 / p95 | Steady-state GL delta |
+|---|---|---|---|
+| Before (128 slots) | 1.8 | 550 / 567 ms | 2864 links / ~10 s |
+| (1) pool 512 | 37.6 | 32.7 / 34.2 ms | 0 links, 34k bufferData |
+| (2) + compile fast path | 59.7 | 16.7 / 18.5 ms | same |
+| (3)(4) layout + FBO cache | 60.0 | 16.6 / 18.5 ms | same (vsync cap, 11.2% idle) |
+| (5) + typed plan | 60.0 | 16.7 / 18.5 ms | same (18.6% idle headroom) |
+
+**Regression**: rebuilt the `nyc-m36,ocean-m34` web pages; `node tools/verify-web.cjs --only nyc-m36,ocean-m34 --shots`
+**2/2 PASS** (shots 326 KB / 617 KB); rebuilt and ran native `nyc-m36` and `ocean-m34` with no errors/exceptions (ocean
+self-checks all PASS); unit pin `stage3d/program-cache` pool floor 96 -> 512 (Metal/WebGL 512, D3D12 stays 256) and new
+`stage3d/webgl-native-hotpath` pins (1)-(4); `stage3d/` groups 104/104 PASS.
+
+**Remaining opportunities (not defects)**: `as_shader_apply_layout` still rebuilds eight stack arrays from Vectors and makes
+`s3d_native_layout` re-hash names on every `useProgram` (~4%); the renderer's `box.value` and `_bindAttributes`' `attrs` are
+still dynamic object reads; city-side `CityNativeSet_sync` `strcmp` is on the list too. The web build is at the vsync cap;
+further changes are headroom for low-end devices.
 
 ---
 

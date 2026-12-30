@@ -1130,7 +1130,9 @@ CPU profile（CDP `Profiler`，无符号表也认得出 GL 调用）：65% 在 `
 2 KB ⇒ 128 槽 ≈ 270 KB/上下文）。验收：同一页面 **60.3 fps**（rAF 60 封顶），整轮 `glCreateProgram`
 134 次（compileShader 3508 → 268），`getShaderParameter` 一类掉出榜单。单测 `stage3d/program-cache`
 的 pin 从 `#define S3D_MAX_PROGRAMS 16` 改成「≥ 96」（三臂同一下界）。**Metal 同值对齐但本机无法验证**。
-**（阶段五百零九在 macOS/Metal 上实测：nyc-m36 的活跃程序是 138 个，128 仍会抖动 ⇒ Metal 池提到 512，见 §6.30。）**
+**（阶段五百零九在 macOS/Metal 上实测：nyc-m36 的活跃程序是 138 个，128 仍会抖动 ⇒ Metal 池提到 512，见 §6.30。
+阶段五百一十在真实 GPU 的 Chrome 上量 web 版：全岛批次后活跃集同样越过 128，web 页回落到 1.8 fps（~10 s 内 2864 次
+`glLinkProgram`）⇒ WebGL2 池也提到 512，见 §6.31。）**
 
 #### 6.25.8 WebGL2 臂的流/索引缓冲缓存（阶段五百零二）
 
@@ -1301,6 +1303,55 @@ fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant int& uToneMode
 **回归**：macOS 重建并实跑 `shader-m30`（全部自检 PASS）、`instancing-m40`（含实例化 PASS）、
 `endtime-m37`（ALL PASS）、`ocean-m34`（全部 PASS）；`npm run test:unit` 74/74（更新了 `stage3d/program-cache`
 的 TRACE 格式、`stage3d/instancing` 的 divisor 变体钉、`stage3d/webgl-stream-cache` 的 Metal 缓存钉）。
+
+### 6.31 Web 版 `nyc-m36` 的性能修复：程序池 512 + 编译快径 + 每程序 layout 表 + FBO 缓存（阶段五百一十，v0.4.491 → v0.4.492）
+
+**背景**：阶段五百零九修好 macOS/Metal 的 `nyc-m36` 后，重建 web 页（`tools/build-web.cjs --only nyc-m36`），用 headed
+Chrome（CDP 驱动；`ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max)`，1280×713）实测只有 **1.8 fps**（rAF 间隔 p50
+550 ms）。CDP CPU profile：83% 在 `getShaderParameter`、4% `getProgramParameter`；约 10 s 内 `glCreateProgram` **2864**
+次、`glLinkProgram` **2864** 次、`getActiveUniform` 11.7 万次，而 draw 约 7.5 千次——与阶段五百零二的失效模式一模一样：
+程序池又小了。
+
+**五处修法**：
+
+1. **WebGL2 程序池 128 → 512**：阶段五百零二时 nyc-m36 活跃程序 94 个（55 原生 + 39 镜像 AGAL），128 够用；阶段五百零九
+   的全岛批次（"132 native materials"）把活跃集推过 128，LRU 重新逐项驱逐。改到 512（约 1 MB/上下文，源码注释更新），与
+   Metal 臂（§6.30）同值。修后 **37.6 fps**，稳态窗口内 `glCreateProgram/linkProgram` 增量为 **0**。剩余 profile：
+   `s3d_compile` 19%、`s3d_native_layout` + `as_shader_apply_layout` + UTF-8 转换约 18%、`checkFramebufferStatus` 2.4%、
+   渲染器 AS3 动态访问约 15%。
+2. **编译指针快径（移植自 Metal 臂）**：`s3d_compile` 在算 FNV 前先按 `key` 找缓存槽；槽里存 `srcVs/srcFs` 源指针
+   （live 程序记 `progVs/progFs`，`stash/load` 随迁）。`(key, vs, fs)` 三个指针都相同就直接命中或切换，不再对几十 KB 译文
+   每 draw 重算 hash；其余形状仍走原 hash 比较（保留 `Program3D.upload` 重传语义）。
+3. **每程序原生 layout 表**：`s3d_native_layout` 过去只缓存「上一个程序」的解析结果，换程序即失效；材质交替时每个 draw
+   都要重做一遍 `glGetUniformLocation`（每个程序约 40 个名字 + wasm→JS UTF-8 解码，占 profile 16%）。现在 `S3DProgramCache`
+   带 `nLoc/nBase/nComps/nSize/nUnit/nTexTable/nBlockIndex/nLayoutHash/nLayoutValid`，`s3d_prog_stash/load` 与 `uniVC/uniFC`
+   一样随程序搬移；重编译、释放槽位或 `nativeLayout` 重新解析时正确失效。每个程序只解析一次。
+4. **离屏 FBO 缓存**：`s3d_set_render_target_at` 过去每次切换渲染目标都重建 FBO 并 `glCheckFramebufferStatus`（GL 同步点；
+   nyc-m36 的反射 + 阴影每帧 2 次，1.3 ms/帧）。新增 `S3D_RT_CACHE 8` 按 `(colors[], w, h, isHalf)` 缓存 `S3DRt`，命中只切
+   `overrideRt`；`glCheckFramebufferStatus` 只在新建 FBO 时做一次；纹理销毁时清掉引用它的表项，`s3d_destroy` 释放全部。
+5. **渲染器热循环去动态查找（asaot3d）**：`NativeShaderRenderer._buildPlan` 的 plan 从动态 `Object` 改为类型化类
+   `NativeUniformPlan`（`seam/asaot/three/NativeUniformPlan.as`）；`_applySamplerStates` 把 `texList` 的 per-sampler 对象拆成
+   平行数组，且 `material.samplers == null` 时不再每 draw 分配 `{}`。实测 `as_dyn_get` 502 → 366 ms / 4 s，profile idle
+   11% → 16%。
+
+**测量**（headed Chrome 真 GPU，rAF 统计 4 s）：
+
+| 阶段 | fps | rAF p50 / p95 | 稳态 GL delta |
+|---|---|---|---|
+| 修前（128 槽） | 1.8 | 550 / 567 ms | 2864 links / ~10 s |
+| ① 程序池 512 | 37.6 | 32.7 / 34.2 ms | 0 links，34k bufferData |
+| ② + 编译快径 | 59.7 | 16.7 / 18.5 ms | 同上 |
+| ③④ layout 表 + FBO 缓存 | 60.0 | 16.6 / 18.5 ms | 同上（vsync 封顶，idle 11.2%） |
+| ⑤ + 渲染器 plan 类 | 60.0 | 16.7 / 18.5 ms | 同上（idle 18.6%，CPU 余量） |
+
+**回归**：重编 `nyc-m36,ocean-m34` web 页；`node tools/verify-web.cjs --only nyc-m36,ocean-m34 --shots` **2/2 PASS**
+（截图 326 KB / 617 KB）；原生重建并实跑 `nyc-m36`、`ocean-m34` 无 error / 异常（ocean 自检全 PASS）；单元钉
+`stage3d/program-cache` 程序池下限 96 → 512（Metal/WebGL 实际 512，D3D12 256 不变），新增 `stage3d/webgl-native-hotpath`
+钉住 ①~④，`stage3d/` 全组 104/104 PASS。
+
+**仍留的机会（非缺陷）**：`as_shader_apply_layout` 每次 `useProgram` 仍从 `Vector` 重建 8 个栈数组并让 `s3d_native_layout`
+重 hash 名字（约 4%）；渲染器 `box.value` 与 `_bindAttributes` 的 `attrs` 仍是动态对象访问；城市 AS3 侧
+`CityNativeSet_sync` 的 `strcmp` 亦在榜上。web 端已到 vsync 封顶，进一步收益主要是低端设备余量。
 
 ---
 
