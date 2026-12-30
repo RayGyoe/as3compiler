@@ -126,6 +126,9 @@ present 只是 `GrDirectContext::flush()`，不再有 CPU↔JS 逐像素拷贝�
 - **不链接 `zlib`**：web 链接用 `-s USE_ZLIB=1`，Emscripten 同时提供 zlib 头文件与符号；
   显式 `-l zlib` 反而可能冲突。
 - **新增 `font-urls`**：字体字节流 URL 列表，见 §4。
+- **wasm 线性内存上限 4 GB**：编译器在 web 链接固定加 `-s ALLOW_MEMORY_GROWTH=1 -s MAXIMUM_MEMORY=4GB`
+  （wasm32 架构上限；实测大场景 `nyc-m36` 峰值 ~2.06 GB，默认 2 GB 会 OOM，见
+  [`native-shader.md`](native-shader.md) §6.32）。
 
 ## 3. 实现架构
 

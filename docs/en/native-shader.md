@@ -1373,6 +1373,51 @@ further changes are headroom for low-end devices.
 
 ---
 
+#### 6.32 Web `nyc-m36` froze after running for a while: wasm 2 GB ceiling + build-time Vector churn (stage 511, v0.4.492 -> v0.4.493)
+
+**Context**: after stage 510 the web page held 60 fps, but the user reported it froze after running for a while. Reproduced
+with a CDP long-run probe (`asaot3d/temp/weblong.mjs`, sampling fps / `HEAPU8.length` / console errors every 2 s): at ~14 s
+the wasm heap was pinned at **2048 MB** and printed
+`[as3-aot] out of memory: malloc failed for 65536 bytes (gc heap 1984.4 MB in 10728 segments, 44.4 MB free, arena 1.0 MB)`,
+then `exc/cerr` spiked and the page froze.
+
+**Root cause**:
+
+1. **Build-time transient garbage exhausted the 2 GB linear memory**: native `ASC_MEM_TRACE=1 ASC_MEM_FORCE_GC=1` shows
+   the real live GC heap after the city build is only **852 MB**, while the build itself peaked at **1981 MB** --
+   `CityIsland._upQuad` allocated four `new Vector.<Number>(3, true)` per quad for 67,045 trees x 9 quads, about **2.4 M**
+   short-lived Vectors; together with the capacity growth of the big `CityGeo` attribute buffers the build peak approached
+   2 GB. The startup stop-the-world GC ran in the middle of the build (buffered stdout made it look like it was after) and
+   counted that transient set as inuse (1981 MB), so the frame-driven GC trigger became `inuse/8 ~ 248 MB`; with the 2 GB
+   ceiling only ~64 MB headroom remained, so `emscripten_resize_heap` failed before the trigger could ever fire.
+2. **Wasm32's default 2 GB ceiling has no headroom**: even with the trigger fixed, 852 MB live + inter-frame garbage + the
+   build peak crosses 2 GB; the web page hit `HEAPU8.length` = 2048 MB at ~82 s.
+
+**Two fixes**:
+
+1. **Drop the coordinate Vector detour in `CityGeo` (asaot3d)**: new `CityGeo.addQuadCoords(ax..dz, nx, ny, nz)` forwards
+   directly to the existing `_quad(...)`; `CityIsland._upQuad` calls it and no longer allocates four temporary
+   `Vector.<Number>` per quad. Vertices, UVs and winding go through the same `_quad` path (UVs still the 0..1 of `addQuad`),
+   so the image is unchanged. Startup GC snapshot 1981 -> **1723 MB**; native build log `ms(load 1437, build 861)` ->
+   `ms(load 849, build 808)`; full-GC live heap 852 MB.
+2. **Raise the web link ceiling to wasm32's 4 GB** (`src/build.ts`): the link now passes `-s MAXIMUM_MEMORY=4GB` alongside
+   the existing `ALLOW_MEMORY_GROWTH=1`. Pages are committed on demand, so small demos are unaffected; the comment records
+   the measured nyc-m36 numbers.
+
+**Measured** (headed Chrome, real GPU, 1280x713, rAF probe):
+
+| Build | wasm heap | Result |
+|---|---|---|
+| Before (2 GB cap, no tree fix) | hits 2048 MB at 14 s | OOM error, page frozen |
+| Tree fix only (still 2 GB cap) | starts 1865 MB, hits 2048 MB at 82 s | no error for 180 s, but no headroom |
+| Tree fix + `MAXIMUM_MEMORY=4GB` | starts 1865 MB, peak stable at **2057 MB** | **240 s** continuous: 59.9-60 fps, p50 16.5-16.8 ms, `exc=0 cerr=0`, no OOM |
+
+**Regression**: `node tools/verify-web.cjs --only nyc-m36 --shots` PASS; native `nyc-m36` rebuilt and run with no errors;
+new unit group `unit: build/WasmMemoryCeiling` pins that `ALLOW_MEMORY_GROWTH=1` and `MAXIMUM_MEMORY=4GB` both appear in the
+wasm link args.
+
+---
+
 ## 7. AS side (asaot3d) work list
 
 The AS side is the engine: wire the compiler's pipe into a three.js-style author API. This section first

@@ -2725,6 +2725,15 @@ export function buildWebCompileSteps(cfg: BuildConfig, cPath: string, base: stri
   for (const p of cfg.linkPaths) linkArgs.push('-L', p);
   for (const l of uniqueLinkLibs(cfg.linkLibs)) linkArgs.push('-l', l);
   linkArgs.push('-s', 'ALLOW_MEMORY_GROWTH=1');
+  // Wasm32's default linear-memory ceiling is 2 GB. Measured on apps/nyc-m36:
+  // the island scene's live GC heap is ~850 MB, and the one-shot build (all
+  // merged CityGeo attribute buffers, plus pre-fix per-quad Vector churn) peaks
+  // around 1.8 GB -- leaving the 2 GB default no headroom, so the first frame-
+  // driven GC cycle could not start before `emscripten_resize_heap` failed and
+  // the page froze on an out-of-memory throw. 4 GB is wasm32's architectural
+  // maximum; the pages are still committed on demand, so small demos are
+  // unaffected (measured nyc-m36 high-water after the island fix: ~2 GB).
+  linkArgs.push('-s', 'MAXIMUM_MEMORY=4GB');
   linkArgs.push('-s', 'USE_ZLIB=1');
   // Emscripten's default wasm stack is 64 KB, and a real demo overruns it. Measured on
   // apps/ocean-m34: 86 passes per frame plus the UI layout recursion (`UiApp.measurePass`

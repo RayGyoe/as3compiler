@@ -1355,6 +1355,47 @@ Chrome（CDP 驱动；`ANGLE (Apple, ANGLE Metal Renderer: Apple M2 Max)`，1280
 
 ---
 
+### 6.32 Web 版 `nyc-m36` 运行一段时间后卡死：wasm 2 GB 上限 + 建城瞬时 Vector 潮（阶段五百一十一，v0.4.492 → v0.4.493）
+
+**背景**：阶段五百一十修完后 web 版稳定 60 fps，但用户报告运行一段时间会卡死。用 CDP 长跑探针
+（`asaot3d/temp/weblong.mjs`，每 2 s 采样 fps / `HEAPU8.length` / console error）复现：约 14 s 时 wasm 堆钉在
+**2048 MB** 并刷出
+`[as3-aot] out of memory: malloc failed for 65536 bytes (gc heap 1984.4 MB in 10728 segments, 44.4 MB free, arena 1.0 MB)`，
+随后 `exc/cerr` 飙升、页面卡死。
+
+**根因**：
+
+1. **建城瞬时垃圾把 2 GB 线性内存吃光**：原生端 `ASC_MEM_TRACE=1 ASC_MEM_FORCE_GC=1` 显示建城结束后的真实存活
+   GC 堆只有 **852 MB**，但建城过程中的代价是 **1981 MB**——`CityIsland._upQuad` 给 67 045 棵树、每棵 9 个 quad
+   各 `new Vector.<Number>(3, true)` 四次，约 **240 万个**短命 Vector；加上大块 `CityGeo` 顶点缓冲的容量增长，
+   建城期峰值逼近 2 GB。启动时的 stop-the-world GC 发生在建城中途（stdout 缓冲让日志看着像建城后），把这一批
+   瞬时对象计入 inuse（1981 MB），于是后续帧驱动 GC 的触发阈值变成 `inuse/8 ≈ 248 MB`；2 GB 上限只剩 ~64 MB
+   余量，根本到不了触发点就先 `emscripten_resize_heap` 失败。
+2. **wasm32 默认 2 GB 上限没有余量**：即使把触发修对，852 MB 存活堆 + 帧间垃圾 + 建城峰值仍会越过 2 GB；
+   实测 web 页在 82 s 左右 `HEAPU8.length` 顶到 2048 MB。
+
+**两处修法**：
+
+1. **去掉 `CityGeo` 的坐标 Vector 中转（asaot3d）**：新增 `CityGeo.addQuadCoords(ax..dz, nx, ny, nz)` 直接转发
+   到已有的 `_quad(...)`；`CityIsland._upQuad` 改为调用它，不再分配 4 个临时 `Vector.<Number>`。quad 的顶点、
+   UV 与绕序完全走同一条 `_quad` 路径（uv 仍是 `addQuad` 的 0..1），画面不变。启动 GC 快照 1981 → **1723 MB**，
+   原生建城日志 `ms(load 1437, build 861)` → `ms(load 849, build 808)`；完整 GC 的存活堆 852 MB。
+2. **web 链接上限提到 wasm32 的 4 GB**（`src/build.ts`）：链接参数加 `-s MAXIMUM_MEMORY=4GB`（配合已有
+   `ALLOW_MEMORY_GROWTH=1`）。页面按需提交物理页，小 demo 不受影响；注释里记录了 nyc-m36 的实测数字。
+
+**测量**（headed Chrome 真 GPU，1280×713，rAF 探针）：
+
+| 版本 | wasm 堆 | 结果 |
+|---|---|---|
+| 修前（2 GB 上限，无树修正） | 14 s 顶到 2048 MB | OOM 报错，页面卡死 |
+| 仅树修正（仍 2 GB 上限） | 1865 MB 起，82 s 顶到 2048 MB | 180 s 内未报错，但无余量 |
+| 树修正 + `MAXIMUM_MEMORY=4GB` | 1865 MB 起，峰值稳定在 **2057 MB** | 连续跑 **240 s**：59.9–60 fps、p50 16.5–16.8 ms、`exc=0 cerr=0`、无 OOM |
+
+**回归**：`node tools/verify-web.cjs --only nyc-m36 --shots` PASS；原生重建并实跑 `nyc-m36` 无错误；单元新增
+`unit: build/WasmMemoryCeiling` 钉住 `ALLOW_MEMORY_GROWTH=1` + `MAXIMUM_MEMORY=4GB` 同时出现在 wasm 链接参数里。
+
+---
+
 ## 7. AS 侧（asaot3d）要动的清单
 
 AS 侧是「引擎」，把编译器暴露的管道接成 three.js 风格的作者 API。本节先回答文档此前**没说清**的一件事：

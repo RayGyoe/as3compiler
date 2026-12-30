@@ -132,6 +132,9 @@ Field differences (against a native manifest):
 - **No `zlib` linking**: the web link uses `-s USE_ZLIB=1`, and Emscripten provides both the zlib headers and
   the symbols; an explicit `-l zlib` may actually conflict.
 - **New `font-urls`**: a list of font byte-stream URLs, see §4.
+- **wasm linear-memory ceiling 4 GB**: the compiler always passes `-s ALLOW_MEMORY_GROWTH=1 -s MAXIMUM_MEMORY=4GB`
+  on the web link (wasm32's architectural maximum; measured large scene `nyc-m36` peaks at ~2.06 GB and OOMs at the
+  default 2 GB -- see [`native-shader.md`](native-shader.md) 6.32).
 
 ## 3. Implementation Architecture
 

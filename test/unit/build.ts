@@ -256,6 +256,26 @@ function checkPreloadExcludes(): string[] {
   return bad;
 }
 
+// The wasm32 default linear-memory ceiling is 2 GB. nyc-m36's live GC heap is
+// ~850 MB and its one-shot build peaks near 1.8 GB, so the default left no
+// headroom and the page died with an out-of-memory throw once frame-driven GC
+// could not start (native-shader.md 6.32). The web link must keep growth on and
+// raise the ceiling to wasm32's 4 GB architectural maximum.
+function checkWasmMemoryCeiling(): string[] {
+  const bad: string[] = [];
+  let ok = 0;
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [wasmmem] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [wasmmem] ${label}`); }
+  };
+  const link = buildWebCompileSteps({ ...defaultBuildConfig(), target: 'wasm', package: 'web' }, 'x.c', 'x')[1];
+  const flat = link.join(' ');
+  check('web link allows memory growth', flat.includes('-s ALLOW_MEMORY_GROWTH=1'));
+  check('web link raises the wasm32 ceiling to 4 GB', flat.includes('-s MAXIMUM_MEMORY=4GB'));
+  if (ok > 0) console.log(`[wasmmem] ${ok} wasm-memory-ceiling checks passed`);
+  return bad;
+}
+
 // The web preload set is what the browser build packs into the wasm FS image, so
 // anything swept in that the program never reads is pure payload, and anything
 // swept in that IS the build's own output is recursive dead weight. The adapter
@@ -1343,6 +1363,7 @@ registerGroup('unit: build/ManifestUnknownKeys', checkManifestUnknownKeys);
 registerGroup('unit: build/PreloadExcludes', checkPreloadExcludes);
 registerGroup('unit: build/PreloadOutputDir', checkPreloadOutputDir);
 registerGroup('unit: build/PerfFlags', checkPerfFlags);
+registerGroup('unit: build/WasmMemoryCeiling', checkWasmMemoryCeiling);
 
 // ---- 阶段二百四十六: raw C compiler flags (--cflag / -w / `c-flags`) ----
 //
