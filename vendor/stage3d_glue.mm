@@ -98,7 +98,7 @@ static int asc_s3d_trace(void) {
   if (on < 0) on = (getenv("AS_S3D_TRACE") != NULL) ? 1 : 0;
   return on;
 }
-static long asc_tr_draw = 0, asc_tr_compile = 0, asc_tr_pso = 0, asc_tr_psomiss = 0,
+static long asc_tr_draw = 0, asc_tr_compile = 0, asc_tr_full = 0, asc_tr_pso = 0, asc_tr_psomiss = 0,
             asc_tr_dss = 0, asc_tr_smpmiss = 0, asc_tr_bindtex = 0, asc_tr_cube = 0,
             asc_tr_smpseti = 0, asc_tr_rt = 0, asc_tr_uptex = 0, asc_tr_mipbuild = 0,
             asc_tr_mipdrop = 0;
@@ -106,8 +106,8 @@ static void asc_tr_report(void) {
   if (!asc_s3d_trace()) return;
   static long frame = 0;
   if (++frame % 60) return;
-  fprintf(stderr, "TRACE draw=%ld compile=%ld make_pso=%ld pso_miss=%ld dss=%ld smp_miss=%ld bindtex=%ld cube=%ld smpseti=%ld rt=%ld uptex=%ld mipbuild=%ld mipdrop=%ld\n",
-    asc_tr_draw, asc_tr_compile, asc_tr_pso, asc_tr_psomiss, asc_tr_dss,
+  fprintf(stderr, "TRACE draw=%ld compile=%ld full=%ld make_pso=%ld pso_miss=%ld dss=%ld smp_miss=%ld bindtex=%ld cube=%ld smpseti=%ld rt=%ld uptex=%ld mipbuild=%ld mipdrop=%ld\n",
+    asc_tr_draw, asc_tr_compile, asc_tr_full, asc_tr_pso, asc_tr_psomiss, asc_tr_dss,
     asc_tr_smpmiss, asc_tr_bindtex, asc_tr_cube, asc_tr_smpseti, asc_tr_rt, asc_tr_uptex,
     asc_tr_mipbuild, asc_tr_mipdrop);
 }
@@ -144,11 +144,47 @@ struct S3DStream {
   id<MTLBuffer> buffer;
   int components;   // 1..4
   int numVertices;
+  // 1 when `buffer` is BORROWED from the stream cache (s3d_bind_vertex_words):
+  // the cache owns the +1 and the context must not release it as a stream upload.
+  int fromCache;
   // E6 instancing: > 0 -> MTLVertexStepFunctionPerInstance (stepRate 1) in the
   // pipeline's vertex descriptor. Set by s3d_set_vertex_divisor, which also clears
   // the cached pipeline variants so the descriptor is rebuilt.
   int divisor;
 };
+
+// Persistent GPU stream cache for s3d_bind_vertex_words. WHY: without it every
+// draw re-de-interleaved its attribute and allocated a fresh MTLBuffer
+// (release + newBufferWithBytes) -- measured on apps/nyc-m36 as ~40% of the main
+// thread (~22 ms/frame on the D3D12 arm had the same defect before its cache).
+// The de-interleaved float buffers are immutable per content serial, so a static
+// VertexBuffer3D uploads once and every later draw just rebinds the MTLBuffer.
+// Keyed by VertexBuffer3D pointer + binding signature (stream, stride, word
+// offset, components, bytes4, startVertex, numVertices); `serial` is the buffer's
+// content serial (VertexBuffer3D.uploadFromVector/ByteArray bumps it), so a
+// re-uploaded buffer misses and a fresh object at a recycled address (serial 0 or
+// a different serial) can never hit stale bytes. Open addressing with a 16-slot
+// probe window: entries are replaced in place, never removed, so no chain breaks.
+#define S3D_VBC_SLOTS 8192
+typedef struct S3DVBCEntry {
+  id<MTLBuffer> buf;
+  const void* key;
+  unsigned serial;
+  int stream, stride, offset, components, bytes4, sv, nv;
+  int used;
+} S3DVBCEntry;
+
+// Index-buffer cache for s3d_bind_index_words: same per-draw release +
+// newBufferWithBytes that the stream cache replaces. Keyed by IndexBuffer3D
+// pointer + numIndices, content-checked by serial.
+#define S3D_IBC_SLOTS 1024
+typedef struct S3DIBCEntry {
+  id<MTLBuffer> buf;
+  const void* key;
+  unsigned serial;
+  int numIndices;
+  int used;
+} S3DIBCEntry;
 
 // Metal bakes the blend state into MTLRenderPipelineState (there is no per-draw
 // blend-factor call, unlike GL), but Stage3D is a state machine: setBlendFactors
@@ -186,6 +222,14 @@ typedef struct {
   // here is a silently wrong pipeline, not a cache miss.
   unsigned int fmtRest[7];
   int ncolor;               // number of colour attachments the pipeline declares
+  // Vertex-draw signature baked into the pipeline: per stream, 3 bits of attribute
+  // components + 1 bit of step class (per-vertex vs per-instance), packed 4 bits per
+  // stream. s3d_make_pso builds the MTLVertexDescriptor from the streams bound at
+  // draw time, so an instanced draw and a per-vertex draw of the SAME program need
+  // different pipelines. It used to wipe the variant cache on every divisor change
+  // (s3d_set_vertex_divisor -> s3d_clear_variants), which apps/nyc-m36 hit on every
+  // instanced/static switch: measured 19,008 full PSO rebuilds in 53,280 draws.
+  unsigned int vertSig;
   id<MTLRenderPipelineState> pso;
   unsigned long stamp;
 } S3DBlendVariant;
@@ -229,14 +273,25 @@ typedef struct {
 // compiled program is therefore cached per Program3D identity and merely
 // SELECTED on a switch (s3d_use_program / s3d_compile), like AIR's program bind.
 //
-// 16 -> 128 (stage 501): same LRU-size bug the D3D12 arm fixed at 96 and the
-// WebGL2 arm measured at 2.7 fps with 16 (apps/nyc-m36: 94 live programs). Metal
-// cannot be run on the development host -- source-aligned with WebGL2, unverified.
-#define S3D_MAX_PROGRAMS 128
+// 16 -> 128 (stage 501) -> 512 (stage 509): same LRU-size bug the D3D12 arm fixed
+// at 96 and the WebGL2 arm measured at 2.7 fps with 16. On macOS/Metal, apps/nyc-m36
+// keeps 138 distinct live programs (55 native lit materials + 39 mirrored AGAL
+// materials + shadow/reflection/probe/sky passes); at 128 the LRU walk evicted the
+// entry the next draw needed, so a full MSL compile + PSO create ran on ~24% of
+// draws (AS_S3D_TRACE: full=12748 / draw=53280, 11 fps). 512 leaves room for the
+// whole live set plus the one-off programs a render-to-texture pass adds; the table
+// is a static array (each slot ~2 KB of variant cache), ~1 MB per context, paid
+// once regardless of program count.
+#define S3D_MAX_PROGRAMS 512
 
 typedef struct {
   void* key;                // Program3D identity (never cleared: the slot's name)
   unsigned long long srcHash;    // hash of the MSL this slot was compiled from
+  // The source POINTERS the slot was compiled from (see s3d_compile's fast path).
+  // Both are the caller's strings (NativeProgram3D.translatedVertex/Fragment, or
+  // an AGAL translation), unchanged for the lifetime of the program object.
+  const char* vsText;
+  const char* fsText;
   id<MTLFunction> vfn;      // owned by the slot while it is STASHED (see s3d_prog_stash)
   id<MTLFunction> ffn;
   S3DBlendVariant bvars[S3D_MAX_BLEND_VARIANTS];  // pipelines built for this program
@@ -256,29 +311,39 @@ typedef struct {
 #define S3D_MAX_TEX 16
 // ---- E6 native uniform staging (Context3DNative) ----
 //
-// A native program's loose uniforms each get their OWN [[buffer(N)]] in the MSL
-// SPIRV-Cross emits, and the host stages them here until the draw binds them with
-// setVertexBytes/setFragmentBytes. Three numbers bound that table, and every one of
-// them used to fail SILENTLY (the write was dropped, the shader read 0, glError/Metal
-// said nothing):
+// A native program's loose uniforms are folded by shader_compiler.cc
+// (pack_msl_loose_uniforms) into ONE constant buffer per stage:
 //
-//   * slots per stage. Metal's buffer argument table has 31 entries (indices 0..30)
-//     and the VERTEX stage shares it with the vertex streams, which start at
-//     S3D_STREAM_BASE -- so a vertex uniform that SPIRV-Cross numbered at 8..15 was
-//     not merely dropped, it was OVERWRITTEN by the stream buffer bound after it.
-//     Vertex uniforms may therefore use 0..S3D_STREAM_BASE-1, fragment 0..30.
-//   * payload per slot: the staging capacity, i.e. how many words one uniform may
-//     carry. 256 bytes = 64 floats, which is mat4[4] / vec4[16].
-//   * both caps are ENFORCED, never clamped: s3d_native_uniform returns 0 with a
-//     message and the AS3 layer turns that into an exception (AGENTS.md §0 -- a
-//     half-uploaded uniform is a wrong picture with no symptom).
-#define S3D_MAX_NATIVE_UNIFORM 32
+//   constant s3dLooseUniforms& s3dLooseBuffer [[buffer(0)]]
+//
+// whose members sit at `slot * 256` bytes, with a per-uniform alias at the top of
+// the entry point. WHY: Metal's buffer argument table has 31 entries (indices
+// 0..30), and giving each loose uniform its own [[buffer(N)]] made any shader
+// with more than 31 of them uncompilable -- apps/nyc-m36's lit fragment shader
+// declares 35 (tone mapping + shadow + fog + reflection probe), and macOS/Metal
+// rejected the program every frame ("'buffer' attribute parameter is out of
+// bounds: must be between 0 and 30"). Uniform blocks the compiler renumbers
+// above buffer(0), so the packed buffer and the blocks never share an index.
+//
+// The host stages one slot per loose uniform here until the draw binds the whole
+// (maxSlot+1) * 256 region at buffer(0): setVertexBytes/setFragmentBytes when the
+// region is <= 4 KB (Metal's setBytes limit, and it copies into the command
+// buffer), otherwise a fresh MTLBuffer (newBufferWithBytes, so an in-flight GPU
+// read is never overwritten in place -- the same rule the vertex-stream upload
+// follows). Slots are REFLECTION indices (dense 0..N-1), no longer Metal buffer
+// indices, so the 31-entry table no longer bounds them.
+//
+// Caps are ENFORCED, never clamped: s3d_native_uniform returns 0 with a message
+// and the AS3 layer turns that into an exception (AGENTS.md §0 -- a half-uploaded
+// uniform is a wrong picture with no symptom).
+// Mirror of ASC_SHADER_KIND_UNIFORM (shader_compiler.h).
+#define S3D_KIND_UNIFORM 1
+#define S3D_MAX_NATIVE_UNIFORM 64
 #define S3D_MAX_NATIVE_PAYLOAD 256
-// Uniform blocks per stage. They live in the SAME Metal buffer table as the loose
-// uniforms above (SPIRV-Cross numbers both from one counter), so a block is bound at
-// its reflected index and the two never overlap: a program either has a loose uniform
-// at buffer(3) or a block at buffer(3), never both.
-#define S3D_MAX_NATIVE_BLOCK 8
+// Uniform blocks per stage. A block lives at its reflected buffer index (the
+// compiler places blocks above the packed loose-uniform buffer, starting at 1);
+// the table is indexed by that reflected index.
+#define S3D_MAX_NATIVE_BLOCK 16
 // The stage numbers used by `asc_shader_program` reflection and therefore by
 // Context3DNative_bindTexture: 0 = vertex, 1 = fragment (shader_compiler.cc
 // `stage == 0 ? SpvExecutionModelVertex : ...`). The per-stage texture rows below are
@@ -379,12 +444,20 @@ struct S3DContext {
   int nprogs;
   void* progKey;            // identity of the live program (NULL = not cached)
   unsigned long long progHash;   // source hash of the live program
+  const char* progVs;       // source pointers of the live program (fast-path hit)
+  const char* progFs;
   unsigned long progstamp;  // LRU source for the slots
   // bound resources
   S3DStream streams[8];
   int numStreams;
   id<MTLBuffer> indexBuffer;
   int numIndices;
+  // 1 when indexBuffer is BORROWED from the index cache (s3d_bind_index_words).
+  int indexFromCache;
+  // Persistent stream / index caches (see S3DVBCEntry / S3DIBCEntry below).
+  struct S3DVBCEntry* vbc;
+  struct S3DIBCEntry* ibc;
+  int nibc;
   id<MTLBuffer> vc;               // vertex constants (float4 array)
   id<MTLBuffer> fc;               // fragment constants (float4 array)
   // Textures are indexed PER STAGE. Stage3D has one texture register file shared by
@@ -431,6 +504,12 @@ struct S3DContext {
   id<MTLTexture> nativeDepth;      // explicit depth attachment, nil = the usual one
   unsigned char nativeUniform[2][S3D_MAX_NATIVE_UNIFORM][S3D_MAX_NATIVE_PAYLOAD];  // by stage, by binding slot
   unsigned char nativeUniformSet[2][S3D_MAX_NATIVE_UNIFORM];
+  // Loose uniforms of the LIVE native program, per stage: how many packed slots
+  // the program's `s3dLooseUniforms` struct covers (from s3d_native_layout), and
+  // the >4KB backup buffer for the packed region (nil while setBytes suffices).
+  id<MTLBuffer> nativeLoose[2];
+  int nativeLooseSlots[2];
+  int nativeLooseDirty[2];
   // Uniform BLOCKS (`layout(std140) uniform Block {...}`), by stage and by the
   // [[buffer(N)]] index SPIRV-Cross gave them. A block is an MTLBuffer rather than
   // setVertexBytes/setFragmentBytes because its size is the author's, not ours: a
@@ -1210,6 +1289,9 @@ void* s3d_create(int width, int height) {
   for (int i = 0; i < 4; i++) c->rtSlots[i] = nil;
   for (int s = 0; s < 2; s++) {
     for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) { c->nativeBlock[s][i] = nil; c->nativeBlockBytes[s][i] = 0; }
+    c->nativeLoose[s] = nil;
+    c->nativeLooseSlots[s] = 0;
+    c->nativeLooseDirty[s] = 0;
   }
   c->rtCount = 0;
   c->depthStencil = nil;
@@ -1224,6 +1306,10 @@ void* s3d_create(int width, int height) {
   c->numStreams = 0;
   c->indexBuffer = nil;
   c->numIndices = 0;
+  c->indexFromCache = 0;
+  c->vbc = NULL;
+  c->ibc = NULL;
+  c->nibc = 0;
   c->vc = nil;
   c->fc = nil;
   for (int i = 0; i < 8; i++) { c->streams[i].buffer = nil; c->streams[i].components = 0; c->streams[i].numVertices = 0; }
@@ -1312,11 +1398,27 @@ void s3d_destroy(void* ctx) {
   // owned by the Texture->gpu handle and released by s3d_destroy_texture), so do
   // NOT release them here — that would double-free.
   for (int i = 0; i < 8; i++) {
-    if (c->streams[i].buffer != nil) [c->streams[i].buffer release];
+    if (c->streams[i].buffer != nil && !c->streams[i].fromCache) [c->streams[i].buffer release];
   }
-  if (c->indexBuffer != nil) [c->indexBuffer release];
+  if (c->indexBuffer != nil && !c->indexFromCache) [c->indexBuffer release];
+  if (c->vbc != NULL) {
+    for (int i = 0; i < S3D_VBC_SLOTS; i++) if (c->vbc[i].buf != nil) [c->vbc[i].buf release];
+    free(c->vbc);
+    c->vbc = NULL;
+  }
+  if (c->ibc != NULL) {
+    for (int i = 0; i < c->nibc; i++) if (c->ibc[i].buf != nil) [c->ibc[i].buf release];
+    free(c->ibc);
+    c->ibc = NULL;
+    c->nibc = 0;
+  }
   if (c->vc != nil) [c->vc release];
   if (c->fc != nil) [c->fc release];
+  for (int s = 0; s < 2; s++) {
+    if (c->nativeLoose[s] != nil) { [c->nativeLoose[s] release]; c->nativeLoose[s] = nil; }
+    for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++)
+      if (c->nativeBlock[s][i] != nil) { [c->nativeBlock[s][i] release]; c->nativeBlock[s][i] = nil; }
+  }
   // Releases every cached blend variant, including the bound c->pso, the live
   // program's functions, and every stashed program in the cache.
   s3d_clear_variants(c);
@@ -1384,8 +1486,9 @@ static int s3d_stream_upload_f32(S3DContext* c, int stream, const float* floats,
   size_t n = (size_t)numVertices * (size_t)components;
   // MRC: release the previous frame's buffer before overwriting the pointer,
   // otherwise every upload leaks one full vertex buffer (this ran every frame).
-  if (c->streams[stream].buffer != nil) [c->streams[stream].buffer release];
+  if (c->streams[stream].buffer != nil && !c->streams[stream].fromCache) [c->streams[stream].buffer release];
   c->streams[stream].buffer = [c->device newBufferWithBytes:floats length:n * sizeof(float) options:0];
+  c->streams[stream].fromCache = 0;
   c->streams[stream].components = components;
   c->streams[stream].numVertices = numVertices;
   if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
@@ -1415,7 +1518,6 @@ int s3d_upload_vertex(void* ctx, int stream, const double* data, int numVertices
 int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned serial,
                           const uint32_t* words, int stride, int offset, int components,
                           int bytes4, int startVertex, int numVertices) {
-  (void)key; (void)serial;   // no caching on this arm
   if (ctx == NULL || stream < 0 || stream > 7) return 0;
   S3DContext* c = (S3DContext*)ctx;
   if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
@@ -1430,6 +1532,82 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
   const int wordsNeeded = bytes4 ? 1 : components;
   if (offset + wordsNeeded > stride) return 0;
   if (bytes4) components = 4;
+  // Stream cache lookup (see S3DVBCEntry). `key` is the VertexBuffer3D identity:
+  // the AS3 layer passes it so a re-bind of unchanged content is a pointer lookup.
+  if (key != NULL) {
+    if (c->vbc == NULL) c->vbc = (S3DVBCEntry*)calloc(S3D_VBC_SLOTS, sizeof(S3DVBCEntry));
+    if (c->vbc != NULL) {
+      unsigned long long h = 1469598103934665603ULL;
+      h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
+      h = (h ^ (unsigned long long)(unsigned)(stream * 131 + offset * 17 +
+                                             components * 5 + bytes4)) * 1099511628211ULL;
+      h = (h ^ (unsigned long long)(unsigned)(stride * 1000003 + startVertex * 7 + numVertices)) * 1099511628211ULL;
+      const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_VBC_SLOTS - 1);
+      S3DVBCEntry* empty = NULL;
+      for (unsigned k = 0; k < 16; k++) {
+        S3DVBCEntry* e = &c->vbc[(home + k) & (S3D_VBC_SLOTS - 1)];
+        if (!e->used) { empty = e; break; }
+        if (e->buf != nil && e->key == key && e->stream == stream && e->stride == stride &&
+            e->offset == offset && e->components == components && e->bytes4 == bytes4 &&
+            e->sv == startVertex && e->nv == numVertices) {
+          if (e->serial == serial) {
+            // Hit: same bytes, same binding. Rebinding is all the draw needs.
+            c->streams[stream].buffer = e->buf;
+            c->streams[stream].fromCache = 1;
+            c->streams[stream].components = components;
+            c->streams[stream].numVertices = numVertices;
+            if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+            return 1;
+          }
+          empty = e;   // same binding, new content: replace this entry below
+          break;
+        }
+      }
+      if (empty != NULL) {
+        size_t n = (size_t)numVertices * (size_t)components;
+        float* tmp = (float*)malloc(n * sizeof(float));
+        if (tmp != NULL) {
+          if (bytes4) {
+            for (int v = 0; v < numVertices; v++) {
+              unsigned w = words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset];
+              tmp[v * 4 + 0] = (float)(w & 0xFFu) / 255.0f;
+              tmp[v * 4 + 1] = (float)((w >> 8) & 0xFFu) / 255.0f;
+              tmp[v * 4 + 2] = (float)((w >> 16) & 0xFFu) / 255.0f;
+              tmp[v * 4 + 3] = (float)((w >> 24) & 0xFFu) / 255.0f;
+            }
+          } else {
+            for (int v = 0; v < numVertices; v++)
+              for (int k = 0; k < components; k++)
+                memcpy(&tmp[v * components + k],
+                       &words[(size_t)(startVertex + v) * (size_t)stride + (size_t)offset + (size_t)k], 4);
+          }
+          id<MTLBuffer> nb = [c->device newBufferWithBytes:tmp length:n * sizeof(float) options:0];
+          free(tmp);
+          if (nb != nil) {
+            if (empty->buf != nil) [empty->buf release];
+            empty->buf = nb;
+            empty->key = key;
+            empty->serial = serial;
+            empty->stream = stream;
+            empty->stride = stride;
+            empty->offset = offset;
+            empty->components = components;
+            empty->bytes4 = bytes4;
+            empty->sv = startVertex;
+            empty->nv = numVertices;
+            empty->used = 1;
+            c->streams[stream].buffer = nb;
+            c->streams[stream].fromCache = 1;
+            c->streams[stream].components = components;
+            c->streams[stream].numVertices = numVertices;
+            if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  // Uncached fallback (no key, or no free probe slot): upload per draw as before.
   size_t n = (size_t)numVertices * (size_t)components;
   float* tmp = (float*)malloc(n * sizeof(float));
   if (tmp == NULL) return 0;
@@ -1456,8 +1634,9 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
 int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
   if (ctx == NULL || numIndices <= 0) return 0;
   S3DContext* c = (S3DContext*)ctx;
-  if (c->indexBuffer != nil) [c->indexBuffer release];
+  if (c->indexBuffer != nil && !c->indexFromCache) [c->indexBuffer release];
   c->indexBuffer = [c->device newBufferWithBytes:data length:(size_t)numIndices * sizeof(uint32_t) options:0];
+  c->indexFromCache = 0;
   c->numIndices = numIndices;
   return c->indexBuffer != nil ? 1 : 0;
 }
@@ -1467,7 +1646,50 @@ int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
 // before, so the ABI matches and both arms draw the same bytes.
 int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
                          const uint32_t* data, int numIndices) {
-  (void)key; (void)serial;
+  if (ctx == NULL || data == NULL || numIndices <= 0) return 0;
+  S3DContext* c = (S3DContext*)ctx;
+  if (key != NULL) {
+    if (c->ibc == NULL) {
+      c->ibc = (S3DIBCEntry*)calloc(S3D_IBC_SLOTS, sizeof(S3DIBCEntry));
+      if (c->ibc != NULL) c->nibc = S3D_IBC_SLOTS;
+    }
+    if (c->ibc != NULL) {
+      unsigned long long h = 1469598103934665603ULL;
+      h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
+      h = (h ^ (unsigned long long)(unsigned)numIndices) * 1099511628211ULL;
+      const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_IBC_SLOTS - 1);
+      S3DIBCEntry* empty = NULL;
+      for (unsigned k = 0; k < 16; k++) {
+        S3DIBCEntry* e = &c->ibc[(home + k) & (S3D_IBC_SLOTS - 1)];
+        if (!e->used) { empty = e; break; }
+        if (e->buf != nil && e->key == key && e->numIndices == numIndices) {
+          if (e->serial == serial) {
+            c->indexBuffer = e->buf;
+            c->indexFromCache = 1;
+            c->numIndices = numIndices;
+            return 1;
+          }
+          empty = e;
+          break;
+        }
+      }
+      if (empty != NULL) {
+        id<MTLBuffer> nb = [c->device newBufferWithBytes:data length:(size_t)numIndices * sizeof(uint32_t) options:0];
+        if (nb != nil) {
+          if (empty->buf != nil) [empty->buf release];
+          empty->buf = nb;
+          empty->key = key;
+          empty->serial = serial;
+          empty->numIndices = numIndices;
+          empty->used = 1;
+          c->indexBuffer = nb;
+          c->indexFromCache = 1;
+          c->numIndices = numIndices;
+          return 1;
+        }
+      }
+    }
+  }
   return s3d_upload_index(ctx, data, numIndices);
 }
 
@@ -1878,6 +2100,18 @@ static int s3d_target_is_half(S3DContext* c) {
   return c->renderOverride.pixelFormat == MTLPixelFormatRGBA16Float ? 1 : 0;
 }
 
+// The vertex-descriptor half of the pipeline identity (see S3DBlendVariant.vertSig).
+static unsigned int s3d_vertex_sig(const S3DContext* c) {
+  unsigned int sig = 0;
+  for (int i = 0; i < 8 && i < c->numStreams; i++) {
+    unsigned int comp = c->streams[i].components > 0 ? (unsigned int)c->streams[i].components : 0u;
+    if (comp > 7u) comp = 7u;
+    sig |= (comp & 7u) << (i * 4);
+    if (c->streams[i].divisor > 0) sig |= 1u << (i * 4 + 3);
+  }
+  return sig;
+}
+
 // Select the pipeline whose baked blend + color-write state matches what is
 // currently recorded on the context, building and caching it on first use. Called
 // once per encoded draw: a setBlendFactors or setColorMask between two draws
@@ -1890,6 +2124,7 @@ static void s3d_select_pso(S3DContext* c) {
   unsigned int wm = s3d_color_mask_bits(c);
   int samples = s3d_pass_samples(c);
   int isHalf = s3d_target_is_half(c);
+  unsigned int vertSig = s3d_vertex_sig(c);
   // A native program's attachment formats are part of the pipeline identity for the
   // same reason isHalf is: Metal rejects a pass whose attachment format differs from
   // the pipeline's. AGAL only ever had two formats, so it keeps the cheap key.
@@ -1912,7 +2147,8 @@ static void s3d_select_pso(S3DContext* c) {
   for (int i = 0; i < c->nbvars; i++) {
     if (strcmp(c->bvars[i].sf, sf) == 0 && strcmp(c->bvars[i].df, df) == 0 &&
         c->bvars[i].writeMask == wm && c->bvars[i].samples == samples &&
-        c->bvars[i].fmtKey == fmtKey && c->bvars[i].ncolor == ncolor) {
+        c->bvars[i].fmtKey == fmtKey && c->bvars[i].ncolor == ncolor &&
+        c->bvars[i].vertSig == vertSig) {
       int sameRest = 1;
       for (int k = 0; k < 7; k++) {
         if (c->bvars[i].fmtRest[k] != fmtRest[k]) { sameRest = 0; break; }
@@ -1948,6 +2184,7 @@ static void s3d_select_pso(S3DContext* c) {
   c->bvars[idx].fmtKey = fmtKey;
   for (int k = 0; k < 7; k++) c->bvars[idx].fmtRest[k] = fmtRest[k];
   c->bvars[idx].ncolor = ncolor;
+  c->bvars[idx].vertSig = vertSig;
   c->bvars[idx].pso = pso;
   c->bvars[idx].stamp = ++c->bstamp;
   c->pso = pso;
@@ -2005,9 +2242,13 @@ static void s3d_prog_stash(S3DContext* c) {
   e->nbvars = c->nbvars;
   e->ncolor = c->agalNColor;
   e->srcHash = c->progHash;
+  e->vsText = c->progVs;
+  e->fsText = c->progFs;
   e->stamp = ++c->progstamp;
   c->vfn = nil;
   c->ffn = nil;
+  c->progVs = NULL;
+  c->progFs = NULL;
   c->nbvars = 0;
   memset(c->bvars, 0, sizeof(c->bvars));
   c->pso = nil;   // the bound pipeline was one of the variants just moved
@@ -2031,6 +2272,8 @@ static void s3d_prog_load(S3DContext* c, int idx) {
   c->pso = nil;
   c->progKey = e->key;
   c->progHash = e->srcHash;
+  c->progVs = e->vsText;
+  c->progFs = e->fsText;
   e->stamp = ++c->progstamp;
 }
 
@@ -2075,6 +2318,23 @@ int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_msl, ch
   // on nearly every draw. A program whose source is already compiled is merely
   // SELECTED here (see S3DProgramCache) — only new MSL reaches the Metal
   // compiler, exactly like AIR's program bind.
+  //
+  // Fast path before the source hash: hashing both translated sources (tens of
+  // KB on a scene like nyc-m36) on EVERY draw cost 35% of the main thread once
+  // the stream cache was in place. A native program's translated text is a pair
+  // of immutable strings owned by its NativeProgram3D (a re-upload makes a new
+  // object -> new pointers), and an AGAL program is only re-translated into new
+  // strings when it is re-uploaded, so equal (key, vs, fs) pointers mean equal
+  // content. Any other shape falls through to the FNV check below.
+  if (key != NULL && key == c->progKey && vs_msl == c->progVs && fs_msl == c->progFs) return 1;
+  if (key != NULL) {
+    int cached = -1;
+    for (int i = 0; i < c->nprogs; i++) if (c->progs[i].key == key) { cached = i; break; }
+    if (cached >= 0 && vs_msl == c->progs[cached].vsText && fs_msl == c->progs[cached].fsText) {
+      if (c->progKey == key && vs_msl == c->progVs && fs_msl == c->progFs) return 1;
+      if (c->progKey != key) { s3d_prog_stash(c); s3d_prog_load(c, cached); return 1; }
+    }
+  }
   const unsigned long long srchash = s3d_src_hash(vs_msl, fs_msl);
   if (key != NULL) {
     int cached = -1;
@@ -2098,6 +2358,7 @@ int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_msl, ch
     fprintf(stderr, "=== MSL VERTEX ===\n%s\n=== MSL FRAGMENT ===\n%s\n=== END MSL ===\n", vs_msl, fs_msl);
   }
   NSError* err = nil;
+  asc_tr_full++;
   id<MTLLibrary> vlib = [c->device newLibraryWithSource:[NSString stringWithUTF8String:vs_msl] options:nil error:&err];
   if (vlib == nil) {
     fprintf(stderr, "stage3d_glue: MSL(vertex) compile failed: %s\n", [[err localizedDescription] UTF8String]);
@@ -2154,6 +2415,8 @@ int s3d_compile(void* ctx, void* key, const char* vs_msl, const char* fs_msl, ch
   // stashes it under the right slot and a re-upload is detected.
   c->progKey = key;
   c->progHash = srchash;
+  c->progVs = vs_msl;
+  c->progFs = fs_msl;
   for (int i = 0; i < c->nprogs; i++) if (c->progs[i].key == key) { c->progs[i].stamp = ++c->progstamp; break; }
   return 1;
 }
@@ -2328,11 +2591,11 @@ void s3d_set_instance_count(void* ctx, int n) {
 }
 
 // E6 instancing: per-stream step rate (0 = per vertex, > 0 = per instance).
-// Metal bakes the descriptor's step function into the pipeline, and the variant
-// cache is only keyed on blend/mask/format, so a CHANGE of the divisor signature
-// clears the cached variants and the next draw rebuilds them. The setter is a
-// no-op when the stream already carries the asked-for class, so binding the same
-// set of streams every draw costs one compare and never invalidates a pipeline.
+// Metal bakes the descriptor's step function into the pipeline, so the divisor
+// signature is part of the variant key (S3DBlendVariant.vertSig): a change simply
+// selects another cached pipeline, and alternating instanced and static draws of
+// one program (apps/nyc-m36: pedestrians and cars) keep both pipelines cached.
+// The setter is a no-op when the stream already carries the asked-for class.
 void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {
   if (ctx == NULL) return;
   if (stream < 0 || stream >= 8) return;
@@ -2340,7 +2603,6 @@ void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {
   int want = divisor > 0 ? 1 : 0;
   if (c->streams[stream].divisor == want) return;
   c->streams[stream].divisor = want;
-  s3d_clear_variants(c);
 }
 
 // Encode one draw into the frame's batch: append a render pass (clear on the
@@ -2386,6 +2648,7 @@ int s3d_draw(void* ctx, int numTriangles) {
     c->bvars[0].fmtKey = 1000u + (unsigned int)(c->nativeColorFmt[0] != 0 ? c->nativeColorFmt[0] : (int)MTLPixelFormatBGRA8Unorm);
     for (int k = 0; k < 7; k++) c->bvars[0].fmtRest[k] = (unsigned int)c->nativeColorFmt[k + 1];
     c->bvars[0].ncolor = c->nativeNColor > 0 ? (c->nativeNColor > 8 ? 8 : c->nativeNColor) : 1;
+    c->bvars[0].vertSig = s3d_vertex_sig(c);
     c->bvars[0].pso = pso;
     c->bvars[0].stamp = ++c->bstamp;
     c->nbvars = 1;
@@ -2666,14 +2929,35 @@ int s3d_draw(void* ctx, int numTriangles) {
   // uniform at its own reflected index. Binding both would silently overwrite the
   // native program's first uniform, so exactly one of the two runs.
   if (c->nativeMode) {
-    for (int i = 0; i < S3D_MAX_NATIVE_UNIFORM; i++) {
-      // The vertex stage may not reach into the stream range even if a stale flag says
-      // so (s3d_native_uniform already refuses those slots; this keeps a bind from
-      // ever clobbering a stream if that guard is ever relaxed).
-      if (c->nativeUniformSet[0][i] && i < S3D_STREAM_BASE)
-        [enc setVertexBytes:&c->nativeUniform[0][i][0] length:S3D_MAX_NATIVE_PAYLOAD atIndex:i];
-      if (c->nativeUniformSet[1][i])
-        [enc setFragmentBytes:&c->nativeUniform[1][i][0] length:S3D_MAX_NATIVE_PAYLOAD atIndex:i];
+    // Loose uniforms: one packed buffer per stage at buffer(0). The compiler's
+    // pack_msl_loose_uniforms puts slot s at byte s*256 of the struct, so the
+    // whole staged region is uploaded in one bind.
+    for (int s = 0; s < 2; s++) {
+      int slots = c->nativeLooseSlots[s];
+      if (slots <= 0) continue;
+      if (slots > S3D_MAX_NATIVE_UNIFORM) slots = S3D_MAX_NATIVE_UNIFORM;
+      NSUInteger len = (NSUInteger)slots * S3D_MAX_NATIVE_PAYLOAD;
+      if (len <= 4096) {
+        // setBytes copies the bytes into the command buffer (Metal's limit is
+        // 4 KB), so nothing outlives this encode and no MTLBuffer is needed.
+        if (s == S3D_STAGE_VS) [enc setVertexBytes:&c->nativeUniform[s][0][0] length:len atIndex:0];
+        else [enc setFragmentBytes:&c->nativeUniform[s][0][0] length:len atIndex:0];
+      } else {
+        if (c->nativeLooseDirty[s] || c->nativeLoose[s] == nil) {
+          id<MTLBuffer> b = [c->device newBufferWithBytes:&c->nativeUniform[s][0][0]
+                                                   length:len
+                                                  options:MTLResourceStorageModeShared];
+          if (b != nil) {
+            if (c->nativeLoose[s] != nil) [c->nativeLoose[s] release];
+            c->nativeLoose[s] = b;
+            c->nativeLooseDirty[s] = 0;
+          }
+        }
+        if (c->nativeLoose[s] != nil) {
+          if (s == S3D_STAGE_VS) [enc setVertexBuffer:c->nativeLoose[s] offset:0 atIndex:0];
+          else [enc setFragmentBuffer:c->nativeLoose[s] offset:0 atIndex:0];
+        }
+      }
     }
     // Uniform blocks are real buffers, bound at the index the cross-compiler gave
     // them. A block that was never uploaded stays unbound and Metal then fails the
@@ -3193,6 +3477,14 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   }
   if (ncolor < 1) ncolor = 1;
   // The uniform slots belong to the program that was current, not to this one.
+  // Zero the staged bytes of every slot the previous program had set: with the
+  // packed loose-uniform buffer a slot the new program never sets is still part
+  // of its struct, and must read 0 (the WebGL2 / D3D12 default for an unset
+  // uniform) rather than the previous program's camera.
+  for (int s = 0; s < 2; s++) {
+    for (int i = 0; i < S3D_MAX_NATIVE_UNIFORM; i++)
+      if (c->nativeUniformSet[s][i]) memset(c->nativeUniform[s][i], 0, S3D_MAX_NATIVE_PAYLOAD);
+  }
   memset(c->nativeUniformSet, 0, sizeof(c->nativeUniformSet));
   // Same for blocks, and for a stronger reason: a stale block buffer left at
   // buffer(2) would be bound under a program whose buffer(2) is a LOOSE uniform, so
@@ -3200,9 +3492,11 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   // bind set exactly what the new program uploaded.
   for (int s = 0; s < 2; s++) {
     for (int i = 0; i < S3D_MAX_NATIVE_BLOCK; i++) {
-      c->nativeBlock[s][i] = nil;
+      if (c->nativeBlock[s][i] != nil) { [c->nativeBlock[s][i] release]; c->nativeBlock[s][i] = nil; }
       c->nativeBlockBytes[s][i] = 0;
     }
+    c->nativeLooseSlots[s] = 0;   // s3d_native_layout publishes the new program's count
+    c->nativeLooseDirty[s] = 1;
   }
   c->nativeMode = 1;
   c->compilingNative = 1;
@@ -3217,10 +3511,12 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor, char* 
   return 1;
 }
 
-// How many native uniform slots one stage may use. The fragment stage owns the whole
-// 31-entry argument table; the vertex stage shares it with the vertex streams.
+// How many native uniform slots (reflection indices) one stage may use. Slots are
+// members of the single packed buffer the compiler emits (buffer(0)), not Metal
+// buffer indices, so both stages share the host table's size.
 static int s3d_native_uniform_cap(int stage) {
-  return (stage == S3D_STAGE_VS) ? S3D_STREAM_BASE : 31;
+  (void)stage;
+  return S3D_MAX_NATIVE_UNIFORM;
 }
 
 int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloats,
@@ -3240,10 +3536,9 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
     // shader reading 0 (or, on the vertex stage, reading a vertex stream).
     if (err != NULL && errcap > 0) {
       snprintf(err, (size_t)errcap,
-               "native uniform slot %d is outside the %s stage's 0..%d range (the vertex stage shares "
-               "Metal's 31-entry buffer table with the vertex streams, which start at %d; the fragment "
-               "stage owns 0..30)",
-               slot, stage == S3D_STAGE_VS ? "vertex" : "fragment", cap - 1, S3D_STREAM_BASE);
+               "native uniform slot %d is outside the %s stage's 0..%d range (the host stages at most "
+               "%d loose uniforms per stage in the packed buffer)",
+               slot, stage == S3D_STAGE_VS ? "vertex" : "fragment", cap - 1, S3D_MAX_NATIVE_UNIFORM);
     }
     return 0;
   }
@@ -3259,6 +3554,7 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
   }
   memcpy(c->nativeUniform[stage][slot], f, (size_t)n);
   c->nativeUniformSet[stage][slot] = 1;
+  c->nativeLooseDirty[stage] = 1;
   return 1;
 }
 
@@ -3280,22 +3576,23 @@ int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, int nbyt
   if (slot < 0 || slot >= cap || slot >= S3D_MAX_NATIVE_BLOCK) {
     if (err != NULL && errcap > 0) {
       snprintf(err, (size_t)errcap,
-               "native block slot %d is outside the %s stage's 0..%d range (the vertex stage shares "
-               "Metal's 31-entry buffer table with the vertex streams, which start at %d; this channel "
-               "stages at most %d blocks per stage)",
-               slot, stage == S3D_STAGE_VS ? "vertex" : "fragment", cap - 1, S3D_STREAM_BASE, S3D_MAX_NATIVE_BLOCK);
+               "native block slot %d is outside the %s stage's 0..%d range (Metal's 31-entry buffer "
+               "table caps it at 30, and this channel stages at most %d blocks per stage)",
+               slot, stage == S3D_STAGE_VS ? "vertex" : "fragment", cap - 1, S3D_MAX_NATIVE_BLOCK);
     }
     return 0;
   }
   int len = (nbytes + 15) & ~15;  // Metal rounds a struct's size up to its alignment
   id<MTLBuffer> buf = c->nativeBlock[stage][slot];
   if (buf == nil || (int)[buf length] < len) {
-    buf = [c->device newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
-    if (buf == nil) {
+    id<MTLBuffer> nb = [c->device newBufferWithLength:(NSUInteger)len options:MTLResourceStorageModeShared];
+    if (nb == nil) {
       if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native block slot %d: the device refused a %d-byte buffer", slot, len);
       return 0;
     }
-    c->nativeBlock[stage][slot] = buf;
+    if (c->nativeBlock[stage][slot] != nil) [c->nativeBlock[stage][slot] release];
+    c->nativeBlock[stage][slot] = nb;
+    buf = nb;
   }
   memset([buf contents], 0, (size_t)len);
   memcpy([buf contents], bytes, (size_t)nbytes);
@@ -3342,17 +3639,31 @@ void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {
 }
 
 // The reflected name->slot table, handed over once per program bind (the generated C
-// calls this right after s3d_native_use). A DELIBERATE NO-OP HERE: Metal binds a
-// native uniform at `[[buffer(slot)]]`, and SPIRV-Cross already wrote that slot into the
-// translated source from the same reflection table, so there is no name to resolve at
-// draw time. The WEB arm is the one that needs this -- GL addresses uniforms by name --
-// and having a single call site (rather than an #ifdef in the emitted C) keeps the two
-// arms of the channel on one contract.
+// calls this right after s3d_native_use). Metal resolves uniforms by the packed
+// buffer index the compiler wrote into the MSL, not by name; what this arm needs is
+// the EXTENT of that packed buffer: the highest loose-uniform slot of the live
+// program per stage, +1, which is how many 256-byte slots the draw must bind at
+// buffer(0). (Compute programs publish stage 2 and are ignored here; the compute
+// channel has its own cuniform table.)
 void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
                        const int* stages, const int* slots, const int* base_types,
                        const int* components, const int* sizes, int count) {
-  (void)ctx; (void)names; (void)kinds; (void)stages; (void)slots;
-  (void)base_types; (void)components; (void)sizes; (void)count;
+  (void)names; (void)base_types; (void)components; (void)sizes;
+  if (ctx == NULL) return;
+  S3DContext* c = (S3DContext*)ctx;
+  int maxslots[2] = { 0, 0 };
+  for (int i = 0; i < count; i++) {
+    if (kinds == NULL || stages == NULL || slots == NULL) break;
+    if (kinds[i] != S3D_KIND_UNIFORM) continue;
+    int st = stages[i];
+    if (st != S3D_STAGE_VS && st != S3D_STAGE_FS) continue;
+    if (slots[i] + 1 > maxslots[st]) maxslots[st] = slots[i] + 1;
+  }
+  for (int s = 0; s < 2; s++) {
+    if (maxslots[s] > S3D_MAX_NATIVE_UNIFORM) maxslots[s] = S3D_MAX_NATIVE_UNIFORM;
+    c->nativeLooseSlots[s] = maxslots[s];
+    c->nativeLooseDirty[s] = 1;
+  }
 }
 
 void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {

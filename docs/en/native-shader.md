@@ -542,7 +542,7 @@ language — translating it to MSL and then running it in a browser is a trip ar
 | Linked tool libs | links `vendor/glslang`, `vendor/SPIRV-Cross` (host archives) | **not linked** (`shader_compiler.cc` is not built; there is no SPIRV-Cross in wasm) |
 | Reflection source | SPIRV-Cross's `spvc_*` resource list | **the driver**: `glGetActiveUniform` / `glGetActiveAttrib` on the linked program |
 | Slot semantics | `spvc_compiler_msl_get_automatic_resource_binding`: `[[buffer(N)]]` / `[[texture(N)]]` | the same semantics: **numbered from 0 per (kind, stage)** (see below) |
-| Limits | the host's own staging table: **32 loose-uniform slots x 256 bytes per stage**, 8 blocks per stage, 16 samplers per stage on Metal and D3D12. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity -- see the zh 6.14 | 16 texture units (both stages **share** one global unit namespace) |
+| Limits | the host's own staging table: **64 loose-uniform slots x 256 bytes per stage**, blocks 16 on Metal / 8 on D3D12 and WebGL2 per stage, 16 samplers per stage. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity: the Metal arm packs all loose uniforms of a stage into ONE `constant s3dLooseUniforms& [[buffer(0)]]` (members at `slot*256`), so the 31-entry buffer table no longer bounds their count; blocks are renumbered from buffer(1) (vertex stage at most 22, leaving `S3D_STREAM_BASE` 23+ to the vertex streams), see zh 6.14 / 6.30 | 16 texture units (both stages **share** one global unit namespace); 64 loose-uniform slots x 256 bytes; 8 blocks per stage |
 
 `test/unit/native-shader.ts` pins this contract in four assertions: wasm accepts the feature, wasm does not
 build `shader_compiler.cc`, wasm does not link `glslang`/`SPIRV-Cross`, and native still builds the shim when
@@ -1114,7 +1114,8 @@ D3D `S3D_MAX_NRV` = 64. `asaot3d/tools/verify-web.cjs` also gained a verdict rul
 **Not fixed (Metal)**: `stage3d_glue.mm` caps the fragment stage at 31 (loose uniforms share Metal's 31-entry buffer
 table with the vertex streams), so a 35-uniform material would be refused there too. That needs the loose uniforms
 moved into one constant/argument buffer; there is no macOS toolchain on this host, so it is recorded as a known
-limitation rather than changed blind.
+limitation rather than changed blind. **(Stage 509 fixed exactly that on macOS/Metal: the loose uniforms are packed
+into one constant buffer in `shader_compiler.cc` and bound at buffer(0); see 6.30.)**
 
 #### 6.25.7 The WebGL2 program pool 16 -> 128 (stage 502)
 
@@ -1134,6 +1135,8 @@ Fix: `S3D_MAX_PROGRAMS` 16 -> **128** in `stage3d_webgl.cc` and `stage3d_glue.mm
 Measured: the same page holds **60.3 fps** (rAF-capped), 134 `glCreateProgram` in the whole run
 (`glCompileShader` 3508 -> 268). The `stage3d/program-cache` pin moved from `#define S3D_MAX_PROGRAMS 16` to
 ">= 96" for all three arms. **Metal is aligned in source only -- not verifiable on this host.**
+**(Stage 509 measured apps/nyc-m36 on macOS/Metal: 138 live programs, so 128 still thrashed; the Metal pool is now
+512 -- see 6.30.)**
 
 #### 6.25.8 The WebGL2 stream / index cache (stage 502)
 
@@ -1155,6 +1158,8 @@ Measured: nyc-m36 web **60.2 fps** (worst gap 17 ms), `glBufferData` 141817 -> 7
 eight more sampled demos all 60 fps; full web rebuild 31/31, `verify-web` 31/31 PASS, 10 native demos OK.
 New unit group `stage3d/webgl-stream-cache` (7 pins). **The Metal arm is still `(void)key; (void)serial;
 // no caching on this arm`** (no macOS toolchain here -- not changed blind) and is pinned as a known gap.
+**(Stage 509 ported the same cache to Metal -- `S3DVBCEntry`/`S3DIBCEntry` with `fromCache` ownership flags; the pin
+now asserts the Metal cache exists, see 6.30.)**
 
 #### 6.26 The D3D12 per-frame constant-region budget 512 -> 1024 (stage 503, v0.4.484 -> v0.4.485)
 
@@ -1254,6 +1259,62 @@ screenshots of the three scenes: Sprite 3D cube tinted on all six faces, Render 
 fine, Masks matching the `adl` screenshot (background + Back + a faint pink ring at the stage's
 top-left; the demo pins `stage.fullScreenWidth/Height` = 1800x1169, so the content sits outside the
 320-wide window in AIR too -- a demo-side assumption, not a rendering defect).
+
+---
+
+#### 6.30 macOS / Metal `nyc-m36`: packed loose uniforms + program pool 512 + divisor-keyed variants + stream cache (stage 509, v0.4.490 -> v0.4.491)
+
+**Symptom**: on macOS (Apple M2 Max / Metal 4 / macOS 27.2) `apps/nyc-m36/NycM36` threw a frame error 1020 times in
+8 s (616 KB of log):
+
+```
+stage3d_glue: MSL(fragment) compile failed: program_source:361:372:
+ error: 'buffer' attribute parameter is out of bounds: must be between 0 and 30
+fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant int& uToneMode [[buffer(1)]],
+ ... constant int& uHasProbe [[buffer(33)]], ...)
+```
+
+`CityNative.as`'s lit fragment shader declares 35+ loose uniforms; SPIRV-Cross gives each loose uniform its own
+`[[buffer(N)]]`, Metal has only 31 buffer entries per stage (0..30), and the reflection index reached 33 -> every pass
+failed to compile and the frame stayed black. WebGL2 had been raised to 64 in stage 501 and D3D12 already had
+`S3D_MAX_NRV 64`; only Metal was broken.
+
+**Fix (five parts, all in `shader_compiler.cc` / `stage3d_glue.mm`)**:
+
+1. **Loose-uniform packing** (`pack_msl_loose_uniforms` in `shader_compiler.cc`): fold a stage's loose uniforms into
+   ONE `constant s3dLooseUniforms& s3dLooseBuffer [[buffer(0)]]` whose members sit at `slot*256` bytes, with a
+   per-uniform `constant T& name = s3dLooseBuffer.name;` alias at the top of the entry point; reflected slots become
+   dense 0..N-1 (same shape as the HLSL arm). Uniform blocks are renumbered from buffer(1) (vertex cap 22, leaving
+   stream indices 23+ alone). Unsupported shapes (unknown type size, >256 B, a buffer parameter that is neither a
+   loose uniform nor a block) are explicit errors. A standalone probe compiled the dumped nyc-m36 MSL with
+   `xcrun -sdk macosx metal -c` (exit 0).
+2. **Host binding of the packed buffer**: `S3D_MAX_NATIVE_UNIFORM 32 -> 64`, `S3D_MAX_NATIVE_BLOCK 8 -> 16`;
+   `s3d_native_layout` publishes the per-stage max loose slot + 1; each stage binds buffer(0) once per draw with
+   length `slots*256` -- `<= 4 KB` via `setVertexBytes/setFragmentBytes` (inline in the command buffer), larger via
+   `newBufferWithBytes` rebuilt only when dirty; `s3d_native_use` also zeroes the slots the previous program wrote
+   so an unset uniform reads 0 instead of the previous program's camera.
+3. **Program pool 128 -> 512**: `AS_S3D_TRACE=1` (new `full=` real-compile counter) showed `full=12748 / draw=53280`:
+   nyc-m36 holds **138** live programs on macOS (55 native lit materials + 39 mirrored AGAL materials + internal
+   shadow/reflection/probe/sky), so the 128-slot LRU evicted the entry the next draw needed and ~24% of draws ran a
+   full MSL compile plus PSO create. At 512 (~1 MB per context) `full` stops at 162 (startup only).
+4. **Divisor signature in the variant key**: `s3d_set_vertex_divisor` used to call `s3d_clear_variants` on every
+   divisor change; nyc alternating instanced / static meshes rebuilt ~19k PSOs (`make_pso=22541 / pso_miss=3533`).
+   `S3DBlendVariant.vertSig` (4 bits per stream: 3-bit components + 1-bit divisor) is now part of the key (and of
+   the native pending seed); `make_pso` dropped to 233 / `pso_miss` 71.
+5. **Stream / index cache and a compile fast path**: `s3d_bind_vertex_words` de-interleaved and called
+   `newBufferWithBytes` on every draw (39% of the main thread); it now carries the D3D12/WebGL2 key semantics --
+   `S3DVBCEntry` (`S3D_VBC_SLOTS 8192`, key = buffer pointer + binding signature + content serial, 16-slot linear
+   probe) and `S3DIBCEntry` (`S3D_IBC_SLOTS 1024`), with `S3DStream.fromCache` / `indexFromCache` ownership and full
+   teardown in `s3d_destroy`. `s3d_compile` gained a pointer fast path (same key + same vs/fs pointers hits without
+   hashing tens of KB every draw); `s3d_prog_stash/load` carry `vsText/fsText`. `ASC_SHADER_DUMP` now also dumps MSL
+   (and the GLSL sources).
+
+**Measured** (`apps/nyc-m36`, 1400x828, HUD fps): **11 fps** before; 0 exceptions but still 11 fps after 1+2; 40 fps
+after 4; **58 fps** (green HUD; `draws/s ~ 17600`, `gpu ~ 17-20 ms`) after 5, with `full=139`, `make_pso=210`,
+`pso_miss=71` flat. **Regression**: rebuilt and ran `shader-m30` (all PASS), `instancing-m40` (PASS),
+`endtime-m37` (ALL PASS), `ocean-m34` (all PASS); `npm run test:unit` 74/74 (updated the TRACE format pin in
+`stage3d/program-cache`, the divisor-variant pin in `stage3d/instancing`, and the Metal-cache pin in
+`stage3d/webgl-stream-cache`).
 
 ---
 

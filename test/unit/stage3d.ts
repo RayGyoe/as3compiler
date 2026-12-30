@@ -870,7 +870,7 @@ function checkStage3dProgramCache(): string[] {
   // number of draws. That ratio is the whole regression in one line.
   check('the AS_S3D_TRACE probe reports draws against pipeline builds',
     /getenv\("AS_S3D_TRACE"\)/.test(glue)
-    && /"TRACE draw=%ld compile=%ld make_pso=%ld pso_miss=%ld/.test(glue));
+    && /"TRACE draw=%ld compile=%ld full=%ld make_pso=%ld pso_miss=%ld/.test(glue));
 
   console.log(`     [stage3d] ${ok} check(s) passed`);
   return bad;
@@ -2705,8 +2705,10 @@ export function checkStage3dInstancing(): string[] {
     'WebGL2 applies glVertexAttribDivisor per stream in s3d_draw');
   const mdiv = stripComments(bodyOf(metal, 'void s3d_set_vertex_divisor(void* ctx, int stream, int divisor) {'));
   ok(metal.includes('vd.layouts[bi].stepFunction = MTLVertexStepFunctionPerInstance;')
-    && mdiv !== '' && mdiv.includes('s3d_clear_variants(c);'),
-    'Metal builds PER_INSTANCE vertex layouts and clears its pipeline variants when a divisor changes');
+    && mdiv !== '' && !mdiv.includes('s3d_clear_variants(c)')
+    && /s3d_vertex_sig\(/.test(metal) && /c->bvars\[i\]\.vertSig == vertSig/.test(metal)
+    && metal.includes('c->bvars[0].vertSig = s3d_vertex_sig(c);'),
+    'Metal builds PER_INSTANCE vertex layouts and keys pipeline variants on the divisor signature (no cache wipe)');
 
   // 3. AS side: Context3DNative methods, the emitted C bodies and the class table.
   ok(emit.includes("this.line('void Context3DNative_setVertexDivisor(void* _this, int index, int divisor) {');")
@@ -2838,10 +2840,18 @@ function checkStage3dWebglStreamCache(): string[] {
     && /glDeleteBuffers\(1, &c->iboScratch\)/.test(webgl)
     && /glDeleteBuffers\(1, &c->vbc\[i\]\.vbo\)/.test(webgl)
     && /glDeleteBuffers\(1, &c->ibc\[i\]\.ibo\)/.test(webgl));
-  // Metal is source-aligned only on this host: record it honestly rather than pretend.
+  // Metal carries the same cache (stage 509 closed the gap this test used to record).
+  // Measured on apps/nyc-m36 macOS/Metal: 39% of the main thread was in
+  // s3d_bind_vertex_words (de-interleave + newBufferWithBytes per draw) at 40 fps
+  // once the program pool and divisor-keyed variants were fixed; with the cache 58 fps.
   const metal = readFileSync(join(root, 'vendor', 'stage3d_glue.mm'), 'utf8');
-  check('the Metal arm is still the uncached upload (known gap, see native-shader.md)',
-    /\(void\)key; \(void\)serial;   \/\/ no caching on this arm/.test(metal));
+  check('the Metal arm carries the same stream/index cache keyed on the content serial',
+    /#define S3D_VBC_SLOTS \d+/.test(metal) && /typedef struct S3DVBCEntry/.test(metal)
+    && !/\(void\)key; \(void\)serial;   \/\/ no caching on this arm/.test(metal)
+    && /e->key == key/.test(metal) && /e->serial == serial/.test(metal)
+    && /#define S3D_IBC_SLOTS \d+/.test(metal) && /typedef struct S3DIBCEntry/.test(metal)
+    && /for \(int i = 0; i < S3D_VBC_SLOTS; i\+\+\) if \(c->vbc\[i\]\.buf != nil\)/.test(metal)
+    && /c->streams\[stream\]\.fromCache = 1;/.test(metal));
   console.log(`     [stage3d] ${ok} check(s) passed`);
   return bad;
 }

@@ -752,6 +752,394 @@ void reflect_msl(spvc_compiler comp, int stage, asc_shader_program* out, int* ca
 }
 
 // ---------------------------------------------------------------------------
+// MSL: pack every loose uniform of one stage into ONE constant buffer.
+//
+// WHY. Metal's buffer argument table has 31 entries per stage (indices 0..30).
+// SPIRV-Cross gives each loose `uniform T name;` its own `[[buffer(N)]]`, so a
+// shader with more than 31 loose uniforms emits a program Metal refuses to
+// compile:
+//
+//   error: 'buffer' attribute parameter is out of bounds: must be between 0 and 30
+//
+// Measured on apps/nyc-m36 (macOS/Metal): its lit fragment shader declares 35
+// loose uniforms (tone mapping + shadow + fog + reflection probe + ...), so
+// every frame threw `Context3DNative: backend rejected the program`. A uniform
+// block does not help: the author's GLSL declares loose uniforms, not a block.
+//
+// WHAT. After SPIRV-Cross has emitted the MSL text, the loose-uniform
+// parameters of the entry point are replaced by ONE
+//
+//   constant <Struct>& s3dLooseBuffer [[buffer(0)]]
+//
+// whose members sit at `slot * 256` bytes, plus one
+//
+//   constant T& name = s3dLooseBuffer.name;
+//
+// alias at the top of the function body per uniform (MSL accepts references to
+// members of a constant buffer: verified with the Apple metal compiler). Helpers
+// keep receiving uniforms as arguments -- SPIRV-Cross already emits every helper
+// parameter explicitly -- so only the entry point's signature and prologue
+// change. Uniform-blocks (when present) are renumbered above buffer(0).
+//
+// The 256-byte stride is the host's existing per-slot staging geometry
+// (stage3d_glue.mm: S3D_MAX_NATIVE_PAYLOAD 256), so the backend can assemble the
+// buffer from its staged slots without knowing the members' offsets. The
+// reflected slot of each loose uniform becomes its dense index (0..N-1) in that
+// order -- the same shape the HLSL arm publishes -- and the backend stages by
+// slot then binds the whole 256*N region at buffer(0).
+//
+// Everything the transform does not understand is an explicit error: a type
+// whose MSL size this function cannot compute, a loose uniform larger than one
+// 256-byte slot, or a buffer-bound parameter that is neither a reflected loose
+// uniform nor a reflected uniform block.
+#define MSL_LOOSE_SLOT_BYTES 256
+#define MSL_LOOSE_STRUCT "s3dLooseUniforms"
+
+static std::string msl_trim(const std::string& s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) b--;
+  return s.substr(a, b - a);
+}
+
+static bool msl_ident_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Size (and alignment) of one MSL value type as a struct member. Returns false
+// for anything not on this list rather than guessing a layout that would shift
+// every later member.
+static bool msl_type_extent(const std::string& raw, int* size_out, int* align_out) {
+  std::string t = msl_trim(raw);
+  if (t.rfind("constant ", 0) == 0) t = msl_trim(t.substr(9));
+  while (!t.empty() && (t.back() == '&' || t.back() == '*')) {
+    if (t.back() == '*') return false;   // pointer-typed parameter: not a value member
+    t = msl_trim(t.substr(0, t.size() - 1));
+  }
+  if (t.compare(0, 15, "spvUnsafeArray<") == 0 && !t.empty() && t.back() == '>') {
+    std::string body = t.substr(15, t.size() - 16);
+    int depth = 0;
+    size_t comma = std::string::npos;
+    for (size_t i = 0; i < body.size(); i++) {
+      char c = body[i];
+      if (c == '<') depth++;
+      else if (c == '>') depth--;
+      else if (c == ',' && depth == 0) { comma = i; break; }
+    }
+    if (comma == std::string::npos) return false;
+    int is = 0, ia = 0;
+    if (!msl_type_extent(body.substr(0, comma), &is, &ia)) return false;
+    std::string nstr = msl_trim(body.substr(comma + 1));
+    if (nstr.empty()) return false;
+    long n = 0;
+    for (char c : nstr) {
+      if (c < '0' || c > '9') return false;
+      n = n * 10 + (c - '0');
+      if (n > 4096) return false;
+    }
+    if (n <= 0) return false;
+    *size_out = is * (int)n;
+    *align_out = ia;
+    return true;
+  }
+  static const struct { const char* name; int size; int align; } kBase[] = {
+    {"float", 4, 4}, {"int", 4, 4}, {"uint", 4, 4}, {"bool", 1, 1},
+    {"half", 2, 2}, {"short", 2, 2}, {"ushort", 2, 2}, {"char", 1, 1}, {"uchar", 1, 1},
+  };
+  for (const auto& b : kBase) {
+    size_t bl = strlen(b.name);
+    if (t == b.name) { *size_out = b.size; *align_out = b.align; return true; }
+    if (t.size() == bl + 1 && t.compare(0, bl, b.name) == 0 && t[bl] >= '2' && t[bl] <= '4') {
+      int n = t[bl] - '0';
+      int sz = (b.size == 4) ? (n == 2 ? 8 : 16) : (b.size == 2 ? (n == 2 ? 4 : 8) : n);
+      *size_out = sz;
+      *align_out = (b.size == 4 || b.size == 2) ? (n == 2 ? sz : (sz > 16 ? 16 : sz)) : 1;
+      return true;
+    }
+    if (t.size() == bl + 3 && t.compare(0, bl, b.name) == 0 && t[bl] >= '2' && t[bl] <= '4' &&
+        t[bl + 1] == 'x' && t[bl + 2] >= '2' && t[bl + 2] <= '4') {
+      int c = t[bl] - '0', r = t[bl + 2] - '0';
+      int colsize = (r == 3) ? 16 : r * b.size;
+      int colalign = (r == 2) ? 8 : 16;
+      *size_out = c * colsize;
+      *align_out = colalign;
+      return true;
+    }
+  }
+  return false;
+}
+
+// One parsed parameter of the MSL entry point.
+struct MslParam {
+  std::string raw;     // trimmed parameter text (kept verbatim unless renumbered)
+  std::string type;    // declarator type (e.g. "constant float3&")
+  std::string name;    // parameter identifier
+  bool has_buffer = false;
+  int buffer = -1;     // [[buffer(N)]]
+  bool loose = false;  // a reflected loose uniform of this stage
+  int old_auto = -1;   // its SPIRV-Cross automatic buffer index
+  int dense = -1;      // the dense reflected slot assigned by the packing
+  int size = 0;        // MSL sizeof in bytes
+};
+
+// Remove every `[[...]]` attribute from a declarator, reporting whether one of
+// them was `[[buffer(N)]]`. Returns the out-of-range-safe buffer index (-1 if
+// the parameter has no buffer attribute).
+static int msl_strip_attrs(const std::string& raw, std::string* declarator) {
+  std::string d;
+  int buffer = -1;
+  size_t i = 0;
+  while (i < raw.size()) {
+    if (raw[i] == '[' && i + 1 < raw.size() && raw[i + 1] == '[') {
+      size_t j = raw.find("]]", i + 2);
+      if (j == std::string::npos) { d += raw.substr(i); break; }
+      std::string body = raw.substr(i + 2, j - (i + 2));
+      if (body.compare(0, 7, "buffer(") == 0) {
+        int n = 0;
+        size_t k = 7;
+        bool any = false;
+        while (k < body.size() && body[k] >= '0' && body[k] <= '9') { n = n * 10 + (body[k] - '0'); k++; any = true; }
+        if (any && k < body.size() && body[k] == ')') buffer = n;
+      }
+      i = j + 2;
+      continue;
+    }
+    d += raw[i++];
+  }
+  *declarator = msl_trim(d);
+  return buffer;
+}
+
+// Replace the buffer attribute's index in a parameter text (`[[buffer(OLD)]]`
+// -> `[[buffer(NEW)]]`). Returns false when the expected attribute is missing.
+static bool msl_rewrite_buffer_index(std::string* raw, int old_idx, int new_idx) {
+  size_t p = raw->find("[[buffer(");
+  if (p == std::string::npos) return false;
+  size_t q = raw->find("]]", p);
+  if (q == std::string::npos) return false;
+  std::string body = (*raw).substr(p + 2, q - (p + 2));
+  int n = 0;
+  size_t k = 7;
+  bool any = false;
+  while (k < body.size() && body[k] >= '0' && body[k] <= '9') { n = n * 10 + (body[k] - '0'); k++; any = true; }
+  if (!any || n != old_idx) return false;
+  std::string fresh = "[[buffer(" + std::to_string(new_idx) + ")]]";
+  *raw = (*raw).substr(0, p) + fresh + (*raw).substr(q + 2);
+  return true;
+}
+
+// Split the entry point's parameter list on top-level commas (templates like
+// `spvUnsafeArray<float4, 2>` carry commas of their own).
+static void msl_split_params(const std::string& body, std::vector<std::string>* out) {
+  int paren = 0, angle = 0, bracket = 0;
+  size_t start = 0;
+  for (size_t i = 0; i < body.size(); i++) {
+    char c = body[i];
+    if (c == '(') paren++;
+    else if (c == ')') paren--;
+    else if (c == '<') angle++;
+    else if (c == '>') { if (angle > 0) angle--; }
+    else if (c == '[') bracket++;
+    else if (c == ']') { if (bracket > 0) bracket--; }
+    else if (c == ',' && paren == 0 && angle == 0 && bracket == 0) {
+      out->push_back(msl_trim(body.substr(start, i - start)));
+      start = i + 1;
+    }
+  }
+  std::string tail = msl_trim(body.substr(start));
+  if (!tail.empty()) out->push_back(tail);
+}
+
+static int msl_binding_stage_rank(const asc_shader_program* out, int stage, int kind, const char* name,
+                                  int* old_index) {
+  if (name == nullptr) return -1;
+  for (int i = 0; i < out->binding_count; i++) {
+    const asc_shader_binding& b = out->bindings[i];
+    if (b.kind != kind || b.stage != stage) continue;
+    if (b.name == nullptr || strcmp(b.name, name) != 0) continue;
+    if (old_index != NULL) *old_index = b.binding;
+    return i;
+  }
+  return -1;
+}
+
+// Pack one stage's loose uniforms (see the block comment above). Returns false
+// with *err set when the source has a shape this transform cannot honour.
+static bool pack_msl_loose_uniforms(std::string& src, asc_shader_program* out, int stage,
+                                    std::string* err) {
+  const char* entry = stage == 0 ? "vs_main" : "fs_main";
+  const std::string needle = std::string(entry) + "(";
+  size_t open = src.find(needle);
+  if (open == std::string::npos) return true;   // nothing to pack
+  open += strlen(entry);
+
+  int depth = 0;
+  size_t close = std::string::npos;
+  for (size_t i = open; i < src.size(); i++) {
+    if (src[i] == '(') depth++;
+    else if (src[i] == ')') { if (--depth == 0) { close = i; break; } }
+  }
+  if (close == std::string::npos) { *err = "MSL packing: entry point parameter list has no closing paren"; return false; }
+  size_t body_open = src.find('{', close);
+  if (body_open == std::string::npos) { *err = "MSL packing: entry point has no body"; return false; }
+
+  std::vector<std::string> raw_params;
+  msl_split_params(src.substr(open + 1, close - (open + 1)), &raw_params);
+
+  std::vector<MslParam> params;
+  int nloose = 0;
+  for (const std::string& rawp : raw_params) {
+    MslParam p;
+    p.raw = rawp;
+    std::string decl;
+    p.buffer = msl_strip_attrs(rawp, &decl);
+    p.has_buffer = p.buffer >= 0;
+    if (!p.has_buffer) { params.push_back(p); continue; }
+    // Identifier = last identifier token of the declarator.
+    size_t e = decl.size();
+    while (e > 0 && !msl_ident_char(decl[e - 1])) e--;
+    size_t s = e;
+    while (s > 0 && msl_ident_char(decl[s - 1])) s--;
+    if (s == e) { *err = "MSL packing: buffer parameter has no identifier: " + rawp; return false; }
+    p.name = decl.substr(s, e - s);
+    p.type = msl_trim(decl.substr(0, s));
+    int old = -1;
+    int bi = msl_binding_stage_rank(out, stage, ASC_SHADER_KIND_UNIFORM, p.name.c_str(), &old);
+    if (bi >= 0) {
+      if (old != p.buffer) {
+        *err = "MSL packing: loose uniform '" + p.name + "' is buffer(" + std::to_string(p.buffer) +
+               ") in the MSL text but reflected as " + std::to_string(old);
+        return false;
+      }
+      p.loose = true;
+      p.old_auto = old;
+      if (!msl_type_extent(p.type, &p.size, &p.dense)) {
+        *err = "MSL packing: loose uniform '" + p.name + "' has type '" + p.type +
+               "' whose size this compiler cannot compute";
+        return false;
+      }
+      p.dense = 0;
+      if (p.size > MSL_LOOSE_SLOT_BYTES) {
+        *err = "MSL packing: loose uniform '" + p.name + "' occupies " + std::to_string(p.size) +
+               " bytes, more than the " + std::to_string(MSL_LOOSE_SLOT_BYTES) +
+               "-byte loose-uniform slot; split the array or use a uniform block";
+        return false;
+      }
+      nloose++;
+    }
+    params.push_back(p);
+  }
+  if (nloose == 0) return true;
+
+  // Dense slots for the reflected loose uniforms, in ascending automatic-index
+  // order (deterministic, and independent of the parameter list's order).
+  std::vector<int> uniform_binding_rows;
+  std::vector<std::pair<int, int>> auto_order;   // (old_auto, binding row)
+  for (int i = 0; i < out->binding_count; i++) {
+    const asc_shader_binding& b = out->bindings[i];
+    if (b.kind != ASC_SHADER_KIND_UNIFORM || b.stage != stage) continue;
+    uniform_binding_rows.push_back(i);
+    auto_order.push_back(std::make_pair(b.binding, i));
+  }
+  std::sort(auto_order.begin(), auto_order.end());
+  std::vector<std::pair<int, int>> old_to_dense;  // (old_auto, dense slot)
+  for (size_t r = 0; r < auto_order.size(); r++) {
+    int row = auto_order[r].second;
+    out->bindings[row].binding = (int)r;
+    old_to_dense.push_back(std::make_pair(auto_order[r].first, (int)r));
+  }
+  for (MslParam& p : params) {
+    if (!p.loose) continue;
+    bool found = false;
+    for (const auto& m : old_to_dense) {
+      if (m.first == p.old_auto) { p.dense = m.second; found = true; break; }
+    }
+    if (!found) { *err = "MSL packing: no reflected slot for loose uniform '" + p.name + "'"; return false; }
+  }
+
+  // Uniform blocks move above buffer(0); the packed loose-uniform buffer owns 0.
+  int next_block_index = 1;
+  const int max_block_index = stage == 0 ? 22 : 30;   // vertex stage shares 23..30 with streams
+  for (MslParam& p : params) {
+    if (!p.has_buffer || p.loose) continue;
+    int old = p.buffer;
+    int fresh = next_block_index++;
+    int row = msl_binding_stage_rank(out, stage, ASC_SHADER_KIND_BLOCK, p.name.c_str(), NULL);
+    if (row < 0) {
+      *err = "MSL packing: buffer parameter '" + p.name + "' (buffer(" + std::to_string(old) +
+             ")) is neither a reflected loose uniform nor a reflected uniform block";
+      return false;
+    }
+    if (fresh > max_block_index) {
+      *err = "MSL packing: this stage has more uniform blocks than Metal's buffer table can hold";
+      return false;
+    }
+    if (!msl_rewrite_buffer_index(&p.raw, old, fresh)) {
+      *err = "MSL packing: could not renumber uniform block '" + p.name + "'";
+      return false;
+    }
+    out->bindings[row].binding = fresh;
+  }
+
+  // Struct text: members at dense * 256, explicit char padding between them.
+  std::vector<const MslParam*> loose_sorted;
+  for (const MslParam& p : params) if (p.loose) loose_sorted.push_back(&p);
+  std::sort(loose_sorted.begin(), loose_sorted.end(),
+            [](const MslParam* a, const MslParam* b) { return a->dense < b->dense; });
+  std::string st = "struct " MSL_LOOSE_STRUCT "\n{\n";
+  int cursor = 0;
+  int padn = 0;
+  for (const MslParam* p : loose_sorted) {
+    int off = p->dense * MSL_LOOSE_SLOT_BYTES;
+    if (off > cursor) {
+      st += "    char s3dPad" + std::to_string(padn++) + "[" + std::to_string(off - cursor) + "];\n";
+    }
+    std::string mt = msl_trim(p->type);
+    if (mt.rfind("constant ", 0) == 0) mt = msl_trim(mt.substr(9));
+    if (!mt.empty() && mt.back() == '&') mt = msl_trim(mt.substr(0, mt.size() - 1));
+    st += "    " + mt + " " + p->name + ";\n";
+    cursor = off + p->size;
+  }
+  st += "};\n\n";
+
+  // New parameter list: packed buffer first, then the untouched / renumbered
+  // parameters in their original order.
+  std::string new_params;
+  new_params += std::string("constant ") + MSL_LOOSE_STRUCT + "& s3dLooseBuffer [[buffer(0)]]";
+  for (const MslParam& p : params) {
+    if (p.loose) continue;
+    if (new_params.empty()) new_params += p.raw;
+    else { new_params += ", "; new_params += p.raw; }
+  }
+
+  // Alias prologue: one constant reference per loose uniform, so the body keeps
+  // referring to the uniform by its own name.
+  std::string alias;
+  for (const MslParam* p : loose_sorted) {
+    std::string mt = msl_trim(p->type);
+    if (mt.rfind("constant ", 0) == 0) mt = msl_trim(mt.substr(9));
+    if (!mt.empty() && mt.back() == '&') mt = msl_trim(mt.substr(0, mt.size() - 1));
+    alias += "    constant " + mt + "& " + p->name + " = s3dLooseBuffer." + p->name + ";\n";
+  }
+
+  size_t line_start = src.rfind('\n', open);
+  line_start = (line_start == std::string::npos) ? 0 : line_start + 1;
+
+  std::string res;
+  res.reserve(src.size() + st.size() + alias.size() + new_params.size());
+  res += src.substr(0, line_start);
+  res += st;
+  res += src.substr(line_start, (open + 1) - line_start);
+  res += new_params;
+  res += src.substr(close, (body_open + 1) - close);
+  res += "\n";
+  res += alias;
+  res += src.substr(body_open + 1);
+  src.swap(res);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // HLSL (D3D12): pin the registers, then answer reflection from the same numbers.
 //
 // WHY MSL'S SHAPE DOES NOT CARRY OVER. Metal lets SPIRV-Cross hand EVERY loose
@@ -983,20 +1371,28 @@ bool cross_compile(const std::vector<uint32_t>& spv, spvc_backend backend, int s
   result->source.assign(src);
   if (backend == SPVC_BACKEND_MSL) normalize_msl_param_refs(result->source);
   if (backend == SPVC_BACKEND_HLSL) make_matrices_row_major(result->source);
-  if (backend == SPVC_BACKEND_HLSL && getenv("ASC_SHADER_DUMP")) {
-    fprintf(stderr, "=== HLSL %s ===\n%s\n=== end HLSL %s ===\n",
-            stage == 0 ? "VS" : "FS", result->source.c_str(), stage == 0 ? "VS" : "FS");
-  }
   // Reflection must run AFTER compile: the automatic resource indices are assigned
   // during code generation, so querying earlier returns unset decorations.
   if (backend == SPVC_BACKEND_MSL) {
     reflect_msl(comp, stage, out, cap);
+    // Metal's 31-entry buffer table: SPIRV-Cross gives every loose uniform its
+    // own [[buffer(N)]], so fold them into one constant buffer before the text
+    // leaves the compiler (see pack_msl_loose_uniforms).
+    if (!pack_msl_loose_uniforms(result->source, out, stage, err)) {
+      spvc_context_destroy(ctx);
+      return false;
+    }
     dump_bindings(stage == 0 ? "vs" : "fs", out);
     if (stage == 1) result->color_attachments = count_color_attachments(comp);
   } else if (backend == SPVC_BACKEND_HLSL) {
     reflect_hlsl(comp, stage, out, cap);
     dump_bindings(stage == 0 ? "vs" : "fs", out);
     if (stage == 1) result->color_attachments = count_color_attachments(comp);
+  }
+  if (getenv("ASC_SHADER_DUMP")) {
+    const char* lang = backend == SPVC_BACKEND_MSL ? "MSL" : "HLSL";
+    fprintf(stderr, "=== %s %s ===\n%s\n=== end %s %s ===\n",
+            lang, stage == 0 ? "VS" : "FS", result->source.c_str(), lang, stage == 0 ? "VS" : "FS");
   }
   spvc_context_destroy(ctx);  // frees comp/ir/strings; we already copied the text
   return true;
@@ -1392,6 +1788,10 @@ int asc_shader_translate(const char* vs, const char* fs, int target, asc_shader_
     asc_shader_program_free(out);
     snprintf(out->error, sizeof out->error, "%s", keep.c_str());
     return 0;
+  }
+  if (getenv("ASC_SHADER_DUMP")) {
+    fprintf(stderr, "=== GLSL VS ===\n%s\n=== end GLSL VS ===\n", vs);
+    fprintf(stderr, "=== GLSL FS ===\n%s\n=== end GLSL FS ===\n", fs);
   }
   out->vertex_source = strdup(vres.source.c_str());
   // A FS that reads a subset of the VS varyings must still declare them at the VS's

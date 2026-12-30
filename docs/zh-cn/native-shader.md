@@ -533,7 +533,7 @@ Metal 要求一次 pass 的所有附件采样数相同。**为什么 `generateMi
 | 链接的工具库 | 链接 `vendor/glslang`、`vendor/SPIRV-Cross`（宿主档案） | **不链接**（`shader_compiler.cc` 不编，wasm 里没有 SPIRV-Cross） |
 | 反射来源 | SPIRV-Cross 的 `spvc_*` 资源列表 | **驱动**：`glGetActiveUniform` / `glGetActiveAttrib`（链接后的 program） |
 | 槽位语义 | `spvc_compiler_msl_get_automatic_resource_binding`：`[[buffer(N)]]` / `[[texture(N)]]` | 同一语义：**按 (kind, stage) 各自从 0 编号**（见下） |
-| 上限 | **宿主暂存表**（不是 SPIRV-Cross 的 31）：松散 uniform **32 槽/stage、每槽 256 字节**；block **8/stage**；采样器 16/stage。Metal 的顶点 stage 还要让出 `S3D_STREAM_BASE`(23) 之后的 buffer 段给顶点流，所以顶点 uniform 只能 0..22、片元 0..30（见 §6.14） | 16 texture unit（两 stage **共享**一个全局 unit 命名空间）；松散 uniform 同样 32 槽 / 256 字节；block 8/stage |
+| 上限 | **宿主暂存表**（不是 SPIRV-Cross 的 31）：松散 uniform **64 槽/stage、每槽 256 字节**；block Metal 16 / D3D12 8 / WebGL2 8 每 stage；采样器 16/stage。Metal 臂把每 stage 的全部松散 uniform 打包进**一个** `constant s3dLooseUniforms& [[buffer(0)]]`（成员位于 `slot*256` 字节），所以 31 项 buffer 表不再限制松散 uniform 个数；block 重编号到 buffer(1) 起（顶点阶段最多 22，给 `S3D_STREAM_BASE`(23) 之后的顶点流让路，见 §6.14 / §6.30） | 16 texture unit（两 stage **共享**一个全局 unit 命名空间）；松散 uniform 同样 64 槽 / 256 字节；block 8/stage |
 
 `test/unit/native-shader.ts` 把这段契约钉成四条：wasm 接受该 feature、wasm 不编 `shader_compiler.cc`、
 wasm 不链 `glslang`/`SPIRV-Cross`、native 在有档案时仍编 shim。
@@ -697,15 +697,20 @@ kind/字节数、未知名字、短载荷、无后端四种表现）。D3D12 的
 
 | | 每 stage 槽位 | 每槽载荷 | 备注 |
 |---|---|---|---|
-| 松散 uniform | 32 | 256 字节（64 字） | `S3D_MAX_NATIVE_UNIFORM` / `S3D_MAX_NATIVE_PAYLOAD`；`setUniformFloats/Ints` 上限同步为 64 |
-| uniform block | 8 | block 自身的字节数 | 见 §6.13；D3D12 落在 b8..b15（`S3D_MAX_BLOCKS 8`/stage） |
+| 松散 uniform | 64 | 256 字节（64 字） | `S3D_MAX_NATIVE_UNIFORM` / `S3D_MAX_NATIVE_PAYLOAD`；`setUniformFloats/Ints` 上限同步为 64；Metal/WebGL2/D3D12 三臂同值（web 阶段五百零一，Metal 阶段五百零九，见 §6.30） |
+| uniform block | Metal 16 / D3D12 8 / WebGL2 8 | block 自身的字节数 | 见 §6.13；D3D12 落在 b8..b15（`S3D_MAX_BLOCKS 8`/stage）；Metal 重编号到 buffer(1) 起（顶点阶段 ≤ 22） |
 | 采样器 | Metal 16 / D3D12 16 / WebGL2 16（两 stage **共享** 16 个 GL unit） | — | WebGL2 按 stage 首尾相接铺开，超 16 报一次；D3D12 每 stage 一张 16 项的表，采样器堆 `64 × 2 × 16 = 2048` 描述符（阶段四百九十二把它从 8 拉到 16，见 §6.19） |
 
-Metal 的顶点 stage 与顶点流共用 31 项 buffer 表（`S3D_STREAM_BASE 23`）：顶点松散 uniform 只允许
-0..22，片元 0..30；越界**报错**（`s3d_native_uniform` 返回 0，AS3 层抛异常）——早期版本「slot > 15
-就静默 return」曾让一个 20 个松散 uniform 的城市着色器丢掉 4 个（含 `uExposure`），画面全黑且无任何
-报错，这就是本次 P1 修的缺陷。D3D 臂用更大的按名反射表（`S3D_MAX_NRV 64`），仍会拒绝越界与
-`$Globals` 区域外的写入。
+Metal 臂的松散 uniform **不再按 `[[buffer(N)]]` 逐个编号**：SPIRV-Cross 给每个松散 uniform 分配一个 buffer
+参数，而 Metal 的 buffer 参数表只有 31 项（0..30），35 个松散 uniform 的城市片元着色器直接编译失败
+（`'buffer' attribute parameter is out of bounds: must be between 0 and 30`，阶段五百零九实测）。
+`shader_compiler.cc` 的 `pack_msl_loose_uniforms` 把同一 stage 的松散 uniform 收进**一个**常量缓冲
+`s3dLooseUniforms`（`[[buffer(0)]]`，成员位于 `slot*256`），反射槽位变成稠密 0..N-1；宿主按槽暂存后
+整套绑定：`slots*256 ≤ 4 KB` 走 `setBytes`（内联进命令缓冲，无分配），更大则用 MTLBuffer 并在 dirty 时重建。
+uniform block 重编号到 buffer(1) 起（顶点阶段上限 22，避开 `S3D_STREAM_BASE 23` 之后的顶点流）。
+越界仍**报错**（`s3d_native_uniform` 返回 0，AS3 层抛异常），不是截断——早期版本「slot > 15 就静默 return」
+曾让一个 20 个松散 uniform 的城市着色器丢掉 4 个（含 `uExposure`），画面全黑且无任何报错。D3D 臂用更大的
+按名反射表（`S3D_MAX_NRV 64`），仍会拒绝越界与 `$Globals` 区域外的写入。
 
 ---
 
@@ -1102,7 +1107,8 @@ Stage3DApp frame error: Context3DNative.setUniform: the backend refused 'toneMap
 
 **未修（Metal）**：`stage3d_glue.mm` 的片元阶段上限是 31（松散 uniform 与 vertex streams 共用 Metal 的 31 项 buffer 表，
 见该文件头注释），nyc-m36 这种 35-uniform 材质在 Metal 臂上同样会被拒——不是改一个宏能修的（要把松散 uniform 收进
-一个常量缓冲 / argument buffer）。本机没有 macOS 工具链无法验证，登记为已知限制。
+一个常量缓冲 / argument buffer）。本机没有 macOS 工具链无法验证，登记为已知限制。**（阶段五百零九已在 macOS/Metal
+上实测并把松散 uniform 打包进一个常量缓冲，修法与验收见 §6.30。）**
 
 #### 6.25.7 WebGL2 臂的程序池 16 → 128（阶段五百零二）
 
@@ -1124,6 +1130,7 @@ CPU profile（CDP `Profiler`，无符号表也认得出 GL 调用）：65% 在 `
 2 KB ⇒ 128 槽 ≈ 270 KB/上下文）。验收：同一页面 **60.3 fps**（rAF 60 封顶），整轮 `glCreateProgram`
 134 次（compileShader 3508 → 268），`getShaderParameter` 一类掉出榜单。单测 `stage3d/program-cache`
 的 pin 从 `#define S3D_MAX_PROGRAMS 16` 改成「≥ 96」（三臂同一下界）。**Metal 同值对齐但本机无法验证**。
+**（阶段五百零九在 macOS/Metal 上实测：nyc-m36 的活跃程序是 138 个，128 仍会抖动 ⇒ Metal 池提到 512，见 §6.30。）**
 
 #### 6.25.8 WebGL2 臂的流/索引缓冲缓存（阶段五百零二）
 
@@ -1149,7 +1156,8 @@ D3D12 自 VB cache 那一轮就有 `S3D_VBC_SLOTS 2048` + `S3D_IBC_SLOTS 512` �
 33 → 60 fps；另 8 个抽样 demo 全部 60 fps；web 全量重编 31/31、`verify-web` 31/31 PASS、原生
 10 demo 回归 OK。单测新组 `stage3d/webgl-stream-cache`（7 条）。**Metal 臂仍是
 `(void)key; (void)serial;   // no caching on this arm`**（本机无 macOS 工具链，不盲改），
-在 `stage3d/webgl-stream-cache` 里钉成「已知缺口」。
+在 `stage3d/webgl-stream-cache` 里钉成「已知缺口」。**（阶段五百零九在 macOS/Metal 上补上同形缓存 ——
+`S3DVBCEntry`/`S3DIBCEntry`，`fromCache` 标记借用所有权；钉已改为断言 Metal 也有缓存，见 §6.30。）**
 
 #### 6.26 D3D12 每帧常量区域预算 512 → 1024（阶段五百零三，v0.4.484 → v0.4.485）
 
@@ -1239,6 +1247,60 @@ if (bytes4) components = 4;
 三个场景截图：Sprite 3D 立方体六面着色正常、Render Texture 画布与文字正常、Masks 与 `adl` 截图一致
 （背景 + Back + 舞台左上淡粉圆环；舞台被 demo 钉成 `stage.fullScreenWidth/Height` = 1800×1169，
 内容按 AIR 同样落在 320 宽窗口之外，属 demo 侧假设，不是渲染缺陷）。
+
+---
+
+### 6.30 macOS / Metal 的 `nyc-m36`：松散 uniform 打包 + 程序池 512 + 实例化变体键 + 流缓存（阶段五百零九，v0.4.490 → v0.4.491）
+
+**症状**：macOS 上运行 `apps/nyc-m36/NycM36`（Apple M2 Max / Metal 4 / macOS 27.2），8 秒内 1020 次
+frame error，日志 616 KB：
+
+```
+stage3d_glue: MSL(fragment) compile failed: program_source:361:372:
+ error: 'buffer' attribute parameter is out of bounds: must be between 0 and 30
+fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant int& uToneMode [[buffer(1)]],
+ ... constant int& uHasProbe [[buffer(33)]], ...)
+```
+
+`CityNative.as` 的 lit 片元着色器声明 35+ 个松散 uniform，SPIRV-Cross 给每个松散 uniform 分配独立的
+`[[buffer(N)]]`，Metal 每 stage 的 buffer 参数表只有 31 项（0..30），反射编号最大到 33 ⇒ 每个 pass 编译失败、
+画面全黑。WebGL2 臂阶段五百零一已把表提到 64，D3D12 臂 `S3D_MAX_NRV 64`，只有 Metal 炸。
+
+**修法（五处，全在 `shader_compiler.cc` / `stage3d_glue.mm`）**：
+
+1. **松散 uniform 打包**（`shader_compiler.cc` 的 `pack_msl_loose_uniforms`）：把一个 stage 的全部松散
+   uniform 折成一个 `constant s3dLooseUniforms& s3dLooseBuffer [[buffer(0)]]`，成员位于 `slot*256` 字节，
+   入口顶部为每个 uniform 生成 `constant T& name = s3dLooseBuffer.name;` 别名（helper 仍按参数传递）；
+   反射槽位改为稠密 0..N-1（与 HLSL 臂同形）。uniform block 重编号到 buffer(1) 起（顶点阶段上限 22，避开
+   `S3D_STREAM_BASE 23` 之后的顶点流）。无法处理的形状（未知类型尺寸、>256 B、既非松散也非 block 的
+   buffer 参数）一律显式报错。MSL 独立探针（`temp/shaderprobe`）跑 dump 出的 nyc-m36 源码，产物经
+   `xcrun -sdk macosx metal -c` 编译通过（exit 0）。
+2. **宿主打包缓冲绑定**（`stage3d_glue.mm`）：`S3D_MAX_NATIVE_UNIFORM 32 → 64`、`S3D_MAX_NATIVE_BLOCK 8 → 16`；
+   `s3d_native_layout` 从 no-op 改为发布每 stage 松散 uniform 的最大反射槽 +1；`s3d_draw` 每 stage 只绑一次
+   `buffer(0)`，长度 `slots*256`，`≤ 4 KB` 走 `setVertexBytes/setFragmentBytes`（内联进命令缓冲），更大则
+   `newBufferWithBytes`（storage shared，dirty 时重建，避免覆写在飞 GPU 读）；`s3d_native_use` 除了清 flag
+   还**清零上一程序已写过的槽**（否则新程序未设置的 uniform 会读到上一程序的相机）。
+3. **程序池 128 → 512**：用 `AS_S3D_TRACE=1`（新增 `full=` 实际编译计数）发现 `full=12748 / draw=53280`
+   —— nyc-m36 在 macOS 上的活跃程序是 **138** 个（55 原生 lit 材质 + 39 镜像 AGAL 材质 + shadow/reflection/
+   probe/sky 内部程序），128 槽的 LRU 每帧驱逐下一步要用的项，约 24% 的 draw 在做整次 MSL 编译与 PSO 重建。
+   512 槽（每槽 ~2 KB，约 1 MB/上下文）后 `full` 停在 162（仅启动期），无异常。
+4. **实例化步长进变体键**：`s3d_set_vertex_divisor` 过去每逢 divisor 变化就 `s3d_clear_variants` 清空该程序
+   的全部 PSO 变体；nyc 的实例与静态 / 非实例 / 实例网格交替导致每帧重建 ~1.9 万个 PSO
+   （`make_pso=22541 / pso_miss=3533`）。新增 `S3DBlendVariant.vertSig`（每流 4 bit：3 bit 分量数 + 1 bit
+   divisor），并另存 native pending 种子路径；divisor 变化只换变体，不清缓存。`make_pso` 降到 233 / `pso_miss` 71。
+5. **流 / 索引缓冲缓存与编译快径**：`s3d_bind_vertex_words` 原先每 draw 反交错 + `newBufferWithBytes`
+   （39% 主线程），现移植 D3D12 / WebGL2 的键语义 —— `S3DVBCEntry`（`S3D_VBC_SLOTS 8192`，键 = 缓冲指针 +
+   绑定签名 + 内容 serial，16 槽线性探测，永不驱逐）与 `S3DIBCEntry`（`S3D_IBC_SLOTS 1024`）；命中只 rebind，
+   serial 变化则重建该项；`S3DStream.fromCache` / `indexFromCache` 标记借用所有权，`s3d_destroy` 释放整表。
+   `s3d_compile` 加指针快径（key + vs/fs 指针都相同直接命中，不再对几十 KB 的译后源码做 FNV），
+   `s3d_prog_stash/load` 随迁 `vsText/fsText`。调试：`ASC_SHADER_DUMP` 现在对 MSL 也生效，并额外 dump GLSL 原文。
+
+**测量**（`apps/nyc-m36`，1400×828，HUD 自带的 fps 读数）：修前 **11 fps**；①+② 后 0 异常但仍 11 fps；
+③ 后 `full` 归零但 HUD 不变；④ 后 40 fps；⑤ 后 **58 fps**（HUD 绿色；`draws/s≈17600`，`gpu≈17–20 ms`），
+`AS_S3D_TRACE` 的 `full=139`、`make_pso=210`、`pso_miss=71` 全程不增长。
+**回归**：macOS 重建并实跑 `shader-m30`（全部自检 PASS）、`instancing-m40`（含实例化 PASS）、
+`endtime-m37`（ALL PASS）、`ocean-m34`（全部 PASS）；`npm run test:unit` 74/74（更新了 `stage3d/program-cache`
+的 TRACE 格式、`stage3d/instancing` 的 divisor 变体钉、`stage3d/webgl-stream-cache` 的 Metal 缓存钉）。
 
 ---
 
