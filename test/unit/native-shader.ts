@@ -726,6 +726,17 @@ export function checkNativeShaderCompute(): string[] {
   if (!d3d.includes('computeRootSig')) bad.push('stage3d_d3d.cc: the compute root signature is missing');
   if (!d3d.includes('uavDummy')) bad.push('stage3d_d3d.cc: unused UAV slots must be filled with a valid view (a NULL view removes the device)');
   if (!metal.includes('newComputePipelineStateWithFunction')) bad.push('stage3d_glue.mm: the Metal compute pipeline is missing');
+  // The compute cache keys hold the caller's `const char* cs_src`, so they must be
+  // `const void*` -- the same type the D3D12 arm uses. A plain `void*` is a C++ error
+  // in `e->key = cs_src` / `c->cprogKey = cs_src`, and the Metal arm only notices it
+  // when the translation unit is really compiled: stage 499 shipped both fields as
+  // `void*` and every macOS build that touched Stage3D failed until stage 507.
+  if (!/const void\* key;\s*\/\/ the translated compute text/.test(metal)) {
+    bad.push('stage3d_glue.mm: S3DComputeProg.key must be `const void*` (s3d_compute_use stores the caller\'s const char*)');
+  }
+  if (!/const void\* cprogKey;/.test(metal)) {
+    bad.push('stage3d_glue.mm: S3DContext.cprogKey must be `const void*` (s3d_compute_use stores the caller\'s const char*)');
+  }
   if (!/compute shaders are not available in WebGL2/.test(webgl)) bad.push('stage3d_webgl.cc: the WebGL2 compute refusal message is missing');
   if (!/int s3d_compute_available\(void\* ctx\) \{\s*[^}]*return 0;/.test(webgl)) bad.push('stage3d_webgl.cc: s3d_compute_available must answer 0');
   // The emitted compute-upload body calls asc_shader_compute_free on both return paths,

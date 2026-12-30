@@ -1040,11 +1040,14 @@ rules this round measured.
 | Arm | Status | Notes |
 |---|---|---|
 | D3D12 | **verified on hardware** | `cs_5_1` (the shim emits `register(u0, space0)`; fxc rejects `space` for 5.0 with X3721); dedicated compute root signature (CBV b0 + UAV table u0..u3 + SRV table t0..t3); 16-entry PSO LRU (key + content hash); a dispatch is recorded in its own batch, bound storage images transition `UNORDERED_ACCESS` <-> `PIXEL_SHADER_RESOURCE`, `$Globals` reuses the fragment CB ring; **every descriptor-table slot must carry a valid view** (unused UAV slots get a 1x1 `rgba32f` `uavDummy`, unused buffer slots the always-zero 256 B buffer -- a NULL view removes the device, R135); `c->nr` is shared with the graphics path, so `s3d_compute_use` restores it on every use and `s3d_compute_uniform` resolves the reflection from `computeLive` (R136) |
-| Metal | source-aligned, **not run** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`; non-depth texture usage gains `MTLTextureUsageShaderWrite`; a `computeCommandEncoder` in the same command buffer, 32 slots via `setBytes:/setBuffer:/setTexture:`, then `dispatchThreadgroups:threadsPerThreadgroup:` |
+| Metal | compiles, **runtime not run** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`; non-depth texture usage gains `MTLTextureUsageShaderWrite`; a `computeCommandEncoder` in the same command buffer, 32 slots via `setBytes:/setBuffer:/setTexture:`, then `dispatchThreadgroups:threadsPerThreadgroup:`; the cache-key fields `S3DComputeProg.key` / `S3DContext.cprogKey` are `const void*` (same type as the D3D12 arm, fixed in stage 507) |
 | WebGL2 | explicit refusal (**web build actually run**, see 6.25.5) | all six symbols present; `s3d_compute_available` is always 0; the rest return 0 and write `WebGL2 has no compute stage`; no transform-feedback fake; also needs an `asc_shader_compute_free` stub (stage 501) |
 
-**Not verified**: the Metal arm (no macOS toolchain on this host) is source-aligned only and is not claimed to pass.
-The earlier "no emsdk" note for the WebGL2 arm was wrong: the SDK is at
+**Not verified**: the Metal arm is verified only up to **compiling** (`clang++` compiles `vendor/stage3d_glue.mm` on macOS); its runtime is not claimed to pass. Stage 499's "no macOS toolchain on this host" did not hold: this is macOS
+and `clang++` always compiled that file -- precisely because it was not compiled then, `key` / `cprogKey` were typed `void*` while being assigned a
+`const char*`, a C++ error that survived until stage 506 and broke every macOS build that touched Stage3D (fixed in stage 507; two pins added to
+`native-shader/compute` in `test/unit/native-shader.ts`).
+The earlier "no emsdk" note for the WebGL2 arm was also wrong: the SDK is at
 `build-tools/skia-src/third_party/externals/emsdk` (3.1.44), and on 2026-12-28 all 31 web pages were built with it
 and verified in headless Chrome (6.25.5).
 

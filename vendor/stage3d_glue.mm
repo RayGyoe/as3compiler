@@ -325,7 +325,7 @@ typedef struct {
 #define S3D_MAX_CSLOTS 32     // [[texture(n)]] / [[buffer(n)]] index space of one kernel
 typedef struct {
   int used;
-  void* key;
+  const void* key;             // the translated compute text the caller owns
   unsigned long long hash;
   id<MTLComputePipelineState> pso;
   unsigned long stamp;
@@ -531,7 +531,7 @@ struct S3DContext {
   id<MTLCommandBuffer> batch;      // open command buffer (nil = nothing pending)
   // ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) ----
   id<MTLComputePipelineState> cpso;   // live compute pipeline (retained by a cprogs slot)
-  void* cprogKey;                     // the translated text the live program was built from
+  const void* cprogKey;               // the translated text the live program was built from
   unsigned long long cprogHash;
   unsigned char cuniform[S3D_MAX_CSLOTS][S3D_MAX_NATIVE_PAYLOAD];  // by [[buffer(n)]] index
   unsigned char cuniformSet[S3D_MAX_CSLOTS];

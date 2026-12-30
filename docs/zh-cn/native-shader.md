@@ -1037,11 +1037,13 @@ mip blit 那对 shader 每上下文只编一次且由上下文持有，调用处
 | 臂 | 状态 | 要点 |
 |---|---|---|
 | D3D12 | **真机验收通过** | `cs_5_1`（shim 的 `register(u0, space0)` 要求寄存器空间，5.0 报 X3721）；专属 compute 根签名（CBV b0 + UAV 表 u0..u3 + SRV 表 t0..t3）；PSO LRU 16 格（key + 内容哈希）；dispatch 记在自己的批里，绑定的 storage image 前后做 `UNORDERED_ACCESS` ↔ `PIXEL_SHADER_RESOURCE` 转换，`$Globals` 复用片元 CB 环；**描述符表的每个槽都必须有有效视图**（未用的 UAV 槽填 1×1 `rgba32f` `uavDummy`，未用的 buffer 槽填常零 256 B，NULL 视图会把设备移除，R135）；`c->nr` 是图形/compute 共用的反射指针 → 每次 `s3d_compute_use` 都恢复它，`s3d_compute_uniform` 由 `computeLive` 取反射（R136） |
-| Metal | 源码对齐，**未实跑** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`；非深度纹理 usage 加 `MTLTextureUsageShaderWrite`；同一 command buffer 里开 `computeCommandEncoder`，32 槽 `setBytes:/setBuffer:/setTexture:` 后 `dispatchThreadgroups:threadsPerThreadgroup:` |
+| Metal | 已编译通过，**运行期未实跑** | `newLibraryWithSource` + `compute_main` + `newComputePipelineStateWithFunction`；非深度纹理 usage 加 `MTLTextureUsageShaderWrite`；同一 command buffer 里开 `computeCommandEncoder`，32 槽 `setBytes:/setBuffer:/setTexture:` 后 `dispatchThreadgroups:threadsPerThreadgroup:`。缓存键字段 `S3DComputeProg.key` / `S3DContext.cprogKey` 是 `const void*`（与 D3D12 臂同型，阶段五百零七修） |
 | WebGL2 | 明确不支持（**web 构建已实跑**，见 §6.25.5） | 六个符号齐备；`s3d_compute_available` 恒 0；其余返回 0 并写 `WebGL2 has no compute stage`；不做 transform-feedback 假实现；另需 `asc_shader_compute_free` 桩（阶段五百零一） |
 
-**未验证**：Metal 臂（本机无 macOS 工具链）只做了源码对齐，不宣称通过。WebGL2 臂此前写的「本机无 emsdk」不成立：
-SDK 在 `build-tools/skia-src/third_party/externals/emsdk`（3.1.44），2026-12-28 用它做了 31 个 web 页面的全量构建 +
+**未验证**：Metal 臂只验证到**能编译**（macOS 上 `clang++` 编 `vendor/stage3d_glue.mm` 通过），运行期不宣称通过。阶段四百九十九写「本机无 macOS 工具链」不成立：
+本机是 macOS，`clang++` 一直在编这个文件 —— 正因当时没编过，`key` / `cprogKey` 写成 `void*`（赋值 `const char*`）的 C++ 错误漏到阶段五百零六，
+任何用到 Stage3D 的 macOS 构建都编不过（阶段五百零七已修，`test/unit/native-shader.ts` 的 `native-shader/compute` 补了两条钉子）。
+WebGL2 臂此前写的「本机无 emsdk」也不成立：SDK 在 `build-tools/skia-src/third_party/externals/emsdk`（3.1.44），2026-12-28 用它做了 31 个 web 页面的全量构建 +
 无头 Chrome 验收（§6.25.5）。
 
 #### 6.25.4 验收与钉子

@@ -26144,3 +26144,29 @@ unbind 与 memcpy 快径、varIdx、ucache + uTag）；`stage3d/` 全组通过�
 无 `device lost`；web 重编 17.35 MB / 78.3 s、`verify-web --only nyc-m36 --shots` PASS（28 行 /
 1258×702 / 6.0 s / 317 KB）。反射剪裁（`CityReflection._skipInReflection`）与应用侧记录见
 `asaot3d` 第三十二批 / `three-api-design.md` §53.23。文档：`docs/zh-cn|en/native-shader.md` §6.28。
+
+## 阶段五百零七：Metal 臂 compute 缓存键字段类型错 —— macOS 上凡是 Stage3D 的构建都编不过（v0.4.488 → v0.4.489）
+
+阶段四百九十九把 Metal 臂的 compute 通道「只做源码对齐、未实跑」（当时写的是「本机无 macOS 工具链」——这句不成立，
+本机就是 macOS，`clang++` 一直在编 `vendor/stage3d_glue.mm`；只是没编译过这个文件）。合并后 `air-starling-demo`
+（`--air-app --target native`，带 `ASC_RENDER_STAGE3D`）在 `[4/4] compile` 炸掉：
+
+```
+vendor/stage3d_glue.mm:3407:23: error: assigning to 'void *' from 'const char *' discards qualifiers
+vendor/stage3d_glue.mm:3417:16: error: assigning to 'void *' from 'const char *' discards qualifiers
+vendor/stage3d_glue.mm:3457:13: error: assigning to 'void *' from 'const char *' discards qualifiers
+vendor/stage3d_glue.mm:3462:17: error: assigning to 'void *' from 'const char *' discards qualifiers
+```
+
+根因：`S3DComputeProg.key` 与 `S3DContext.cprogKey` 声明成 `void*`，而 `s3d_compute_use(void* ctx, const char* cs_src, ...)`
+把入参 `cs_src` 直接赋给它们（`e->key = cs_src` / `c->cprogKey = cs_src`）。D3D12 臂的同名字段是 `const void*`，Metal 臂对齐时写漏了
+`const`。C 侧允许，C++（`clang++`）是硬错误 ⇒ 从阶段四百九十九起，**任何带 `ASC_RENDER_STAGE3D` 的 macOS 构建都编不过**。
+
+修法：两个字段改为 `const void*`（与 D3D12 臂同型）。钉子：`test/unit/native-shader.ts` 的 `native-shader/compute` 补 2 条
+（两个字段必须是 `const void*`，注释写明「`s3d_compute_use` 存的是调用者的 `const char*`」，防止再退回 `void*`）。
+
+**验收**：`clang++ -c` 单独编 `vendor/stage3d_glue.mm`（与 demo 相同的 flags）0 错；`examples/air-starling-demo`
+`--air-app ./Demo-app.xml --main-class Demo --target native` 链接成功；实跑 7 s：`[Starling] Context ready. Display Driver: Metal (Stage3D)`、
+资源逐条加载、进程存活无崩溃；`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**。
+文档：`docs/{zh-cn,en}/native-shader.md` §6.25.3（Metal 行改为「已编译通过、运行期未实跑」，并订正「本机无 macOS 工具链」的说法）。
+**未验证**：Metal 臂 compute 的**运行期**仍未实跑（`s3d_compute_use` 的 MSL 编译与 dispatch 不宣称通过）。
