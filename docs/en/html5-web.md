@@ -148,7 +148,7 @@ glue files:
 | Font backend | `SkFontMgr_New_CoreText()` (enumerates macOS system fonts) | `SkFontMgr_New_Custom_Data()` + runtime injection (§4) |
 | Window / presentation | SDL2 `SDL_PollEvent` blocking loop | `vendor/web_glue.cc`: cpu mode `putImageData` blit; direct/gpu mode `GrDirectContext::flush` |
 | Frame driving | SDL event loop (when self-driving, `SDL_Delay` until the deadline) | `emscripten_set_main_loop` + **rAF whole-tick pacing** (§3.2) |
-| Input | SDL events | `emscripten_set_mousedown_callback`/`mouseup`/`mousemove`/`mouseleave`/`wheel` (the keyboard transport and `on_close` are **still unwired**; `on_resize` follows the canvas contract in §3.7, see §6 item 13) |
+| Input | SDL events | `emscripten_set_mousedown_callback`/`mouseup`/`mousemove`/`mouseleave`/`wheel` plus `keydown`/`keyup`/`blur` (keyboard is wired, see §3.8; IME `composition*` and `on_close` are **still unwired**; `on_resize` follows the canvas contract in §3.7, see §6 item 13) |
 | Stage3D | `vendor/stage3d_glue.mm` (Metal + MSL shaders) | `vendor/stage3d_webgl.cc` (WebGL2 + GLSL ES shaders, §3.3) |
 | Network (`flash.net`) | libcurl (opt-in `ASC_HAVE_CURL`) | browser `fetch` (opt-in `ASC_HAVE_FETCH`, see §3.4); honest `ioError` with no backend |
 
@@ -452,6 +452,43 @@ Pinned by `unit: platform/WebResizeSeam` (10 checks). The point of those checks 
 invisible**: the example suite and `--target` acceptance both go through the native window backend, and a
 wasm page is only ever loaded at one size.
 
+### 3.8 Keyboard input (stage 512)
+
+The web keyboard transport calls the same `on_key` function pointer as native (the generated
+`ASC_window_on_key` -> `Stage_dispatchKey` / `Stage_dispatchText`), touching only `vendor/web_glue.cc` —
+the generated C is unchanged.
+
+- **Target and focus**: `keydown`/`keyup`/`blur` are registered on `EMSCRIPTEN_EVENT_TARGET_WINDOW` (keys
+  arrive whenever the page or gallery iframe has focus, even before clicking the canvas); the canvas gets
+  `tabindex="0"` and is focused on `mousedown`. When an HTML `<input>`/`<textarea>`/`contenteditable` other
+  than the game owns focus, events are left to the browser untouched.
+- **keyCode and charCode**: DOM `keyCode` already uses the Windows virtual-key codes of `flash.ui.Keyboard`
+  (`LEFTBRACKET=219`, `SEMICOLON=186`, letters 65..90, digits 48..57, F1..F15 112..126); only Meta (91/93/224)
+  maps to AIR's `COMMAND=15` (and `Fn` to 14). `charCode` comes from `e.key` when `key` is a single Unicode
+  code point — the real layout/Shift/AltGr/dead-key character — otherwise 0 except editing keys (Enter 13, Tab 9,
+  Backspace 8, Esc 27, Delete 127). Modifier mask uses `ASC_WEB_MOD_*` (plus CapsLock 16); on non-Mac Ctrl also
+  sets the CMD bit for the TextField Ctrl+C/V/A accelerator branch, on Mac Meta sets it. Mac Option+letter
+  reports keyCode 0 (adl).
+- **Order and textInput**: `"keyDown"` is delivered first, then `"textInput"` (staged in `g_web_text`, drained
+  synchronously by `sk_window_text_take` into `Stage_dispatchText`) — matching AIR's measured
+  `keyDown -> textInput -> change` order. `preventDefault()` on `keyDown` suppresses the text via
+  `as_key_text_suppressed`. Synthesis is limited to `cp >= 32` without Ctrl/Meta accelerators, so Tab/Enter
+  (already handled by `Stage_dispatchKey`) never double-insert. Ordinary auto-repeat is kept, modifier
+  auto-repeat (including left/right cross-repeat) is collapsed.
+- **IME and browser defaults**: `keyCode==229` (`VK_PROCESSKEY`) is passed through untouched. Tab (AS3 owns the
+  focus ring), arrows, PageUp/PageDown/Home/End, Space and Backspace return `EM_TRUE` — note emsdk 3.1.44's
+  `library_html5.js` polarity is `if (callback(...)) e.preventDefault()`, i.e. **non-zero prevents default**.
+  Ctrl/Cmd browser shortcuts (Ctrl+R, F5, F12, Ctrl+Tab) return `EM_FALSE`.
+- **No stuck keys**: on `window` `blur`, a synthesized `keyUp` is emitted for every held key (using the keyCode
+  originally sent down), so Alt-Tabbing away cannot latch a movement key in AS3 key-state tables.
+- **Still unwired (honestly reported)**: IME marked-text composition (`compositionstart/update/end` ->
+  `textEditing` and candidate-window rect `sk_window_set_text_input_rect`) remains unimplemented and stays
+  registered in `TODO.md`'s composition row. `keyPress` is not dispatched on native either.
+
+Verification: pins in `unit: text-input/WebKeyboard`, plus `examples/web/keyboard-web.as` (manifest
+`keyboard-web.build.json`) driven by real CDP `Input.dispatchKeyEvent` events in headless Chrome (all of the
+behaviors above confirmed via `trace`/`__ascStdout`, with `__ascErrors=[]`).
+
 ## 4. Fonts: Network Loading + Runtime Injection
 
 The wasm sandbox has no system fonts to enumerate, so the `CoreText` backend is unavailable. The web font
@@ -667,8 +704,8 @@ must be written before `showWindow`, with `showWindow` as the last statement. Th
     AIR **does not touch** `mouseX`/`mouseY` on a leave, so the coordinates are ignored and the
     window's roll-over state rolls back to up/out (the same contract as native's
     `SDL_WINDOWEVENT_LEAVE`; stage 207 fixed only native, this round adds the web
-    half). The keyboard transport and `on_close` are **still unwired** (`(void)`-ignored in the glue; the
-    keyboard path is additionally recorded in `TODO.md`, rather than silently dropping keys); `on_resize` is
+    half). The keyboard transport is wired (stage 512, see §3.8); IME `composition*` composition and `on_close` are
+    **still unwired** (the composition channel stays in the `TODO.md` ledger, never silently degraded); `on_resize` is
     wired but **only takes effect when the page opts in** (canvas carries `data-asc-fill`, see §3.7);
     `NativeWindow` creation still **fails by design** (a browser cannot open a second OS window; it throws
     naming the limitation).

@@ -12,12 +12,14 @@
 //     the blocking SDL_PollEvent loop;
 //   - pixel present: Skia raster pixels -> canvas ImageData via EM_ASM, instead
 //     of an SDL streaming texture;
-//   - input: Emscripten HTML5 pointer/wheel callbacks instead of SDL events.
+//   - input: Emscripten HTML5 pointer/wheel/keyboard callbacks instead of SDL events
+//     (keyboard on WINDOW: keyDown/keyUp + committed textInput + blur release).
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 
 extern "C" {
 
@@ -614,6 +616,175 @@ static EM_BOOL on_window_resize_evt(int eventType, const EmscriptenUiEvent* e, v
   return EM_TRUE;
 }
 
+// ---- keyboard transport (阶段五百一十二) ----
+// DOM KeyboardEvent -> the SAME g_on_key channel the SDL arm uses, so the generated
+// C (ASC_window_on_key -> Stage_dispatchKey / Stage_dispatchText) stays unchanged.
+//
+// WHY DOM keyCode IS ALREADY THE RIGHT BASE FOR AIR'S keyCode: flash.ui.Keyboard's
+// own constants (Keyboard.SEMICOLON 186, LEFTBRACKET 219, BACKQUOTE 192, letters
+// 65..90, digits 48..57, F1..F15 112..126, arrows 37..40) ARE the Windows virtual-key
+// codes that DOM KeyboardEvent.keyCode reports — unlike SDL's ASCII punctuation
+// keycodes. Only Meta (DOM 91/93/224) needs mapping to AIR's COMMAND (15).
+//
+// charCode comes from e.key (the layout-accurate, shift/AltGr/dead-key-composed
+// character string) when key is a single Unicode code point; named keys
+// ("Shift", "ArrowLeft", "Dead", "Process") are multi-codepoint strings and get 0
+// except the editing keys where AIR mirrors keyCode (Enter 13, Tab 9, Backspace 8,
+// Esc 27, Delete 127) — the same table as window_glue.cc's sk_key_map().
+//
+// textInput is delivered immediately AFTER keyDown on the same thread and drained
+// synchronously by ASC_window_on_key through sk_window_text_take(), matching AIR's
+// measured order keyDown -> textInput -> change AND Stage_dispatchKey's
+// as_key_text_suppressed (a preventDefault()'d keyDown swallows its text).
+// Ctrl/Cmd shortcuts and Tab/Enter/IME (keyCode 229) never synthesize textInput.
+#define ASC_WEB_MOD_CAPS 16
+
+static void (*g_on_key)(int, const char*, int, int, int) = nullptr;
+static char g_web_text[256];
+static int g_web_text_len = 0;
+static int g_web_key_down[256];   // physical AIR keyCode held (for blur release)
+static int g_web_key_sent[256];   // keyCode actually passed to on_key for that key
+static bool g_web_caps_lock = false;
+static int g_web_is_mac = -1;
+
+static bool web_is_mac(void) {
+  if (g_web_is_mac < 0) {
+    g_web_is_mac = EM_ASM_INT({
+      var p = String(navigator.platform || "") + " " + String(navigator.userAgent || "");
+      return p.indexOf('Mac') >= 0 ? 1 : 0;
+    });
+  }
+  return g_web_is_mac != 0;
+}
+
+// First UTF-8 scalar of s; *consumed = byte length (0 on empty/invalid sequence).
+static uint32_t web_utf8_first(const char* s, int* consumed) {
+  *consumed = 0;
+  if (s == nullptr || s[0] == 0) return 0;
+  const unsigned char* p = (const unsigned char*)s;
+  if (p[0] < 0x80) { *consumed = 1; return p[0]; }
+  int n = (p[0] & 0xE0) == 0xC0 ? 2 : (p[0] & 0xF0) == 0xE0 ? 3 : (p[0] & 0xF8) == 0xF0 ? 4 : 0;
+  if (n == 0) return 0;
+  uint32_t cp = p[0] & (0xFF >> (n + 1));
+  for (int i = 1; i < n; i++) {
+    if ((p[i] & 0xC0) != 0x80) return 0;
+    cp = (cp << 6) | (uint32_t)(p[i] & 0x3F);
+  }
+  if ((n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000)) return 0;
+  *consumed = n;
+  return cp;
+}
+
+static int web_key_air_code(const EmscriptenKeyboardEvent* e) {
+  unsigned long dom = e->keyCode;
+  if (dom == 91 || dom == 224 || strcmp(e->code, "MetaLeft") == 0 || strcmp(e->code, "MetaRight") == 0) return 15;
+  if (dom == 93 && strcmp(e->code, "ContextMenu") != 0) return 15;
+  if (strcmp(e->code, "Fn") == 0) return 14;
+  return (int)(dom & 0x7fffffffUL);
+}
+
+static int web_key_mod_mask(const EmscriptenKeyboardEvent* e) {
+  int m = 0;
+  if (e->ctrlKey) m |= ASC_WEB_MOD_CTRL;
+  if (e->altKey) m |= ASC_WEB_MOD_ALT;
+  if (e->shiftKey) m |= ASC_WEB_MOD_SHIFT;
+  if (e->metaKey || (!web_is_mac() && e->ctrlKey)) m |= ASC_WEB_MOD_CMD;
+  if (g_web_caps_lock) m |= ASC_WEB_MOD_CAPS;
+  return m;
+}
+
+// EM_BOOL polarity in emsdk 3.1.44 (library_html5.js registerKeyEventCallback):
+// "if (callback(...)) e.preventDefault()" — non-zero (EM_TRUE) PREVENTS default.
+static EM_BOOL on_key_evt(int eventType, const EmscriptenKeyboardEvent* e, void* ud) {
+  (void)ud;
+  if (g_on_key == nullptr) return EM_FALSE;
+  const bool down = (eventType == EMSCRIPTEN_EVENT_KEYDOWN);
+  if (!down && eventType != EMSCRIPTEN_EVENT_KEYUP) return EM_FALSE;
+  // An HTML <input>/<textarea> outside the game (e.g. a page's own search box) owns
+  // its keys; let the browser handle them and never swallow their default.
+  const int htmlInputFocused = EM_ASM_INT({
+    var a = document.activeElement;
+    if (!a) return 0;
+    var t = a.tagName;
+    return (t === 'INPUT' || t === 'TEXTAREA' || a.isContentEditable) ? 1 : 0;
+  });
+  if (htmlInputFocused) return EM_FALSE;
+
+  const int kc = web_key_air_code(e);
+  // 229 = VK_PROCESSKEY (IME composition key): never fire game hotkeys or suppress
+  // candidate selection.
+  if (kc == 229) return EM_FALSE;
+
+  // charCode: single-codepoint e.key is the composed layout character.
+  int consumed = 0;
+  const uint32_t cp = web_utf8_first(e->key, &consumed);
+  const bool singleChar = consumed > 0 && e->key[consumed] == '\0' && (cp >= 32 || cp == 13 || cp == 9);
+  int cc = 0;
+  if (singleChar && cp <= 0xFFFF) cc = (int)cp;
+  else if (kc == 46) cc = 127;   // Delete: charCode 127 (adl)
+  else if (kc == 13 || kc == 9 || kc == 8 || kc == 27) cc = kc;
+
+  const int mod = web_key_mod_mask(e);
+  int dispKc = kc;
+  if (web_is_mac() && e->altKey && !e->ctrlKey && cc != 0 && kc >= 65 && kc <= 90) dispKc = 0;  // Option+letter (adl)
+
+  const bool isModKey = (kc == 16 || kc == 17 || kc == 18 || kc == 15 || kc == 14);
+  // Never preventDefault browser shortcuts (Ctrl+R/F5/F12, Cmd+...), or Ctrl+Tab.
+  const bool browserShortcut = (e->ctrlKey && !e->altKey) || e->metaKey;
+  bool prevent = false;
+  if (!browserShortcut) {
+    if (kc == 9 || kc == 32 || (kc >= 33 && kc <= 40) || kc == 8) prevent = true;
+  }
+  if (kc == 9) prevent = true;   // Tab: Stage_dispatchKey owns the AS3 focus ring
+
+  if (down) {
+    // Collapse modifier auto-repeat (including L/R side overlap), like AIR.
+    if (isModKey && kc > 0 && kc < 256 && g_web_key_down[kc]) return prevent ? EM_TRUE : EM_FALSE;
+    if (kc == 20 && !e->repeat) g_web_caps_lock = !g_web_caps_lock;
+    if (kc > 0 && kc < 256) { g_web_key_down[kc] = 1; g_web_key_sent[kc] = dispKc; }
+  }
+
+  g_on_key(0, down ? "keyDown" : "keyUp", dispKc, cc, mod);
+
+  if (down) {
+    // Printable commit, excluding Enter/Tab (Stage_dispatchKey handles them and
+    // native SDL produces no SDL_TEXTINPUT for them), Ctrl/Cmd accelerators, and
+    // Option+letter composition on Mac (native leaves its keyCode 0 text to IME).
+    const bool accel = (e->ctrlKey && !e->altKey) || e->metaKey;
+    // (Mac Option+letter keyDown reports keyCode 0 per adl, but e.key is ALREADY
+    // the composed character — e.g. "å" — so its textInput commit IS delivered.)
+    if (singleChar && cp >= 32 && cp != 0x7F && !accel) {
+      int n = consumed < (int)sizeof(g_web_text) - 1 ? consumed : (int)sizeof(g_web_text) - 1;
+      memcpy(g_web_text, e->key, (size_t)n);
+      g_web_text[n] = '\0';
+      g_web_text_len = n;
+      g_on_key(0, "textInput", 0, 0, 0);
+      g_web_text_len = 0;   // already drained synchronously by sk_window_text_take
+      g_web_text[0] = '\0';
+    }
+  } else if (kc > 0 && kc < 256) {
+    g_web_key_down[kc] = 0;
+  }
+  return prevent ? EM_TRUE : EM_FALSE;
+}
+
+// Alt-tabbing / switching browser tabs away while a key is held never delivers
+// that key's keyUp. Synthesize keyUps for every held key so the AS3 key-state
+// table (e.g. asaot3d's Keyboard, Key.isDown loops) never latches a stuck key.
+static EM_BOOL on_win_blur(int eventType, const EmscriptenFocusEvent* e, void* ud) {
+  (void)eventType; (void)e; (void)ud;
+  g_web_text_len = 0;
+  g_web_text[0] = '\0';
+  if (g_on_key != nullptr) {
+    for (int i = 1; i < 256; i++) {
+      if (!g_web_key_down[i]) continue;
+      g_web_key_down[i] = 0;
+      g_on_key(0, "keyUp", g_web_key_sent[i], 0, 0);
+    }
+  }
+  return EM_FALSE;
+}
+
 // Present the Skia raster surface in the canvas and run the rAF frame loop until
 // the page is closed. Mirrors sk_window_show's signature in window_glue.cc so the
 // generated C calls it identically. `w`/`h` are logical size (AIR <width>/<height>),
@@ -627,17 +798,12 @@ int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* titl
                    void* (*on_resize)(int, int, int, int, int, double),
                    void (*on_close)(int)) {
   (void)on_close;   // a page has no window to close; the tab is the window
-  // The keyboard transport is NOT wired on web yet: a page delivers keys through
-  // DOM events on the canvas, whose keyCode/charCode are the browser's, not AIR's,
-  // so they need their own translation table (and a focus model that follows the
-  // DOM). Left unwired on purpose and recorded in TODO.md rather than faked —
-  // silently dropping keys would be a silent capability gap.
-  (void)on_key;
   g_surface = surface;
   g_pw = pw;
   g_ph = ph;
   g_on_mouse = on_mouse;
   g_on_wheel = on_wheel;
+  g_on_key = on_key;
   g_on_redraw = on_redraw;
   g_on_frame = on_frame;
   g_on_frame_delay = on_frame_delay;
@@ -686,6 +852,23 @@ int sk_window_show(void* surface, int w, int h, int pw, int ph, const char* titl
   emscripten_set_mousemove_callback("#canvas", nullptr, EM_FALSE, on_mouse_evt);
   emscripten_set_mouseleave_callback("#canvas", nullptr, EM_FALSE, on_mouse_evt);
   emscripten_set_wheel_callback("#canvas", nullptr, EM_FALSE, on_wheel_evt);
+  // Keyboard on WINDOW (not just #canvas): keys reach the stage whenever the page
+  // (or gallery iframe) has focus, without requiring the user to click the canvas
+  // first. Canvas still gets tabindex=0 + focus on mousedown so the focus model
+  // follows DOM focus. window blur releases any held keys (see on_win_blur).
+  emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, EM_FALSE, on_key_evt);
+  emscripten_set_keyup_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, EM_FALSE, on_key_evt);
+  emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, EM_FALSE, on_win_blur);
+  EM_ASM({
+    var el = Module.canvas;
+    if (el && !el.__skKeySetup) {
+      el.__skKeySetup = true;
+      if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '0');
+      el.addEventListener('mousedown', function() {
+        try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+      });
+    }
+  });
   // Suppress the BROWSER's own context menu on the canvas: a right click belongs to
   // the AS3 side (阶段二百八十九). There is no emscripten_set_contextmenu_callback in
   // emsdk 3.1.44 (checked: system/include/emscripten/html5.h has no "contextmenu"),
@@ -861,12 +1044,24 @@ void sk_window_request_exit(void) {
   emscripten_cancel_main_loop();
 }
 // Composed-text seam (native window_glue.cc drains SDL_TEXTINPUT/SDL_TEXTEDITING
-// through these). On web the whole keyboard transport is unwired — see the note in
-// sk_window_show above — so there is no composed-text queue to drain and no OS
-// candidate window to position. The generated C still calls these every frame
-// under ASC_USE_WINDOW, so web must define them or the link fails; returning
-// "nothing pending" is the honest answer, not a silent capability drop.
-int sk_window_text_take(int id, char* buf, int cap) { (void)id; (void)buf; (void)cap; return 0; }
+// through these). on_key_evt fills g_web_text and immediately raises the reserved
+// "textInput" callback, which synchronously drains it here into Stage_dispatchText
+// — the same one-event-one-commit contract as native's c->text. IME marked-text
+// composition (textEditing) is still unimplemented on web: sk_window_text_edit_take
+// keeps answering "nothing pending" and sk_window_set_text_input_rect stays a no-op
+// (tracked in TODO.md's composition row) — no fake composition events.
+int sk_window_text_take(int id, char* buf, int cap) {
+  (void)id;
+  if (buf == NULL || cap <= 0) return 0;
+  buf[0] = '\0';
+  int n = g_web_text_len;
+  if (n > cap - 1) n = cap - 1;
+  if (n > 0) memcpy(buf, g_web_text, (size_t)n);
+  buf[n] = '\0';
+  g_web_text_len = 0;
+  g_web_text[0] = '\0';
+  return n;
+}
 int sk_window_text_edit_take(int id, char* buf, int cap, int* start, int* length) {
   (void)id; (void)buf; (void)cap; (void)start; (void)length; return 0;
 }

@@ -141,7 +141,7 @@ present 只是 `GrDirectContext::flush()`，不再有 CPU↔JS 逐像素拷贝�
 | 字体后端 | `SkFontMgr_New_CoreText()`（枚举 macOS 系统字体） | `SkFontMgr_New_Custom_Data()` + 运行时注入（§4） |
 | 窗口 / 上屏 | SDL2 `SDL_PollEvent` 阻塞循环 | `vendor/web_glue.cc`：cpu 模式 `putImageData` blit；direct/gpu 模式 `GrDirectContext::flush` |
 | 帧驱动 | SDL 事件循环（自走时，`SDL_Delay` 到截止期） | `emscripten_set_main_loop` + **rAF 整 tick 节拍**（§3.2） |
-| 输入 | SDL 事件 | `emscripten_set_mousedown_callback`/`mouseup`/`mousemove`/`mouseleave`/`wheel`（键盘传输与 `on_close` **仍未接线**；`on_resize` 走 §3.7 的 canvas 跟随契约，见 §6 第 13 条） |
+| 输入 | SDL 事件 | `emscripten_set_mousedown_callback`/`mouseup`/`mousemove`/`mouseleave`/`wheel` + `keydown`/`keyup`/`blur`（键盘已接线，见 §3.8；IME `composition*` 与 `on_close` **仍未接线**；`on_resize` 走 §3.7 的 canvas 跟随契约，见 §6 第 13 条） |
 | Stage3D | `vendor/stage3d_glue.mm`（Metal + MSL 着色器） | `vendor/stage3d_webgl.cc`（WebGL2 + GLSL ES 着色器，§3.3） |
 | 网络（`flash.net`） | libcurl（opt-in `ASC_HAVE_CURL`） | 浏览器 `fetch`（opt-in `ASC_HAVE_FETCH`，见 §3.4）；无后端时诚实 `ioError` |
 
@@ -406,6 +406,44 @@ backing scale 折），与 native 的 Retina 处理是同一口径的两个入�
 验证：`unit: platform/WebResizeSeam`（10 钉）。这组钉子存在的理由就是**回归不可见**——示例回归与
 `--target` 验收都走原生窗口后端，wasm 页面只会被以单一尺寸加载一次。
 
+### 3.8 键盘输入（阶段五百一十二）
+
+web 的键盘通道走与 native 完全相同的 `on_key` 函数指针（生成的 `ASC_window_on_key` → `Stage_dispatchKey` /
+`Stage_dispatchText`），只改 `vendor/web_glue.cc`，生成的 C 零改动。
+
+- **注册目标与焦点**：`keydown`/`keyup`/`blur` 注册在 `EMSCRIPTEN_EVENT_TARGET_WINDOW`（页面或 gallery
+  iframe 一获得焦点即收得到键，不必先点 canvas）；canvas 补 `tabindex="0"` 并在 `mousedown` 时
+  `focus({preventScroll:true})`。若焦点落在 canvas 之外的 HTML `<input>`/`<textarea>`/`contenteditable`
+  上，回调直接放行（不派发也不吞默认行为），网页自带的搜索框仍能打字。
+- **keyCode 与 charCode**：DOM `keyCode` 本身就是 `flash.ui.Keyboard` 常量所用的 Windows 虚拟键码
+  （`LEFTBRACKET=219`、`SEMICOLON=186`、字母 65..90、数字 48..57、F1..F15 112..126），只有 Meta（91/93/224）
+  映射到 AIR 的 `COMMAND=15`（`Fn` 映射 14）。`charCode` 取自 `e.key`：`e.key` 是**单个 Unicode 码点**
+  时就是当前键盘布局、Shift/CapsLock/AltGr 及 dead-key 组合后的真实字符（比 native SDL 的 US 基键近似更准），
+  多字符命名键（`"Shift"`/`"ArrowLeft"`/`"Dead"`）给 0，编辑键按 AIR 口径（Enter 13 / Tab 9 / Backspace 8 /
+  Esc 27 / Delete 127）。修饰键掩码沿用 `ASC_WEB_MOD_*`（Ctrl 1 / Alt 2 / Shift 4 / Cmd 8 / CapsLock 16）；
+  非 Mac 下 Ctrl 同时带 CMD 位以触发 TextField 的 Ctrl+C/V/A 加速键分支，Mac 下 Meta 带 CMD 位。Mac 的
+  Option+字母 `keyCode` 报 0（对齐 adl）。
+- **事件顺序与 textInput**：按下时先发 `"keyDown"` 再发 `"textInput"`（存入 `g_web_text` 并立即回调，
+  由 `sk_window_text_take` 同步排空 → `Stage_dispatchText`），顺序与 AIR 实测 `keyDown → textInput → change`
+  一致；`keyDown` 上的 `preventDefault()` 通过运行时 `as_key_text_suppressed` 自动吞掉同次 `textInput`。
+  合成条件限定 `cp >= 32` 且非纯 Ctrl/Cmd 加速键，因此 Tab/Enter 不重复插入（`Stage_dispatchKey` 已处理）。
+  `e->repeat` 的普通键自动重复不过滤（与 adl 一致），修饰键重复（含左右修饰键交叉）折叠。
+- **IME 与浏览器默认行为**：`keyCode==229`（`VK_PROCESSKEY`）直接放行，不把输入法候选翻页的数字/空格当成
+  游戏快捷键。对 Tab（焦点环归 AS3）、方向键、PageUp/PageDown/Home/End、Space、Backspace 返回 `EM_TRUE`
+  （注意 emsdk 3.1.44 `library_html5.js` 的极性是 `if (callback(...)) e.preventDefault()`，**非零才阻止默认**）；
+  对 Ctrl/Cmd 加速键（Ctrl+R/F5/F12 等）返回 `EM_FALSE` 不拦浏览器默认行为。
+- **防卡键**：`window` `blur` 时对所有记录为按住的物理键补发 `keyUp`（`g_web_key_sent` 保证补发的 keyCode
+  与当初 `keyDown` 一致），避免 Alt-Tab 切走后 AS3 键状态表永远卡在某键按住。
+- **仍未接线的部分（如实登记，不静默降级）**：IME marked-text 合成（`compositionstart/update/end` →
+  `textEditing`、候选窗定位矩形 `sk_window_set_text_input_rect`）仍未接，保留在 `TODO.md` 合成事件遗留行；
+  `keyPress` 事件在 native 同样不派发，两端一致。
+
+验证：结构钉 `unit: text-input/WebKeyboard`；示例 `examples/web/keyboard-web.as`（配套
+`keyboard-web.build.json`）在真 Chrome（headless，CDP `Input.dispatchKeyEvent` 真事件）实测：`v` 得
+`kc=86 cc=118` 且 `change [v]`、Shift+`V` 得 `cc=86 shift=1`、`B` 被 `preventDefault` 后无 text/change、
+`[` 得 `kc=219 cc=91`、Tab 的 `defaultPrevented=true` 且 `document.activeElement` 仍是 canvas、按住 `w`
+触发 `window.blur` 后收到补发 `up kc=87`、`229` 事件零派发、Ctrl+R 不被 `preventDefault`、`__ascErrors=[]`。
+
 ## 4. 字体：网络加载 + 运行时注入
 
 wasm 沙箱没有系统字体可枚举，`CoreText` 后端不可用。web 字体链路：
@@ -590,8 +628,8 @@ try { Module._main(); } catch (e) { if (e !== 'unwind') throw e; }
     （悬停、拖拽、文字选择拖动都靠它）；`mouseleave` 送 `0,0` —— AIR 在指针离开时**不碰**
     `mouseX`/`mouseY`，故坐标被忽略、窗口的 roll-over 状态回滚到 up/out（与 native 的
     `SDL_WINDOWEVENT_LEAVE` 同一口径；阶段二百零七只修了 native，本轮把 web 那一半补齐）。
-    键盘传输与 `on_close` **仍未接线**（在胶水里 `(void)` 显式忽略；键盘一路另登记在
-    `TODO.md`，不静默丢键）；`on_resize` 已接线，但**只在页面 opt in 时生效**（canvas 带 `data-asc-fill`，
+    键盘传输已接线（阶段五百一十二，见 §3.8）；IME `composition*` 合成与 `on_close` **仍未接线**
+    （合成通道保留在 `TODO.md` 遗留表，不静默降级）；`on_resize` 已接线，但**只在页面 opt in 时生效**（canvas 带 `data-asc-fill`，
     见 §3.7）；`NativeWindow` 创建仍**按设计失败**（浏览器开不了第二个 OS 窗口，抛错报明）。
     `NativeApplication.exit()` 现在真的停帧：`sk_window_request_exit` 调
     `emscripten_cancel_main_loop()`（此前是静默空操作），只停 `sk_window_show` 起的 rAF 循环，

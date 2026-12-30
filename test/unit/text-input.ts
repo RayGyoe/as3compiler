@@ -933,3 +933,60 @@ function checkModifierKeyChannel(): string[] {
 }
 
 registerGroup('unit: text-input/ModifierKey', checkModifierKeyChannel);
+
+// ---- 阶段五百一十二：web 键盘通道（DOM KeyboardEvent -> AIR on_key 通道） ----
+function checkWebKeyboard(): string[] {
+  let ok = 0;
+  const bad: string[] = [];
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [webkbd] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [webkbd] ${label}`); }
+  };
+  const src = readFileSync(join(root, 'vendor', 'web_glue.cc'), 'utf8').replace(/\r\n/g, '\n');
+  const showStart = src.indexOf('int sk_window_show(');
+  const showEnd = src.indexOf('// ---------- dynamic window API');
+  const showBody = src.slice(showStart, showEnd);
+  check('sk_window_show stores on_key in g_on_key and no longer (void)-discards it',
+    showStart > 0 && showBody.includes('g_on_key = on_key;') && !showBody.includes('(void)on_key;'));
+  check('keydown, keyup and blur callbacks are registered on WINDOW (not only #canvas)',
+    src.includes('emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, EM_FALSE, on_key_evt);')
+    && src.includes('emscripten_set_keyup_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, EM_FALSE, on_key_evt);')
+    && src.includes('emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, EM_FALSE, on_win_blur);'));
+  check('canvas gets tabindex=0 and is focused on mousedown',
+    src.includes("el.setAttribute('tabindex', '0')") && src.includes("el.addEventListener('mousedown'"));
+
+  const fnStart = src.indexOf('static EM_BOOL on_key_evt(');
+  const fnEnd = src.indexOf('static EM_BOOL on_win_blur(');
+  const body = src.slice(fnStart, fnEnd);
+  const kdIdx = body.indexOf('g_on_key(0, down ? "keyDown" : "keyUp", dispKc, cc, mod);');
+  const tiIdx = body.indexOf('g_on_key(0, "textInput", 0, 0, 0);');
+  check('keyDown/keyUp are dispatched on the shared g_on_key channel, textInput after keyDown',
+    kdIdx > 0 && tiIdx > kdIdx);
+  check('DOM Meta maps to AIR COMMAND (15) and Fn to FUNCTION (14)',
+    body.length > 0 && src.includes('return 15;') && src.includes('static int web_key_air_code('));
+  check('VK_PROCESSKEY (229) is ignored before any dispatch so IME candidate keys never trigger hotkeys',
+    body.indexOf('if (kc == 229) return EM_FALSE;') > 0
+    && body.indexOf('if (kc == 229) return EM_FALSE;') < kdIdx);
+  check('textInput is only synthesized for printable single-codepoint key strings (cp >= 32, not Ctrl/Meta)',
+    body.includes('if (singleChar && cp >= 32 && cp != 0x7F && !accel) {'));
+  check('Delete charCode is 127 and editing keys mirror keyCode',
+    body.includes('else if (kc == 46) cc = 127;') && body.includes('else if (kc == 13 || kc == 9 || kc == 8 || kc == 27) cc = kc;'));
+  check('modifier auto-repeat is collapsed while plain key repeat is preserved',
+    body.includes('if (isModKey && kc > 0 && kc < 256 && g_web_key_down[kc]) return prevent ? EM_TRUE : EM_FALSE;'));
+  check('window blur releases every held key as keyUp (no latched movement keys after Alt-Tab)',
+    src.includes('g_on_key(0, "keyUp", g_web_key_sent[i], 0, 0);'));
+  check('sk_window_text_take drains the committed UTF-8 buffer and clears it',
+    /int sk_window_text_take\(int id, char\* buf, int cap\) \{[\s\S]*?memcpy\(buf, g_web_text, \(size_t\)n\);[\s\S]*?g_web_text_len = 0;[\s\S]*?return n;/.test(src));
+  check('keyboard callback return uses emsdk polarity (EM_TRUE = preventDefault) and never blocks Ctrl/Cmd shortcuts',
+    body.includes('(e->ctrlKey && !e->altKey) || e->metaKey') && body.includes('return prevent ? EM_TRUE : EM_FALSE;'));
+  check('an HTML <input>/<textarea>/contenteditable outside the game keeps its own keys',
+    body.includes('if (htmlInputFocused) return EM_FALSE;'));
+
+  const ex = readFileSync(join(root, 'examples', 'web', 'keyboard-web.as'), 'utf8');
+  const man = JSON.parse(readFileSync(join(root, 'examples', 'web', 'keyboard-web.build.json'), 'utf8'));
+  check('committed examples/web/keyboard-web example + web manifest exist and preventDefault-test B',
+    ex.includes('KeyboardEvent.KEY_DOWN') && ex.includes('e.preventDefault()') && man.target === 'wasm' && man.package === 'web');
+  return bad;
+}
+
+registerGroup('unit: text-input/WebKeyboard', checkWebKeyboard);
