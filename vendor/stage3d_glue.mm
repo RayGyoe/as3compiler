@@ -1421,8 +1421,15 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
   if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
       startVertex < 0 || numVertices <= 0)
     return 0;
+  // bytes4 is ONE 32-bit word (four normalized bytes) in the interleaved buffer,
+  // but it feeds FOUR float components: `stride` and `offset` count 32-bit words,
+  // so the bounds test has to use the word count. Counting components (4) here
+  // rejected Starling's color stream at the tail of the vertex layout
+  // (position 2 + texCoords 2 + color 1: stride 5, offset 4 -> 4+4 > 5), the
+  // bind silently returned 0 and the tinted program lost its a2 attribute.
+  const int wordsNeeded = bytes4 ? 1 : components;
+  if (offset + wordsNeeded > stride) return 0;
   if (bytes4) components = 4;
-  if (offset + components > stride) return 0;
   size_t n = (size_t)numVertices * (size_t)components;
   float* tmp = (float*)malloc(n * sizeof(float));
   if (tmp == NULL) return 0;

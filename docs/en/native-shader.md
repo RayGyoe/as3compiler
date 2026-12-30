@@ -1224,6 +1224,37 @@ fail, unit 423/425 with the two pre-existing environment reds. Clean nyc-m36 nat
 window: `FRAME n=512 p50=17.00 p95=17.00 p99=18.00 max=107.00 over17ms=8`, HUD 60 fps, no `device lost`;
 web rebuild 17.35 MB / 78.3 s, `verify-web --only nyc-m36 --shots` PASS.
 
+#### 6.29 The vertex-stream seam's `bytes4` bounds test (stage 508, v0.4.489 -> v0.4.490)
+
+Stage 495's `s3d_bind_vertex_words` in all three arms (`stage3d_d3d.cc` / `stage3d_glue.mm` /
+`stage3d_webgl.cc`) rewrote `if (bytes4) components = 4` first and then tested
+`if (offset + components > stride) return 0`. But `offset` / `stride` count **32-bit words**, and a
+`bytes4` attribute occupies **one word** in the interleaved buffer (its four normalized bytes arrive as
+four float components). Starling's vertex layout is `position:float2` (words 0-1) + `texCoords:float2`
+(words 2-3) + `color:bytes4` (word 4) with `stride = 5`, so `4 + 4 > 5` was rejected and the bind silently
+returned 0. Consequence: a program with vertex colour (the tinted `MeshEffect` variant that reads `va2`)
+never got attribute 2, Metal reported `stage3d_glue: native pipeline create failed: Vertex attribute
+a2(2) is missing from the vertex descriptor`, and the draw was dropped -- hitting the
+`air-starling-demo` Render Texture / Masks / Sprite 3D scenes.
+
+Fix (all three arms):
+
+```c
+// bytes4 is ONE 32-bit word (four normalized bytes); stride/offset count 32-bit words
+const int wordsNeeded = bytes4 ? 1 : components;
+if (offset + wordsNeeded > stride) return 0;
+if (bytes4) components = 4;
+```
+
+Pin: one new `stage3d/perf-hot-paths` check (all three arms must use `wordsNeeded`; the old
+`offset + components > stride` must not sit next to `if (bytes4) components = 4;`).
+
+**Verification**: `examples/air-starling-demo` rebuilt and run, no `native pipeline create failed`;
+screenshots of the three scenes: Sprite 3D cube tinted on all six faces, Render Texture canvas and text
+fine, Masks matching the `adl` screenshot (background + Back + a faint pink ring at the stage's
+top-left; the demo pins `stage.fullScreenWidth/Height` = 1800x1169, so the content sits outside the
+320-wide window in AIR too -- a demo-side assumption, not a rendering defect).
+
 ---
 
 ## 7. AS side (asaot3d) work list

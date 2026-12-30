@@ -2642,6 +2642,18 @@ export function checkStage3dPerfHotPaths(): string[] {
   ok(webgl.includes('int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,')
     && metal.includes('int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,'),
     'the WebGL2 and Metal arms implement s3d_bind_index_words too (seam parity)');
+  // 7. bytes4 bounds: stride/offset count 32-bit WORDS and a bytes4 attribute is
+  // ONE word (its four normalized bytes arrive as four float components). Testing
+  // `offset + components` with components=4 rejected Starling's colour stream at
+  // the end of the interleaved layout (position 2 + texCoords 2 + color 1: stride
+  // 5, offset 4 -> 4+4 > 5): the bind returned 0 silently and the tinted program
+  // lost its a2 attribute ("Vertex attribute a2(2) is missing from the vertex
+  // descriptor", stage 508). All three arms share one rule.
+  for (const [name, src] of [['stage3d_d3d.cc', d3d], ['stage3d_glue.mm', metal], ['stage3d_webgl.cc', webgl]] as const) {
+    ok(/const int wordsNeeded = bytes4 \? 1 : components;\s*\n\s*if \(offset \+ wordsNeeded > stride\) return 0;/.test(src)
+      && !/if \(bytes4\) components = 4;\s*\n\s*if \(offset \+ components > stride\) return 0;/.test(src),
+      name + ': the bytes4 bind check must count words (bytes4 is one 32-bit word), not 4 components');
+  }
   return bad;
 }
 registerGroup('stage3d/perf-hot-paths', checkStage3dPerfHotPaths);

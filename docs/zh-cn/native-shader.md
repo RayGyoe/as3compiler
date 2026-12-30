@@ -1212,6 +1212,36 @@ web 重编 17.35 MB / 78.3 s、`verify-web --only nyc-m36 --shots` PASS。
 
 ---
 
+#### 6.29 顶点流 seam 的 `bytes4` 边界判定（阶段五百零八，v0.4.489 → v0.4.490）
+
+阶段四百九十五的 `s3d_bind_vertex_words` 三臂（`stage3d_d3d.cc` / `stage3d_glue.mm` / `stage3d_webgl.cc`）
+把 `bytes4` 先用 `if (bytes4) components = 4` 改成 4，再去判 `if (offset + components > stride) return 0`。
+但 `offset` / `stride` 计的是 **32 位字**，而 `bytes4` 在交错缓冲里只占 **一个字**（四个归一化字节出来是
+四个 float 分量）。Starling 的顶点布局是 `position:float2`（字 0–1）+ `texCoords:float2`（字 2–3）+
+`color:bytes4`（字 4），`stride = 5` → `4 + 4 > 5` 判定越界，绑定静默返回 0。
+后果：带顶点色的程序（`MeshEffect` 的 tinted 变体，用到 `va2`）拿不到 attribute 2 → Metal 报
+`stage3d_glue: native pipeline create failed: Vertex attribute a2(2) is missing from the vertex descriptor`，
+整条 draw 丢弃 —— `air-starling-demo` 的 Render Texture / Masks / Sprite 3D 三个场景受影响。
+
+修法：三臂统一改为
+
+```c
+// bytes4 是一个 32 位字（四个归一化字节），stride/offset 也按 32 位字计
+const int wordsNeeded = bytes4 ? 1 : components;
+if (offset + wordsNeeded > stride) return 0;
+if (bytes4) components = 4;
+```
+
+钉子：`stage3d/perf-hot-paths` 新增 1 条（三臂都必须用 `wordsNeeded`，不得再出现旧的
+`offset + components > stride` 与 `if (bytes4) components = 4;` 同处）。
+
+**验收**：`examples/air-starling-demo` 重建实跑，无 `native pipeline create failed`；
+三个场景截图：Sprite 3D 立方体六面着色正常、Render Texture 画布与文字正常、Masks 与 `adl` 截图一致
+（背景 + Back + 舞台左上淡粉圆环；舞台被 demo 钉成 `stage.fullScreenWidth/Height` = 1800×1169，
+内容按 AIR 同样落在 320 宽窗口之外，属 demo 侧假设，不是渲染缺陷）。
+
+---
+
 ## 7. AS 侧（asaot3d）要动的清单
 
 AS 侧是「引擎」，把编译器暴露的管道接成 three.js 风格的作者 API。本节先回答文档此前**没说清**的一件事：

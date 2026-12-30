@@ -26170,3 +26170,34 @@ vendor/stage3d_glue.mm:3462:17: error: assigning to 'void *' from 'const char *'
 资源逐条加载、进程存活无崩溃；`node --test --test-name-pattern='native-shader/' test/unit/native-shader.ts` **7/7**。
 文档：`docs/{zh-cn,en}/native-shader.md` §6.25.3（Metal 行改为「已编译通过、运行期未实跑」，并订正「本机无 macOS 工具链」的说法）。
 **未验证**：Metal 臂 compute 的**运行期**仍未实跑（`s3d_compute_use` 的 MSL 编译与 dispatch 不宣称通过）。
+
+## 阶段五百零八：`s3d_bind_vertex_words` 把 `bytes4` 当 4 个字算边界 —— Starling 的 `va2` 顶点色流被静默丢弃（v0.4.489 → v0.4.490）
+
+重建 `air-starling-demo` 后实跑报错：
+
+```
+stage3d_glue: native pipeline create failed: Vertex attribute a2(2) is missing from the vertex descriptor
+```
+
+且 Render Texture / Masks / Sprite 3D 三个场景不工作。根因在阶段四百九十五（v0.4.477）新引入的顶点流缓存 seam
+`s3d_bind_vertex_words`（三臂 `stage3d_d3d.cc` / `stage3d_glue.mm` / `stage3d_webgl.cc` 同源）：
+
+```c
+if (bytes4) components = 4;
+if (offset + components > stride) return 0;   // ← 错：offset/stride 是 32 位字
+```
+
+`offset`/`stride` 计的是 **32 位字**，而 `bytes4` 在交错缓冲里只占 **一个字**（四个归一化字节，出来是四个 float
+分量）。Starling 的顶点布局是 `position:float2`（字 0–1）+ `texCoords:float2`（字 2–3）+ `color:bytes4`（字 4），
+`stride = 5` → `4 + 4 > 5` 被判越界、绑定静默 `return 0`。于是带顶点色的 AGAL 程序（`MeshEffect` 的 tinted
+变体，读 `va2`）拿不到 attribute 2，Metal 建管线失败，整条 draw 丢弃。三个场景正是用到 tinted 网格/画布绘制的场景。
+
+修法：三臂统一改为 `const int wordsNeeded = bytes4 ? 1 : components; if (offset + wordsNeeded > stride) return 0;`
+再 `if (bytes4) components = 4;`。钉子：`stage3d/perf-hot-paths` 补 1 条（三臂都必须用 `wordsNeeded`，不得再出现
+旧的 `offset + components > stride` 与 `if (bytes4) components = 4;` 同处）。
+
+**验收**：三臂改后 `air-starling-demo` 重建实跑无 `native pipeline create failed`；三个场景截图核验 —— Sprite 3D
+立方体六面着色正常、Render Texture 画布与文字正常、Masks 与 `adl` 截图一致（背景 + Back + 舞台左上淡粉圆环；舞台被
+demo 钉成 1800×1169，内容在 AIR 的 320 宽窗口里同样落在窗外，属 demo 侧假设，非渲染缺陷 —— 用 `temp/airstarling/`
+的 `mxmlc` 构建 + `adl` 对照确认）；`node --test --test-name-pattern='stage3d/' test/unit/stage3d.ts` **33/33**。
+文档：`docs/{zh-cn,en}/native-shader.md` §6.29。

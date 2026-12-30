@@ -2508,8 +2508,14 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
   if (stride <= 0 || offset < 0 || components < 1 || components > 4 ||
       sv < 0 || nv <= 0)
     return 0;
+  // bytes4 is ONE 32-bit word (four normalized bytes), not four words: `stride`
+  // and `offset` count 32-bit words, so a color stream at the end of the
+  // interleaved layout (Starling: position 2 + texCoords 2 + color 1: stride 5,
+  // offset 4) must pass this test. Counting 4 components rejected it and the
+  // draw silently lost the attribute.
+  const int wordsNeeded = bytes4 ? 1 : components;
+  if (offset + wordsNeeded > stride) return 0;
   if (bytes4) components = 4;
-  if (offset + components > stride) return 0;
   const size_t n = (size_t)nv * (size_t)components;
   const UINT need = (UINT)(n * sizeof(float));
   const UINT cap = (need + 255u) & ~255u;
