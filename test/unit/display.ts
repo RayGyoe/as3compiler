@@ -743,6 +743,46 @@ function checkLineMetrics(): string[] {
   return bad;
 }
 
+// ---- G41 light text path: the per-font ASCII glyph-id table ----------------
+//
+// The G41 single-line fast path shapes through HarfBuzz, whose nominal-glyph
+// callback calls SkFont::unicharToGlyph per character. On Windows that is
+// IDWriteFontFace::GetGlyphIndices with count=1: ~9us per character (measured
+// 2026-12-30 on Windows: a 50-char light shape took 0.475ms against 0.025ms
+// for the full SkParagraph path -- the "fast" path was ~20x
+// SLOWER there and a 300-changing-label frame took 104ms). The callback now
+// reads a 128-entry ASCII table filled with ONE unicharsToGlyphs call when the
+// shaping font is created. Pinned here so a refactor cannot put the per-char
+// DirectWrite call back (the light predicate is pure ASCII, so 128 covers it).
+function checkTextLightNominal(): string[] {
+  let ok = 0;
+  const bad: string[] = [];
+  const check = (label: string, cond: boolean): void => {
+    if (cond) { ok++; console.log(`PASS  [textlight] ${label}`); }
+    else { bad.push(label); console.log(`FAIL  [textlight] ${label}`); }
+  };
+  const glue = readGlue();
+  const emitSource = readFileSync(join(root, 'src', 'emit.ts'), 'utf8');
+  const a = glue.indexOf('static hb_bool_t sk_g42_nominal_glyph');
+  const b = glue.indexOf('static hb_position_t sk_g42_h_advance', a);
+  const cb = (a >= 0 && b > a) ? glue.slice(a, b) : '';
+  check('the shaping font carries a 128-entry ASCII glyph table',
+    glue.includes('struct sk_g42_font {') && glue.includes('SkGlyphID ascii[128];'));
+  check('the nominal-glyph callback answers ASCII from the table',
+    cb.includes('if (f->ascii_ok && u < 128) g = f->ascii[u];'));
+  check('...and unicharToGlyph is only the non-ASCII fallback',
+    cb.includes('else g = f->font->unicharToGlyph(u);')
+    && cb.indexOf('ascii[u]') >= 0 && cb.indexOf('ascii[u]') < cb.indexOf('unicharToGlyph(u)')
+    && !cb.includes('SkGlyphID g = font->unicharToGlyph(u);'));
+  check('the table is filled by one batch unicharsToGlyphs call per shaping font',
+    glue.includes('tf->unicharsToGlyphs(uni, 128, gf->ascii); gf->ascii_ok = 1;')
+    && glue.includes('hb_font_set_funcs(sub, sk_g42_funcs(), gf, sk_g42_font_destroy);'));
+  check('the light predicate is still pure ASCII, so 128 entries cover every input',
+    emitSource.includes('as_tf_fast_ascii') && emitSource.includes('c >= 0x80'));
+  if (ok > 0) console.log(`[textlight] ${ok} light-path nominal-glyph checks passed`);
+  return bad;
+}
+
 // ---- display-list add/remove events (the TalkMED ViewControl leak) ----------
 //
 // AIR dispatches ADDED/REMOVED (bubbling) and ADDED_TO_STAGE/REMOVED_FROM_STAGE
@@ -1441,6 +1481,7 @@ registerGroup('unit: display/DisplayGeometry', checkDisplayGeometry);
 registerGroup('unit: display/TransformMatrix', checkTransformMatrix);
 registerGroup('unit: display/Scale9Grid', checkScale9Grid);
 registerGroup('unit: display/LineMetrics', checkLineMetrics);
+registerGroup('unit: display/TextLightNominal', checkTextLightNominal);
 // ---- TextFormat.underline / htmlText <u> actually paints (阶段三百四十二 · G28) ----
 //
 // AIR paints ONE device-pixel row per (visual line, underlined range) at

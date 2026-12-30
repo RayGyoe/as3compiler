@@ -1400,6 +1400,24 @@ source-level pins, including the ordering pin "the insert sits between the two h
 > `asaotui/probes/g21-gettextformat/` (30 cells on both runtimes, 0 disagreements; `mutation.cjs` 5/5),
 > `examples/gettextformat.as` (11 assertion groups) and `unit: text/getTextFormat` (31 pins).
 
+### 8.6 G41 single-line ASCII fast path: a 128-entry glyph-id table per shaping font (stage 513)
+
+A short, pure-ASCII, single-line, single-style, non-wrapping field is laid out by `sk_text_light_new`
+(HarfBuzz glyph ids + `SkFont::getWidths` advances, skipping SkParagraph; G41/G42). Its nominal-glyph
+callback used to call `SkFont::unicharToGlyph` per character -- on Windows that lands straight in
+`IDWriteFontFace::GetGlyphIndices(count=1)`, **measured at ~9.3 us per character**: a 50-char string took
+**0.475 ms** on the light path while the same string fell back to SkParagraph in **0.025 ms** (>64 chars).
+The "fast" path was therefore about **20x slower on Windows**. For asaotui that meant ~0.3 ms per changed
+label: `frame-perf` `all:300` p50 **104 ms**, `all:1000` timeout, `probes/perf` `layout` **61.7 ms**.
+
+Fix: when `sk_hb_font` creates the shaping font for a (family,size,bold,italic), it fills `sk_g42_font::ascii`
+with the glyph ids of ASCII 0..127 via ONE `tf->unicharsToGlyphs(uni,128,...)` batch call (the light
+predicate is pure ASCII by construction, `as_tf_fast_ascii`); `sk_g42_nominal_glyph` answers ASCII from that
+table and only falls back to `unicharToGlyph` for anything else. Glyph ids and advances are bit-identical to
+before (the same `onCharsToGlyphs` implementation, called once per font instead of once per character).
+After: 50-char light shaping **0.012 ms**, `all:300` p50 **17 ms**, `all:1000` **33 ms**, `layout` **4.7 ms**.
+Pin: `unit: display/TextLightNominal` (5 structural checks; 4 fail on the old code).
+
 ### 8.1 `flash.text.StyleSheet` and HTML's **block-level** model (stage one-hundred-forty-eight)
 
 `StyleSheet` was upgraded in stage one-hundred-forty-eight from a "reports but does nothing" shell into a **real class**

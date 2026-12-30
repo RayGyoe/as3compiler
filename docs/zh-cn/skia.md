@@ -1427,6 +1427,22 @@ AIR 文档（ActionScript 3.0 语言参考，`TextField.setTextFormat`）的语�
 > 回归：`asaotui/probes/g21-gettextformat/`（30 格双 runtime，0 分歧；`mutation.cjs` 5/5）、
 > `examples/gettextformat.as`（11 组断言）、`unit: text/getTextFormat`（31 条）。
 
+### 8.6 G41 单行 ASCII 快路径：每个整形字体一张 128 项 glyph-id 表（阶段五百一十三）
+
+短纯 ASCII 单行、单样式、无换行的字段走 `sk_text_light_new`（HarfBuzz 取 glyph id + `SkFont::getWidths`
+取 advance，跳过 SkParagraph；G41/G42）。它的 nominal-glyph 回调原本逐字符调 `SkFont::unicharToGlyph` ——
+**Windows 上这一步直落 `IDWriteFontFace::GetGlyphIndices(count=1)`，实测 ≈9.3 µs/字**：50 字串走 light 整形
+**0.475 ms**，同一串退到 SkParagraph 只要 **0.025 ms**（>64 字才回落）—— 快路径在 Windows 反而**慢 ~20×**。
+在 asaotui 上就是「每帧改 N 个标签」按 ~0.3 ms/字段计：`frame-perf` 的 `all:300` p50 **104 ms**、`all:1000`
+超时，`probes/perf` 的 `layout` **61.7 ms**。
+
+修法：`sk_hb_font` 为每个 (family,size,bold,italic) 建字体时**一次性** `tf->unicharsToGlyphs(uni,128,…)`
+批量取 ASCII 0..127 的 glyph id 存进 `sk_g42_font::ascii`（快路径按构造就是纯 ASCII，`as_tf_fast_ascii`），
+`sk_g42_nominal_glyph` 查表，非 ASCII 才回落 `unicharToGlyph`。glyph id 与 advance 与修前逐位相同（同一个
+`onCharsToGlyphs` 实现，只是次数从每字一次变每字体一次）。修后 50 字 light 整形 **0.012 ms**、`all:300` p50
+**17 ms**、`all:1000` **33 ms**、`layout` **4.7 ms**。钉子：`unit: display/TextLightNominal` 5 项结构钉
+（换回原码 4 项红）。
+
 ### 8.1 `flash.text.StyleSheet` 与 HTML 的**块级**模型（阶段一百四十八）
 
 

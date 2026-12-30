@@ -512,15 +512,32 @@ static int sk_is_text_light(void* p) {
 // -1.78pt x3 -> 52pt vs SkParagraph's 46.65625). Bridging getWidths into
 // HarfBuzz and reading hb_buffer_get_glyph_positions reproduces the advance
 // byte-for-byte (probe: 46.6562500000 == SkParagraph 46.6562500000).
+// Per (resolved family, size, bold, italic) shaping data: the SkFont whose
+// advances Skia hands us, plus a ONE-CALL ASCII glyph-id table. The table
+// matters on Windows: SkFont::unicharToGlyph goes straight to
+// IDWriteFontFace::GetGlyphIndices with count=1, which costs ~9us per
+// character (measured on Windows 2026-12-30: a 50-char light shape took
+// 0.475ms against 0.025ms for the full SkParagraph path -- the "fast"
+// path was ~20x SLOWER there). The light path is pure ASCII by construction
+// (as_tf_fast_ascii in emit.ts), so 128 entries cover every input it takes;
+// anything else falls back to unicharToGlyph.
+struct sk_g42_font {
+  SkFont* font;
+  SkGlyphID ascii[128];
+  int ascii_ok;
+};
 static hb_bool_t sk_g42_nominal_glyph(hb_font_t*, void* fd, hb_codepoint_t u,
                                       hb_codepoint_t* glyph, void*) {
-  SkFont* font = (SkFont*)fd;
-  SkGlyphID g = font->unicharToGlyph(u);
+  sk_g42_font* f = (sk_g42_font*)fd;
+  SkGlyphID g;
+  if (f->ascii_ok && u < 128) g = f->ascii[u];
+  else g = f->font->unicharToGlyph(u);
   *glyph = g;
   return g != 0;
 }
 static hb_position_t sk_g42_h_advance(hb_font_t*, void* fd, hb_codepoint_t g, void*) {
-  SkFont* font = (SkFont*)fd;
+  sk_g42_font* f = (sk_g42_font*)fd;
+  SkFont* font = f->font;
   SkScalar a;
   SkGlyphID sg = (SkGlyphID)g;
   font->getWidths(&sg, 1, &a);
@@ -530,7 +547,7 @@ static hb_position_t sk_g42_h_advance(hb_font_t*, void* fd, hb_codepoint_t g, vo
 static void sk_g42_h_advances(hb_font_t*, void* fd, unsigned count,
                               const hb_codepoint_t* glyphs, unsigned glyph_stride,
                               hb_position_t* advances, unsigned advance_stride, void*) {
-  SkFont* font = (SkFont*)fd;
+  SkFont* font = ((sk_g42_font*)fd)->font;
   uint16_t g[SK_TEXT_LIGHT_MAX];
   SkScalar a[SK_TEXT_LIGHT_MAX];
   const char* gp = (const char*)glyphs;
@@ -548,7 +565,11 @@ static void sk_g42_h_advances(hb_font_t*, void* fd, unsigned count,
     ap += advance_stride;
   }
 }
-static void sk_g42_font_destroy(void* d) { delete (SkFont*)d; }
+static void sk_g42_font_destroy(void* d) {
+  sk_g42_font* f = (sk_g42_font*)d;
+  delete f->font;
+  delete f;
+}
 static hb_font_funcs_t* sk_g42_funcs() {
   static hb_font_funcs_t* f = []() {
     hb_font_funcs_t* ff = hb_font_funcs_create();
@@ -596,11 +617,15 @@ static hb_font_t* sk_hb_font(const char* family, double size, int bold, int ital
         hb_face_destroy(face);
         hb_ot_font_set_funcs(ot);  // scale stays upem, matching SkShaper's typefaceFont
         hb_font_t* sub = hb_font_create_sub_font(ot);
-        SkFont* sf = new SkFont(tf, (SkScalar)size);
-        sf->setEdging(SkFont::Edging::kAntiAlias);
-        sf->setHinting(SkFontHinting::kSlight);
-        sf->setSubpixel(true);
-        hb_font_set_funcs(sub, sk_g42_funcs(), sf, sk_g42_font_destroy);
+        sk_g42_font* gf = new sk_g42_font();
+        gf->font = new SkFont(tf, (SkScalar)size);
+        gf->font->setEdging(SkFont::Edging::kAntiAlias);
+        gf->font->setHinting(SkFontHinting::kSlight);
+        gf->font->setSubpixel(true);
+        gf->ascii_ok = 0;
+        { SkUnichar uni[128]; for (int ci = 0; ci < 128; ci++) uni[ci] = ci;
+          tf->unicharsToGlyphs(uni, 128, gf->ascii); gf->ascii_ok = 1; }
+        hb_font_set_funcs(sub, sk_g42_funcs(), gf, sk_g42_font_destroy);
         hb_font_set_scale(sub, (int)(size * 65536.0), (int)(size * 65536.0));
         entry.ot = ot;
         entry.sub = sub;
