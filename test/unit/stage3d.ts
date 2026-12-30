@@ -2587,6 +2587,36 @@ export function checkStage3dPerfHotPaths(): string[] {
     && ibc.includes('s3d_defer_release(c, (IUnknown*)e->res)') && /S3DIBEntry\* ibc;/.test(d3d)
     && /c->ibc\[i\]\.pending/.test(d3d) && /free\(c->ibc\)/.test(d3d),
     'the D3D12 index cache keys on buffer identity + serial, stamps pendings and frees at teardown');
+  // 4b. batch-32 performance round: the stream/index caches keep a per-frame-slot
+  // entry and wait on the EXACT fence of the submit that last read it (waiting for
+  // the slot's latest fence let the CPU overwrite a mapped upload buffer the GPU
+  // was still reading -> intermittent DEVICE_HUNG 0x887a0006). Never a full idle.
+  ok(bind.includes('e->slot == (unsigned)c->slot') && bind.includes('c2->slot = (unsigned)c->slot')
+    && bind.includes('SetEventOnCompletion(e->fence, c->fenceEvent)')
+    && !/if \(reuse\) s3d_wait_idle\(c\);/.test(bind),
+    'the D3D12 vertex cache reuses the frame-slot entry and waits on that submit\'s exact fence, not an idle');
+  ok(ibc.includes('e->slot == (unsigned)c->slot') && ibc.includes('c2->slot = (unsigned)c->slot')
+    && ibc.includes('SetEventOnCompletion(e->fence, c->fenceEvent)')
+    && !/s3d_wait_idle\(c\); \/\* DIAG \*\//.test(d3d),
+    'the D3D12 index cache waits on the exact stamped fence and no diagnostic idle remains');
+  ok(/unsigned slot;\s*\/\/ frame-in-flight ring slot owning this upload buffer/.test(d3d)
+    && /#define S3D_VBC_SLOTS (\d+)/.test(d3d) && Number(/#define S3D_VBC_SLOTS (\d+)/.exec(d3d)![1]) >= 8192
+    && /#define S3D_IBC_SLOTS (\d+)/.test(d3d) && Number(/#define S3D_IBC_SLOTS (\d+)/.exec(d3d)![1]) >= 2048,
+    'the vertex/index cache tables are sized for the whole-city bind set and ring entries');
+  ok(bind.includes('if (words == NULL)') && bind.includes('c->streams[stream].buf = NULL;')
+    && bind.includes('c->streams[stream].ub = -1;')
+    && bind.includes('} else if (offset == 0 && stride == components) {') && bind.includes('memcpy(dst, &words[(size_t)sv'),
+    'Stage3D unbind clears the bound stream; contiguous dynamic streams take the bulk-copy fast path');
+  // 4c. O(1) native uniform lookup (varIdx) and the generated-C name -> slot cache.
+  ok(/signed char varIdx\[2\]\[S3D_MAX_NRV\];/.test(d3d) && /memset\(np->varIdx, -1, sizeof np->varIdx\);/.test(d3d)
+    && /const signed char vi = np->varIdx\[st\]\[slot\];/.test(d3d),
+    'native uniform slot lookup goes through varIdx[stage][slot] with a linear fallback');
+  ok(emit.includes('#define AS_SHADER_UCACHE_SIZE') && emit.includes('typedef struct { NativeProgram3D* p; int tag;')
+    && emit.includes('static AsShaderUCacheEntry* as_shader_ucache_get')
+    && emit.includes('as_shader_ucache_get(p, name, 0)') && emit.includes('as_shader_ucache_get(p, name, 1)')
+    && emit.includes('o->uTag = ++_uTagNext;')
+    && /\['uTag', \{ type: \{ kind: 'int' \}/.test(symbols),
+    'NativeProgram3D carries a uTag and generated C caches uniform/texture name -> slot by (program, uTag, name)');
   ok(bodyOf(d3d, 'int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {')
        .includes('if (s3d_env("ASC_S3D_DUMP")) {\n    unsigned mx = 0;\n    for (int q = 0; q < numIndices; q++) if (data[q] > mx) mx = data[q];'),
     's3d_upload_index scans the index array only for the ASC_S3D_DUMP debug print');

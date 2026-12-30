@@ -375,6 +375,7 @@ struct S3DNativeProg {
   UINT globalsSize[2];
   S3DNativeVar var[S3D_MAX_NVAR];      // slots the caller declared for this program
   int nvar;
+  signed char varIdx[2][S3D_MAX_NRV];  // (stage, slot) -> var[] index, -1 when unused
   int layout;                          // the caller's layout has been declared
   int resolved;                        // var[].offset/bytes resolved against rv[]
   // M43: 1 when this reflection belongs to a compute program. A compute program
@@ -460,7 +461,10 @@ typedef struct {
 // buffer's content serial, stamped by VertexBuffer3D.uploadFromVector/ByteArray, so
 // a re-uploaded buffer misses and a fresh object at a recycled address (serial 0
 // or a different serial) can never hit a stale entry.
-#define S3D_VBC_SLOTS 2048
+// Sized for the whole-city bind set (~2k distinct streams, plus per-frame-ring
+// entries for dynamic streams); at 2048 the open-addressed probe windows were
+// nearly full and lookups walked chains at 3+ us each.
+#define S3D_VBC_SLOTS 16384
 typedef struct {
   ID3D12Resource* res;    // UPLOAD-heap buffer, permanently mapped
   void* map;
@@ -470,6 +474,7 @@ typedef struct {
   int used;
   const void* key;        // VertexBuffer3D*
   unsigned serial;
+  unsigned slot;          // frame-in-flight ring slot owning this upload buffer
   int stream, stride, offset, components, bytes4, sv, nv;
 } S3DVBEntry;
 
@@ -479,7 +484,7 @@ typedef struct {
 // removed for vertices. Keyed by (IndexBuffer3D*, numIndices) with the buffer's
 // content serial: same serial is a rebind, a changed serial rewrites the slot in
 // place (a fresh buffer + defer-release only while the previous batch may read it).
-#define S3D_IBC_SLOTS 512
+#define S3D_IBC_SLOTS 4096
 typedef struct {
   ID3D12Resource* res;
   void* map;
@@ -489,6 +494,7 @@ typedef struct {
   int used;
   const void* key;        // IndexBuffer3D*
   unsigned serial;
+  unsigned slot;          // frame-in-flight ring slot owning this upload buffer
   int numIndices;
 } S3DIBEntry;
 
@@ -2489,7 +2495,17 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
                           int bytes4, int sv, int nv) {
   if (ctx == NULL || stream < 0 || stream >= S3D_MAX_STREAMS) return 0;
   S3DContext* c = (S3DContext*)ctx;
-  if (words == NULL || stride <= 0 || offset < 0 || components < 1 || components > 4 ||
+  if (words == NULL) {
+    // Stage3D unbind: the slot no longer feeds any draw. Clear the live pointer
+    // (the cache entry keeps ownership of the upload resource).
+    c->streams[stream].buf = NULL;
+    c->streams[stream].ub = -1;
+    c->streams[stream].components = 0;
+    c->streams[stream].numVertices = 0;
+    c->streams[stream].divisor = 0;
+    return 1;
+  }
+  if (stride <= 0 || offset < 0 || components < 1 || components > 4 ||
       sv < 0 || nv <= 0)
     return 0;
   if (bytes4) components = 4;
@@ -2512,16 +2528,18 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
                                             components * 5 + bytes4)) * 1099511628211ULL;
     h = (h ^ (unsigned long long)(unsigned)(stride * 1000003 + sv * 7 + nv)) * 1099511628211ULL;
     const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_VBC_SLOTS - 1);
+    S3DVBEntry* empty = NULL;
     for (unsigned k = 0; k < 16; k++) {
       S3DVBEntry* c2 = &c->vbc[(home + k) & (S3D_VBC_SLOTS - 1)];
-      if (!c2->used) { e = c2; break; }
+      if (!c2->used) { empty = c2; break; }
       if (c2->res != NULL && c2->key == key && c2->stream == stream &&
           c2->stride == stride && c2->offset == offset &&
           c2->components == components && c2->bytes4 == bytes4 && c2->sv == sv &&
           c2->nv == nv) {
         if (c2->serial == serial) {
           // Hit: same bytes, same binding. Rebinding is all a draw needs.
-          if (c->listOpen) c2->pending = 1;
+          c2->pending = 1;
+          c2->slot = (unsigned)c->slot;   // keep slot == whose fence will be stamped
           c->streams[stream].buf = c2->res;
           c->streams[stream].ub = -1;
           c->streams[stream].components = components;
@@ -2529,27 +2547,40 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
           if (stream + 1 > c->numStreams) c->numStreams = stream + 1;
           return 1;
         }
-        // Same binding, new contents (a stream the app re-uploads every frame): this
-        // slot IS that stream's entry and is rewritten in place below. Allocating a
-        // fresh slot per upload instead leaked one committed buffer per dynamic stream
-        // per frame: nyc-m36 rss grew 1424 -> 2108 -> 2772 MB in 30 s (546 own slots
-        // per 512-frame window, none of them ever released).
-        e = c2;
-        break;
+        // Same binding, new contents (a stream the app re-uploads every frame):
+        // prefer the entry owned by THIS frame-in-flight slot. Its previous use was
+        // three submissions ago, so the fence (or the slot wait below) has already
+        // retired it; reusing it rewrites the mapped upload buffer in place instead
+        // of allocating a fresh D3D12 resource + COM release every frame.
+        if (c2->slot == (unsigned)c->slot) { e = c2; break; }
       }
     }
     if (e == NULL) {
-      // Window full (the table is nearly full): reuse the home slot only when nothing
-      // can still be reading its bytes; otherwise e stays NULL and the pooled
-      // per-draw path below takes this bind.
-      S3DVBEntry* c2 = &c->vbc[home];
-      const uint64_t done0 = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
-      if (!c2->pending && (c2->fence == 0 || c2->fence <= done0)) e = c2;
+      if (empty != NULL) e = empty;
+      else {
+        // Window full (the table is nearly full): reuse the home slot only when
+        // nothing can still be reading its bytes; otherwise e stays NULL and the
+        // pooled per-draw path below takes this bind.
+        S3DVBEntry* c2 = &c->vbc[home];
+        const uint64_t done0 = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
+        if (!c2->pending && (c2->fence == 0 || c2->fence <= done0)) e = c2;
+      }
     }
   }
   // Miss: the entry is rewritten in place only when nothing can still be reading the
   // old bytes (not bound since the last submit and that submission completed);
   // otherwise a fresh buffer replaces it and the old one is deferred-released.
+  // The current frame slot's previous submission was already waited for in
+  // s3d_batch_begin, so a slot-matching entry is normally reusable here directly.
+  if (e != NULL && e->used && e->res != NULL && e->cap >= need && !e->pending &&
+      e->slot == (unsigned)c->slot && e->fence != 0 && c->fence != NULL &&
+      c->fence->GetCompletedValue() < e->fence) {
+    // Wait for the EXACT submission that last read this entry (its stamped fence),
+    // not for the slot's latest fence. Rewriting the mapped upload buffer while that
+    // submission still reads it intermittently killed the device (0x887a0006).
+    if (c->fence->SetEventOnCompletion(e->fence, c->fenceEvent) == S_OK)
+      WaitForSingleObjectEx(c->fenceEvent, INFINITE, FALSE);
+  }
   const uint64_t done = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
   const int reuse = e != NULL && e->used && e->res != NULL && e->cap >= need &&
                     !e->pending && (e->fence == 0 || e->fence <= done);
@@ -2598,6 +2629,7 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
     e->used = 1;
     e->key = key;
     e->serial = serial;
+    e->slot = (unsigned)c->slot;
     e->stream = stream;
     e->stride = stride;
     e->offset = offset;
@@ -2631,11 +2663,16 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
       dst[v * 4 + 2] = (float)((w >> 16) & 0xFFu) / 255.0f;
       dst[v * 4 + 3] = (float)((w >> 24) & 0xFFu) / 255.0f;
     }
+  } else if (offset == 0 && stride == components) {
+    // Contiguous stream: one bulk copy. This is the common case for per-instance
+    // attribute arrays, which are rewritten every frame.
+    memcpy(dst, &words[(size_t)sv * (size_t)stride],
+           (size_t)nv * (size_t)components * (size_t)sizeof(float));
   } else {
     for (int v = 0; v < nv; v++)
-      for (int k = 0; k < components; k++)
-        memcpy(&dst[v * components + k],
-               &words[(size_t)(sv + v) * (size_t)stride + (size_t)offset + (size_t)k], 4);
+      memcpy(&dst[v * components],
+             &words[(size_t)(sv + v) * (size_t)stride + (size_t)offset],
+             (size_t)components * (size_t)sizeof(float));
   }
   c->streams[stream].buf = res;
   c->streams[stream].ub = ub;
@@ -2668,30 +2705,40 @@ int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
     unsigned long long h = 1469598103934665603ULL;
     h = (h ^ (unsigned long long)(uintptr_t)key) * 1099511628211ULL;
     const unsigned home = (unsigned)((h >> 20) ^ h) & (S3D_IBC_SLOTS - 1);
+    S3DIBEntry* empty = NULL;
     for (unsigned k = 0; k < 16; k++) {
       S3DIBEntry* c2 = &c->ibc[(home + k) & (S3D_IBC_SLOTS - 1)];
-      if (!c2->used) { e = c2; break; }
+      if (!c2->used) { empty = c2; break; }
       if (c2->res != NULL && c2->key == key && c2->numIndices == numIndices) {
         if (c2->serial == serial) {
           // Hit: same index words. Rebinding is all a draw needs.
-          if (c->listOpen) c2->pending = 1;
+          c2->pending = 1;
+          c2->slot = (unsigned)c->slot;   // keep slot == whose fence will be stamped
           c->indexBuffer = c2->res;
           c->indexUb = -1;
           c->numIndices = numIndices;
           c->indexBytes = numIndices * 4;
           return 1;
         }
-        // Same buffer, new contents: rewrite this slot in place (see the stream
-        // cache for why a fresh slot per upload leaks).
-        e = c2;
-        break;
+        // Same buffer, new contents: prefer the entry owned by this frame slot
+        // (the same 3-slot ring as the vertex stream cache).
+        if (c2->slot == (unsigned)c->slot) { e = c2; break; }
       }
     }
     if (e == NULL) {
-      S3DIBEntry* c2 = &c->ibc[home];
-      const uint64_t done0 = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
-      if (!c2->pending && (c2->fence == 0 || c2->fence <= done0)) e = c2;
+      if (empty != NULL) e = empty;
+      else {
+        S3DIBEntry* c2 = &c->ibc[home];
+        const uint64_t done0 = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
+        if (!c2->pending && (c2->fence == 0 || c2->fence <= done0)) e = c2;
+      }
     }
+  }
+  if (e != NULL && e->used && e->res != NULL && e->cap >= cap && !e->pending &&
+      e->slot == (unsigned)c->slot && e->fence != 0 && c->fence != NULL &&
+      c->fence->GetCompletedValue() < e->fence) {
+    if (c->fence->SetEventOnCompletion(e->fence, c->fenceEvent) == S_OK)
+      WaitForSingleObjectEx(c->fenceEvent, INFINITE, FALSE);
   }
   const uint64_t done = c->fence != NULL ? c->fence->GetCompletedValue() : 0;
   const int reuse = e != NULL && e->used && e->res != NULL && e->cap >= cap &&
@@ -2741,6 +2788,7 @@ int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
     e->used = 1;
     e->key = key;
     e->serial = serial;
+    e->slot = (unsigned)c->slot;
     e->numIndices = numIndices;
     e->pending = 1;
   } else {
@@ -3897,6 +3945,7 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
     count = S3D_MAX_NVAR;
   }
   np->nvar = 0;
+  memset(np->varIdx, -1, sizeof np->varIdx);
   for (int i = 0; i < count; i++) {
     S3DNativeVar* v = &np->var[np->nvar++];
     memset(v, 0, sizeof *v);
@@ -3911,6 +3960,8 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
     // storage kinds 5/6) with stage 2, and they all live in rv[0]/globalsSize[0].
     if (np->isCompute) v->stage = 0;
     v->slot = slots ? slots[i] : 0;
+    if (v->kind == 1 && v->slot >= 0 && v->slot < S3D_MAX_NRV)
+      np->varIdx[v->stage == 0 ? 0 : 1][v->slot] = (signed char)(np->nvar - 1);
   }
   np->layout = 1;
   s3d_native_resolve(np);
@@ -4204,10 +4255,18 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
   }
   S3DNativeVar* v = NULL;
   S3DNativeProg* np = c->nr;
-  for (int i = 0; np != NULL && i < np->nvar; i++) {
-    if (np->var[i].kind == 1 && np->var[i].stage == st && np->var[i].slot == slot) {
-      v = &np->var[i];
-      break;
+  if (np != NULL) {
+    const signed char vi = np->varIdx[st][slot];
+    if (vi >= 0 && vi < np->nvar && np->var[vi].kind == 1 &&
+        np->var[vi].stage == st && np->var[vi].slot == slot)
+      v = &np->var[vi];
+    else {
+      for (int i = 0; i < np->nvar; i++) {
+        if (np->var[i].kind == 1 && np->var[i].stage == st && np->var[i].slot == slot) {
+          v = &np->var[i];
+          break;
+        }
+      }
     }
   }
   if (v == NULL || !v->found) {

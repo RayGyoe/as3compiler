@@ -1183,6 +1183,31 @@ fits an 80-mesh city in two passes（S3D_DRAWS_PER_FRAME=1024）」，`stage3d/`
 
 单测：`stage3d/program-pool` 门槛 `>= 256`、`stage3d/d3d-glue` 的常量区门槛 `>= 2048`。
 
+#### 6.28 D3D12 热路径第三轮：环槽复用 + 精确 fence + uniform 名称缓存（阶段五百零六，v0.4.487 → v0.4.488）
+
+`nyc-m36` 第三十二批（全岛 / 外岛 / 内容贴图之后）原生帧率掉到 p50 30–31 ms / 27–29 fps。逐段剖分：
+`s3d_wait_slot` 0 ms（非 GPU 背压）；AS3 更新 base 1.4 / shadow 7.9 / refl 5.5 / sync 0.4 ms；主 pass
+4.8 ms；C 侧每帧 7.6 个动态上传 buffer 新建 + 延迟释放（3.25 ms/帧 `Release`）。五处修复：
+
+- **动态上传缓冲按帧在飞环槽复用**（`s3d_bind_vertex_words` / `s3d_bind_index_words`）：条目带
+  `unsigned slot`，serial 变化且本槽条目属于当前 `c->slot` 时原地重写同一 UPLOAD buffer。复用前必须
+  `SetEventOnCompletion(e->fence, c->fenceEvent)` 等**写入/上次读取那一次提交的精确 fence**：等槽位
+  最新 fence 或不等会 CPU 覆写 GPU 仍在读的映射内存 ⇒ 间歇 `DEVICE_HUNG 0x887a0006`。首次 bind 在
+  `Context3D_submit_ex` 内、`s3d_draw` 开 batch 之前 ⇒ 命中路径无条件 `c2->pending = 1`。
+- **`S3DNativeProg.varIdx[2][S3D_MAX_NRV]`**：布局时填 -1 / 槽位，`s3d_native_uniform` 先 O(1) 查表
+  再线性回退。
+- **缓存容量与快径**：`S3D_VBC_SLOTS` 2048 → **16384**、`S3D_IBC_SLOTS` 512 → **4096**；连续流
+  de-interleave 用 `memcpy`；`words == NULL` 清空 stream。seam `NativeShaderRenderer._boundMask`
+  解绑上一 mesh 的实例流残留。
+- **生成 C 名称缓存**：`NativeProgram3D.uTag` 单调递增 + `AsShaderUCacheEntry`
+  （`AS_SHADER_UCACHE_SIZE 8192`，键 = 程序指针 + uTag + 名称），`as_shader_set_uniform_vec` /
+  `as_shader_bind_texture` 命中后不再扫描反射表。
+
+单测：`stage3d/perf-hot-paths` 新增 5 条 pin；全量 `node test.ts` 示例 368 pass / 0 fail、单元 425 项
+423 pass / 2 个既有环境红。`nyc-m36` 清除插桩后 28 s 第二窗口
+`FRAME n=512 p50=17.00 p95=17.00 p99=18.00 max=107.00 over17ms=8`、HUD 60 fps、无 `device lost`；
+web 重编 17.35 MB / 78.3 s、`verify-web --only nyc-m36 --shots` PASS。
+
 ---
 
 ## 7. AS 侧（asaot3d）要动的清单

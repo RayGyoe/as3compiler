@@ -1191,6 +1191,36 @@ native material count to 90 and static meshes to 412, tripping three D3D12 limit
 
 Pins: `stage3d/program-pool` floor `>= 256`, `stage3d/d3d-glue` constant-region floor `>= 2048`.
 
+#### 6.28 D3D12 hot-path round 3: ring-slot reuse, exact fence, uniform name cache (stage 506, v0.4.487 -> v0.4.488)
+
+After nyc-m36 batch 32 (whole island / outer boroughs / content textures) the native D3D12 frame fell to
+p50 30-31 ms / 27-29 fps. Profiling split: `s3d_wait_slot` 0 ms (no GPU backpressure); AS3 update base 1.4 /
+shadow 7.9 / refl 5.5 / sync 0.4 ms; main pass 4.8 ms; C side creates and defer-releases 7.6 dynamic upload
+buffers per frame (3.25 ms/frame of COM Release). Five fixes:
+
+- **Reuse dynamic upload buffers per frame-in-flight ring slot** (`s3d_bind_vertex_words` /
+  `s3d_bind_index_words`): each entry records `unsigned slot`; when serial changes and the slot's entry
+  belongs to the current `c->slot`, rewrite the same UPLOAD buffer in place. Reuse must first wait on the
+  **exact fence of the submit that last wrote/read the buffer** (`SetEventOnCompletion(e->fence,
+  c->fenceEvent)`): waiting only for the slot's latest fence (or none) let the CPU overwrite mapped memory
+  the GPU was still reading -> intermittent `DEVICE_HUNG 0x887a0006`. First bind runs inside
+  `Context3D_submit_ex` before `s3d_draw` opens a batch, so the hit path sets `c2->pending = 1`
+  unconditionally.
+- **O(1) native uniform lookup**: `S3DNativeProg.varIdx[2][S3D_MAX_NRV]` filled during layout (-1 / slot
+  index), consulted first by `s3d_native_uniform` with a linear fallback.
+- **Cache sizing and fast paths**: `S3D_VBC_SLOTS` 2048 -> **16384**, `S3D_IBC_SLOTS` 512 -> **4096**;
+  contiguous dynamic streams use `memcpy` for de-interleave; `words == NULL` clears the stream. Seam
+  `NativeShaderRenderer._boundMask` unbinds stale instance streams (slots 3..6) from the previous mesh.
+- **Generated-C name cache**: monotonic `NativeProgram3D.uTag` plus `AsShaderUCacheEntry`
+  (`AS_SHADER_UCACHE_SIZE 8192`, key = program pointer + uTag + name); `as_shader_set_uniform_vec` /
+  `as_shader_bind_texture` hits skip reflection-table scans.
+
+Pins: 5 new `stage3d/perf-hot-paths` checks (exact fence wait / no diagnostic idle, ring-slot fields and
+capacities, unbind + memcpy fast path, varIdx, ucache + uTag). Full `node test.ts`: examples 368 pass / 0
+fail, unit 423/425 with the two pre-existing environment reds. Clean nyc-m36 native 28 s run, second
+window: `FRAME n=512 p50=17.00 p95=17.00 p99=18.00 max=107.00 over17ms=8`, HUD 60 fps, no `device lost`;
+web rebuild 17.35 MB / 78.3 s, `verify-web --only nyc-m36 --shots` PASS.
+
 ---
 
 ## 7. AS side (asaot3d) work list

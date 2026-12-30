@@ -8840,6 +8840,9 @@ export class SymbolTable {
           ['bindingBaseTypes', { type: { kind: 'array' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['bindingSizes', { type: { kind: 'array' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
           ['disposed', { type: { kind: 'bool' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
+          // Monotonic identity for the generated C uniform/texture slot cache: a
+          // recycled heap address must never hit the previous program's entry.
+          ['uTag', { type: { kind: 'int' }, init: null, visibility: 'public', owner: 'NativeProgram3D', isStatic: false, isConst: false }],
         ]),
         staticFields: new Map(),
         staticMethods: new Map(),

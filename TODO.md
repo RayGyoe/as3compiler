@@ -26110,3 +26110,37 @@ mouseUp → 0），所以 mouseDown 为 true、按住拖动中的 mouseMove 为 
 **验收**：`stage3d/program-pool`（门槛 ≥256）与 `stage3d/d3d-glue`（`S3D_DRAWS_PER_FRAME` ≥2048）全绿；
 `nyc-m36` 第二十八批 512 帧 `p50 23 ms`（反射开）/ 20 ms（反射关），无 `constant regions exhausted` /
 `device lost`；文档 `docs/zh-cn|en/native-shader.md` §6.27。
+
+## 阶段五百零六：D3D12 热路径第三轮 —— 流缓冲环槽复用 + 精确 fence + uniform 名称缓存（v0.4.487 → v0.4.488）
+
+`nyc-m36` 第三十二批性能修复：用户反馈原生 D3D12 帧率无法稳定 60（p50 30–31 ms / 27–29 fps）。
+实测 `s3d_wait_slot` 等待 0 ms（不是 GPU 背压），AS3 update 分段 base 1.4 + shadow 7.9 + refl 5.5 +
+sync 0.4 ms，主 pass 4.8 ms；C 侧 drain 1947 ms / vb 4567 ⇒ 每帧 7.6 个动态顶点流上传缓冲被新建 + 延迟
+释放（3.25 ms/帧 COM Release）。D3D12 热路径本轮五处：
+
+1. **动态上传缓冲按帧在飞环槽复用**：`S3DVBEntry` / `S3DIBEntry` 记 `unsigned slot`；serial 变化且
+   本槽条目属于当前 `c->slot` 时复用同一 UPLOAD buffer，否则才新建 + `s3d_defer_release`。
+   【DEVICE_HUNG 根因】复用前必须等**那一次提交的精确 fence**（`SetEventOnCompletion(e->fence,
+   c->fenceEvent)` + `WaitForSingleObjectEx`），不能只看「槽位的最新 fence」也不能直接覆盖——否则
+   CPU 覆写 GPU 仍在读的映射缓冲 ⇒ `GPU device lost 0x887a0006`。首次 bind 发生在
+   `Context3D_submit_ex` 里、`s3d_draw` 打开 batch 之前，故命中路径的 `c2->pending = 1` 必须无条件。
+2. **原生 uniform 查找 O(1)**：`S3DNativeProg.varIdx[2][S3D_MAX_NRV]` 在反射布局时填 -1 / 槽位索引，
+   `s3d_native_uniform` 先查表、未命中再线性回退。
+3. **顶点/索引缓存容量与拷贝快路径**：`S3D_VBC_SLOTS` 2048 → **16384**、`S3D_IBC_SLOTS` 512 → **4096**；
+   `s3d_bind_vertex_words` 对连续流用 `memcpy` 走去交错快径；`words == NULL` 真正解绑流。
+4. **生成 C 的 uniform/texture 名称 → 槽位缓存**：`NativeProgram3D.uTag`（单调递增，防堆地址复用
+   命中旧条目）+ `AsShaderUCacheEntry` open-addressed 表（`AS_SHADER_UCACHE_SIZE 8192`，键 =
+   程序指针 + uTag + 名称），`as_shader_set_uniform_vec` / `bind_texture` 命中后跳过反射表扫描。
+5. **seam 流解绑**：`NativeShaderRenderer` 用 `_boundMask` 解绑上一 mesh 用过而本 mesh 不用的
+   slot 3..6（实例流残留）。
+
+单测：`stage3d/perf-hot-paths` 补 5 条 pin（精确 fence 等待 / 无 diagnostic idle、环槽字段与容量、
+unbind 与 memcpy 快径、varIdx、ucache + uTag）；`stage3d/` 全组通过；全量 `node test.ts` 示例
+368 pass / 0 fail，单元 425 项 423 pass / 2 个既有环境红（`build/Yuv420HostManifest`、
+`emit/StringAccumulator`）。
+
+**验收**：`nyc-m36` 清除全部临时插桩后重编（`EXIT 0`）；28 s 运行第二窗口
+`FRAME n=512 p50=17.00 p95=17.00 p99=18.00 max=107.00 over17ms=8`、HUD `60 fps`、`rss 2314 MB`、
+无 `device lost`；web 重编 17.35 MB / 78.3 s、`verify-web --only nyc-m36 --shots` PASS（28 行 /
+1258×702 / 6.0 s / 317 KB）。反射剪裁（`CityReflection._skipInReflection`）与应用侧记录见
+`asaot3d` 第三十二批 / `three-api-design.md` §53.23。文档：`docs/zh-cn|en/native-shader.md` §6.28。
