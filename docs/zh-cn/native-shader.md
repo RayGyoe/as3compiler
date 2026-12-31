@@ -534,7 +534,7 @@ Metal 要求一次 pass 的所有附件采样数相同。**为什么 `generateMi
 | 链接的工具库 | 链接 `vendor/glslang`、`vendor/SPIRV-Cross`（宿主档案） | **不链接**（`shader_compiler.cc` 不编，wasm 里没有 SPIRV-Cross） |
 | 反射来源 | SPIRV-Cross 的 `spvc_*` 资源列表 | **驱动**：`glGetActiveUniform` / `glGetActiveAttrib`（链接后的 program） |
 | 槽位语义 | `spvc_compiler_msl_get_automatic_resource_binding`：`[[buffer(N)]]` / `[[texture(N)]]` | 同一语义：**按 (kind, stage) 各自从 0 编号**（见下） |
-| 上限 | **宿主暂存表**（不是 SPIRV-Cross 的 31）：松散 uniform **64 槽/stage、每槽 256 字节**；block Metal 16 / D3D12 8 / WebGL2 8 每 stage；采样器 16/stage。Metal 臂把每 stage 的全部松散 uniform 打包进**一个** `constant s3dLooseUniforms& [[buffer(0)]]`（成员位于 `slot*256` 字节），所以 31 项 buffer 表不再限制松散 uniform 个数；block 重编号到 buffer(1) 起（顶点阶段最多 22，给 `S3D_STREAM_BASE`(23) 之后的顶点流让路，见 §6.14 / §6.30） | 16 texture unit（两 stage **共享**一个全局 unit 命名空间）；松散 uniform 同样 64 槽 / 256 字节；block 8/stage |
+| 上限 | **宿主暂存表**（不是 SPIRV-Cross 的 31）：松散 uniform **Metal 64 / D3D12 128 / WebGL2 128 槽/stage、每槽 256 字节**；block Metal 16 / D3D12 8 / WebGL2 8 每 stage；采样器 16/stage。Metal 臂把每 stage 的全部松散 uniform 打包进**一个** `constant s3dLooseUniforms& [[buffer(0)]]`（成员位于 `slot*256` 字节），所以 31 项 buffer 表不再限制松散 uniform 个数；block 重编号到 buffer(1) 起（顶点阶段最多 22，给 `S3D_STREAM_BASE`(23) 之后的顶点流让路，见 §6.14 / §6.30） | 16 texture unit（两 stage **共享**一个全局 unit 命名空间）；松散 uniform 128 槽 / 256 字节；block 8/stage |
 
 `test/unit/native-shader.ts` 把这段契约钉成四条：wasm 接受该 feature、wasm 不编 `shader_compiler.cc`、
 wasm 不链 `glslang`/`SPIRV-Cross`、native 在有档案时仍编 shim。
@@ -698,7 +698,7 @@ kind/字节数、未知名字、短载荷、无后端四种表现）。D3D12 的
 
 | | 每 stage 槽位 | 每槽载荷 | 备注 |
 |---|---|---|---|
-| 松散 uniform | 64 | 256 字节（64 字） | `S3D_MAX_NATIVE_UNIFORM` / `S3D_MAX_NATIVE_PAYLOAD`；`setUniformFloats/Ints` 上限同步为 64；Metal/WebGL2/D3D12 三臂同值（web 阶段五百零一，Metal 阶段五百零九，见 §6.30） |
+| 松散 uniform | Metal 64 / D3D12 128 / WebGL2 128 | 256 字节（64 字） | Metal `S3D_MAX_NATIVE_UNIFORM`=64（`pack_msl_loose_uniforms` 与预编 shader_compiler 表绑定，本次不动）；D3D12 `S3D_MAX_NVAR`/`S3D_MAX_NRV` 64→128 且 `varIdx` 改 `short`、WebGL2 `S3D_MAX_NATIVE_UNIFORM` 64→128（批 38 v0.4.501，见下节）；单变量 payload 上限仍 64 字，`setUniformFloats/Ints` 仍限 64 字/次 |
 | uniform block | Metal 16 / D3D12 8 / WebGL2 8 | block 自身的字节数 | 见 §6.13；D3D12 落在 b8..b15（`S3D_MAX_BLOCKS 8`/stage）；Metal 重编号到 buffer(1) 起（顶点阶段 ≤ 22） |
 | 采样器 | Metal 16 / D3D12 16 / WebGL2 16（两 stage **共享** 16 个 GL unit） | — | WebGL2 按 stage 首尾相接铺开，超 16 报一次；D3D12 每 stage 一张 16 项的表，采样器堆 `64 × 2 × 16 = 2048` 描述符（阶段四百九十二把它从 8 拉到 16，见 §6.19） |
 
@@ -710,8 +710,7 @@ Metal 臂的松散 uniform **不再按 `[[buffer(N)]]` 逐个编号**：SPIRV-Cr
 整套绑定：`slots*256 ≤ 4 KB` 走 `setBytes`（内联进命令缓冲，无分配），更大则用 MTLBuffer 并在 dirty 时重建。
 uniform block 重编号到 buffer(1) 起（顶点阶段上限 22，避开 `S3D_STREAM_BASE 23` 之后的顶点流）。
 越界仍**报错**（`s3d_native_uniform` 返回 0，AS3 层抛异常），不是截断——早期版本「slot > 15 就静默 return」
-曾让一个 20 个松散 uniform 的城市着色器丢掉 4 个（含 `uExposure`），画面全黑且无任何报错。D3D 臂用更大的
-按名反射表（`S3D_MAX_NRV 64`），仍会拒绝越界与 `$Globals` 区域外的写入。
+曾让一个 20 个松散 uniform 的城市着色器丢掉 4 个（含 `uExposure`），画面全黑且无任何报错。D3D 臂用按名反射表（批 38 起 `S3D_MAX_NRV 128`），仍会拒绝越界与 `$Globals` 区域外的写入。
 
 ---
 
@@ -1110,6 +1109,25 @@ Stage3DApp frame error: Context3DNative.setUniform: the backend refused 'toneMap
 见该文件头注释），nyc-m36 这种 35-uniform 材质在 Metal 臂上同样会被拒——不是改一个宏能修的（要把松散 uniform 收进
 一个常量缓冲 / argument buffer）。本机没有 macOS 工具链无法验证，登记为已知限制。**（阶段五百零九已在 macOS/Metal
 上实测并把松散 uniform 打包进一个常量缓冲，修法与验收见 §6.30。）**
+
+#### 6.25.7 松散 uniform 表扩容至 128（D3D12/WebGL2）与 Stage3D/native 目标通道互斥（v0.4.501–v0.4.502，批 38）
+
+批 38 城市两级联 PCSS + 高度图远景阴影（shade）叠加 PMREM/DFG 后，延迟光照 FS 达到 **66 个 `$Globals` 变量 / 84 个 layout 槽**，
+超过 D3D12 的 `S3D_MAX_NVAR`/`S3D_MAX_NRV` 64 与 WebGL2 的 `S3D_MAX_NATIVE_UNIFORM` 64：D3D12 只打一次 warning 就截断 `nvar`，
+尾部 uniform（含阴影矩阵/开关）永远收不到写入。改动：
+
+1. **表容量**（v0.4.501）：D3D12 `S3D_MAX_NVAR`/`S3D_MAX_NRV` 64→128、`varIdx` 由 `signed char` 改 `short`（防 64..127 索引溢出），
+   WebGL2 `S3D_MAX_NATIVE_UNIFORM` 64→128（`2×128×256 B = 64 KB`/上下文）；**Metal 仍为 64**（与 `pack_msl_loose_uniforms` 预编表绑定，未改）。
+   单变量 payload 上限仍是 256 B（`S3D_MAX_NATIVE_PAYLOAD` 不变），本次扩的是**槽位数**而非单槽字节数。
+2. **Stage3D 与 native 渲染目标通道剥离**（v0.4.502）：三后端的原生绘制/clear 曾优先绑定 `nativeColors`/`nativeTarget`/`nativeColor`，
+   而 Stage3D `setRenderToTexture`/`setRenderToBackBuffer`（`s3d_set_render_target`/`_at`）只更新 `rtSlots`/`renderOverride`/`overrideRt`，
+   导致先调 `Context3DNative.setRenderTargets`、再切 Stage3D RT 画原生网格时可能仍画进旧 native RT。现统一「最后一次显式 RT 切换生效」：
+   Stage3D 切换先清空 native 目标集（D3D12 清 `nativeColors`/`nativeDepth`/`nativeMipLevel`，WebGL2 清 `nativeTarget`，Metal 清 `nativeColor`/`nativeDepth`），
+   并令 `nativeNColor = rtCount > 0 ? rtCount : 1`（使多输出原生程序绑定 Stage3D 多槽 MRT 时 `nativeProgNColor` 检查仍准确）；
+   D3D12 `s3d_native_set_targets_mip` 相应改为**先调** `s3d_set_render_target` **再写** native 字段（`n==0` 结束状态保持 `nativeColors` 全 NULL、`nativeNColor=1`）。
+3. **验证**：`native-shader/uniform-limits`、`stage3d/perf-hot-paths`（`varIdx` `short`）与新增 `native-shader/stage3d-target-detach` 单测全过
+   （`native-shader` 12/12、`stage3d` 35/35）；`probes/nyc-shadow` 加跨通道实测断言（先 `setRenderTargets` 画无关 RT 再跑级联 Stage3D pass），
+   D3D12 与 WebGL2 双端均 **30/30 PASS**，`nyc-deferred`（22/22）与 `nyc-post`（21/21）双端回归无损。
 
 #### 6.25.7 WebGL2 臂的程序池 16 → 128（阶段五百零二）
 

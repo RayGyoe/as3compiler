@@ -240,14 +240,18 @@ export function checkNativeShaderUniformLimits(): string[] {
     if (!new RegExp(`#define ${name} `).test(metal)) bad.push(`stage3d_glue.mm: ${name} is missing`);
     if (!new RegExp(`#define ${name} `).test(webgl)) bad.push(`stage3d_webgl.cc: ${name} is missing`);
   }
-  // Stage 501: the web table must stay as large as the D3D12 one (S3D_MAX_NRV 64).
-  // At 32 a nyc-m36 material (35 fragment uniforms: toneMappingExposure at slot 34)
-  // threw on every frame of the web page before any draw -- calls 0 tris 0 on screen.
-  if (!/#define S3D_MAX_NATIVE_UNIFORM 64\b/.test(webgl)) {
-    bad.push('stage3d_webgl.cc: S3D_MAX_NATIVE_UNIFORM must be 64 (the nyc-m36 probe pass needs 35 fragment uniforms; 32 threw every frame on the web page)');
+  // Batch 38 (v0.4.501): D3D12 and WebGL2 native uniform tables both hold 128 slots.
+  // Deferred lighting (PMREM + DFG + heightmap + 2-cascade PCSS + shade map) reaches
+  // 66 $Globals variables / 84 layout slots; 64 silently truncated the tail on both.
+  // varIdx indexes np->var by value, so it must stay wide enough for 128 entries.
+  if (!/#define S3D_MAX_NATIVE_UNIFORM 128\b/.test(webgl)) {
+    bad.push('stage3d_webgl.cc: S3D_MAX_NATIVE_UNIFORM must be 128 (two-cascade deferred lighting exceeds 64 fragment uniforms)');
   }
-  if (!/#define S3D_MAX_NRV 64\b/.test(d3d)) {
-    bad.push('stage3d_d3d.cc: S3D_MAX_NRV must stay 64 (the web table mirrors it)');
+  if (!/#define S3D_MAX_NRV 128\b/.test(d3d) || !/#define S3D_MAX_NVAR 128\b/.test(d3d)) {
+    bad.push('stage3d_d3d.cc: S3D_MAX_NRV and S3D_MAX_NVAR must be 128 (the web table mirrors it)');
+  }
+  if (!/short varIdx\[2\]\[S3D_MAX_NRV\];/.test(d3d)) {
+    bad.push('stage3d_d3d.cc: varIdx must be short so indices up to 127 fit with headroom');
   }
 
   // The AS3 layer turns both refusals into exceptions.
@@ -923,3 +927,41 @@ function checkNativeDepthSrvAndMrtClear(): string[] {
 }
 
 registerGroup('native-shader/depth-srv-mrt-clear', checkNativeDepthSrvAndMrtClear);
+
+export function checkNativeStage3dTargetDetach(): string[] {
+  const bad: string[] = [];
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+
+  // D3D12: Stage3D switch clears nativeColors/nativeDepth, native set writes them AFTER.
+  const d3sIdx = d3d.indexOf('void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {');
+  const d3Set = d3sIdx >= 0 ? d3d.slice(d3sIdx, d3sIdx + 3500) : '';
+  if (!/c->nativeColors\[i\] = NULL/.test(d3Set) || !/c->nativeDepth = NULL/.test(d3Set)) {
+    bad.push('stage3d_d3d.cc: s3d_set_render_target must clear nativeColors and nativeDepth so native draws do not hijack back to the old native set');
+  }
+  const d3nIdx = d3d.indexOf('int s3d_native_set_targets_mip(void* ctx');
+  const d3Nat = d3nIdx >= 0 ? d3d.slice(d3nIdx, d3nIdx + 4000) : '';
+  const d3CallIdx = d3Nat.lastIndexOf('s3d_set_render_target(ctx, colors[0]');
+  const d3AssignIdx = d3Nat.lastIndexOf('c->nativeColors[i] = (i < n)');
+  if (!(d3CallIdx >= 0 && d3AssignIdx > d3CallIdx)) {
+    bad.push('stage3d_d3d.cc: s3d_native_set_targets_mip must assign nativeColors AFTER s3d_set_render_target (which now detaches the native set)');
+  }
+
+  // WebGL2: Stage3D switch nulls nativeTarget (FBO selection checks nativeMode && nativeTarget).
+  const wIdx = webgl.indexOf('void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, int colorIndex) {');
+  const wSet = wIdx >= 0 ? webgl.slice(wIdx, wIdx + 2500) : '';
+  if (!/c->nativeTarget = NULL;/.test(wSet)) {
+    bad.push('stage3d_webgl.cc: s3d_set_render_target_at must clear nativeTarget on Stage3D target switches');
+  }
+
+  // Metal: native pass setup checks nativeColor[0] != nil; Stage3D switch must nil it.
+  const mIdx = metal.indexOf('void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {');
+  const mSet = mIdx >= 0 ? metal.slice(mIdx, mIdx + 3500) : '';
+  if (!/c->nativeColor\[i\] = nil/.test(mSet) || !/c->nativeDepth = nil/.test(mSet)) {
+    bad.push('stage3d_glue.mm: s3d_set_render_target must nil nativeColor and nativeDepth on Stage3D target switches');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/stage3d-target-detach', checkNativeStage3dTargetDetach);

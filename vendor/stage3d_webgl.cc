@@ -199,10 +199,10 @@ struct S3DNativeTarget {
 // on EVERY frame of the web page ("native uniform slot 34 is outside this seam's
 // 0..31 range"), the frame aborted before any draw and the city rendered nothing
 // (HUD: calls 0 tris 0) -- while the same program ran fine on D3D12. GL addresses
-// uniforms by name, so the ceiling is only this table: 2 * 64 * 256 B = 32 KB per
+// uniforms by name, so the ceiling is only this table: 2 * 128 * 256 B = 64 KB per
 // context. (The Metal arm still caps the fragment stage at 31 -- its buffer table
 // is shared with the vertex streams -- see native-shader.md 6.25.6.)
-#define S3D_MAX_NATIVE_UNIFORM 64
+#define S3D_MAX_NATIVE_UNIFORM 128
 #define S3D_MAX_NATIVE_PAYLOAD 256   // bytes; 64 floats = mat4[4] / vec4[16]
 
 // Cache of bindable offscreen FBOs per (color slots, w, h, isHalf). A fresh FBO on
@@ -1396,12 +1396,21 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
   S3DContext* c = (S3DContext*)ctx;
   (void)enableDepthAndStencil;  // the attachment is always allocated (see the header)
   GLuint t = (tex != NULL) ? (GLuint)(uintptr_t)tex : 0;
-  if (c->rtSlots[colorIndex] == t) return;
+  // Stage3D render target switch detaches any Context3DNative target set so native
+  // draws/clears bind overrideRt (or backbuffer) rather than stale nativeTarget.
+  const int hadNativeTarget = (c->nativeTarget != NULL) ? 1 : 0;
+  c->nativeTarget = NULL;
+  if (c->rtSlots[colorIndex] == t) {
+    c->nativeNColor = c->rtCount > 0 ? c->rtCount : 1;
+    if (hadNativeTarget) sk_gr_reset_context();
+    return;
+  }
   c->rtSlots[colorIndex] = t;
   int hi = 0;
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != 0) hi = i + 1;
   if (c->rtSlots[0] == 0) hi = 0;
   c->rtCount = hi;
+  c->nativeNColor = hi > 0 ? hi : 1;
   if (hi == 0) { c->overrideRt = NULL; sk_gr_reset_context(); return; }
   int w = 0, h = 0, isHalf = 0;
   for (int i = 0; i < c->rtTexN; i++) {

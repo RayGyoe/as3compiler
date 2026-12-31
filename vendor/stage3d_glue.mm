@@ -3169,6 +3169,11 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
   int hi = 0;
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != nil) hi = i + 1;
   c->rtCount = hi;
+  // Detach any Context3DNative set: native draws and clears check nativeColor[0].
+  for (int i = 0; i < 8; i++) { c->nativeColor[i] = nil; c->nativeColorFmt[i] = 0; }
+  c->nativeDepth = nil;
+  c->nativeMipLevel = 0;
+  c->nativeNColor = hi > 0 ? hi : 1;
 }
 
 // MRT（阶段四百五十四）：第 5 参 colorOutputIndex 的 slot 表入口（同 D3D 口径）。
@@ -3185,10 +3190,14 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
     }
   }
   if (c->rtSlots[colorIndex] != (id<MTLTexture>)tex) s3d_apply_pending_clear(c);
+  for (int i = 0; i < 8; i++) { c->nativeColor[i] = nil; c->nativeColorFmt[i] = 0; }
+  c->nativeDepth = nil;
+  c->nativeMipLevel = 0;
   c->rtSlots[colorIndex] = (id<MTLTexture>)tex;
   int hi = 0;
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != nil) hi = i + 1;
   c->rtCount = hi;
+  c->nativeNColor = hi > 0 ? hi : 1;
 }
 
 int s3d_rt_active_count(void* ctx) {

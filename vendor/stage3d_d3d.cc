@@ -188,8 +188,8 @@ static_assert(S3D_MAX_SMPLCFG * 2 * S3D_MAX_TEX <= 2048, "sampler heap exceeds D
 // `uFogColor`, `uExposure`) and the frame came out fogged to black: the offsets were
 // never resolved, the staged block kept its zeros, and smoothstep(0, 0, depth) is 1
 // everywhere. It matches S3D_MAX_NRV, the D3DReflect side of the same table.
-#define S3D_MAX_NVAR 64
-#define S3D_MAX_NRV 64
+#define S3D_MAX_NVAR 128
+#define S3D_MAX_NRV 128
 
 // ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) --------------
 // Storage images per compute program (HLSL register u0..u3), read-only storage
@@ -386,7 +386,7 @@ struct S3DNativeProg {
   UINT globalsSize[2];
   S3DNativeVar var[S3D_MAX_NVAR];      // slots the caller declared for this program
   int nvar;
-  signed char varIdx[2][S3D_MAX_NRV];  // (stage, slot) -> var[] index, -1 when unused
+  short varIdx[2][S3D_MAX_NRV];  // (stage, slot) -> var[] index, -1 when unused
   int layout;                          // the caller's layout has been declared
   int resolved;                        // var[].offset/bytes resolved against rv[]
   // M43: 1 when this reflection belongs to a compute program. A compute program
@@ -4376,7 +4376,7 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
   S3DNativeVar* v = NULL;
   S3DNativeProg* np = c->nr;
   if (np != NULL) {
-    const signed char vi = np->varIdx[st][slot];
+    const short vi = np->varIdx[st][slot];
     if (vi >= 0 && vi < np->nvar && np->var[vi].kind == 1 &&
         np->var[vi].stage == st && np->var[vi].slot == slot)
       v = &np->var[vi];
@@ -4509,17 +4509,22 @@ int s3d_native_set_targets_mip(void* ctx, void** colors, int ncolors, void* dept
       return 0;
     }
   }
-  c->nativeMipLevel = mipLevel;
-  c->nativeDepth = dtex;
+  // s3d_set_render_target detaches the native set, so run it FIRST and write
+  // the native set's fields afterwards (otherwise the native set is wiped by its
+  // own setup call). The n==0 end state keeps nativeColors all NULL and nativeNColor=1.
   if (n == 0) {
+    s3d_set_render_target(ctx, NULL, 0);
+    c->nativeMipLevel = mipLevel;
+    c->nativeDepth = dtex;
     for (int i = 0; i < 8; i++) c->nativeColors[i] = NULL;
     c->nativeNColor = 1;
-    s3d_set_render_target(ctx, NULL, 0);
     return 1;
   }
+  s3d_set_render_target(ctx, colors[0], (dtex == NULL && depth != NULL) ? 1 : 0);
+  c->nativeMipLevel = mipLevel;
+  c->nativeDepth = dtex;
   for (int i = 0; i < 8; i++) c->nativeColors[i] = (i < n) ? (S3DTexture*)colors[i] : NULL;
   c->nativeNColor = n;
-  s3d_set_render_target(ctx, colors[0], (dtex == NULL && depth != NULL) ? 1 : 0);
   return 1;
 }
 
@@ -5814,6 +5819,13 @@ double s3d_max_texture_memory(void) {
 void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
   if (ctx == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
+  // Stage3D setRenderToTexture/setRenderToBackBuffer claims the render target from
+  // any previous Context3DNative.setRenderTargets set: native draws and clears on
+  // native programs otherwise keep binding nativeColors/nativeDepth and never
+  // touch this Stage3D target (stale-attachment channel hijack).
+  for (int i = 0; i < 8; i++) c->nativeColors[i] = NULL;
+  c->nativeDepth = NULL;
+  c->nativeMipLevel = 0;
   if (tex != NULL) {
     S3DTexture* t = (S3DTexture*)tex;
     if (!s3d_revive_texture(c, t)) return;
@@ -5875,6 +5887,7 @@ void s3d_set_render_target(void* ctx, void* tex, int enableDepthAndStencil) {
   int hi = 0;
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != NULL) hi = i + 1;
   c->rtCount = hi;
+  c->nativeNColor = hi > 0 ? hi : 1;
 }
 
 // MRT（阶段四百五十四）：AIR 入口是 setRenderToTexture 的第 5 参 colorOutputIndex。
@@ -5888,6 +5901,9 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
     s3d_set_render_target(ctx, tex, enableDepthAndStencil);
     return;
   }
+  for (int i = 0; i < 8; i++) c->nativeColors[i] = NULL;
+  c->nativeDepth = NULL;
+  c->nativeMipLevel = 0;
   if (tex != NULL) {
     S3DTexture* t = (S3DTexture*)tex;
     if (!s3d_revive_texture(c, t)) return;
@@ -5902,6 +5918,7 @@ void s3d_set_render_target_at(void* ctx, void* tex, int enableDepthAndStencil, i
   int hi = 0;
   for (int i = 0; i < 4; i++) if (c->rtSlots[i] != NULL) hi = i + 1;
   c->rtCount = hi;
+  c->nativeNColor = hi > 0 ? hi : 1;
 }
 
 int s3d_rt_active_count(void* ctx) {

@@ -2609,8 +2609,8 @@ export function checkStage3dPerfHotPaths(): string[] {
     && bind.includes('} else if (offset == 0 && stride == components) {') && bind.includes('memcpy(dst, &words[(size_t)sv'),
     'Stage3D unbind clears the bound stream; contiguous dynamic streams take the bulk-copy fast path');
   // 4c. O(1) native uniform lookup (varIdx) and the generated-C name -> slot cache.
-  ok(/signed char varIdx\[2\]\[S3D_MAX_NRV\];/.test(d3d) && /memset\(np->varIdx, -1, sizeof np->varIdx\);/.test(d3d)
-    && /const signed char vi = np->varIdx\[st\]\[slot\];/.test(d3d),
+  ok(/short varIdx\[2\]\[S3D_MAX_NRV\];/.test(d3d) && /memset\(np->varIdx, -1, sizeof np->varIdx\);/.test(d3d)
+    && /const short vi = np->varIdx\[st\]\[slot\];/.test(d3d),
     'native uniform slot lookup goes through varIdx[stage][slot] with a linear fallback');
   ok(emit.includes('#define AS_SHADER_UCACHE_SIZE') && emit.includes('typedef struct { NativeProgram3D* p; int tag;')
     && emit.includes('static AsShaderUCacheEntry* as_shader_ucache_get')

@@ -542,7 +542,7 @@ language — translating it to MSL and then running it in a browser is a trip ar
 | Linked tool libs | links `vendor/glslang`, `vendor/SPIRV-Cross` (host archives) | **not linked** (`shader_compiler.cc` is not built; there is no SPIRV-Cross in wasm) |
 | Reflection source | SPIRV-Cross's `spvc_*` resource list | **the driver**: `glGetActiveUniform` / `glGetActiveAttrib` on the linked program |
 | Slot semantics | `spvc_compiler_msl_get_automatic_resource_binding`: `[[buffer(N)]]` / `[[texture(N)]]` | the same semantics: **numbered from 0 per (kind, stage)** (see below) |
-| Limits | the host's own staging table: **64 loose-uniform slots x 256 bytes per stage**, blocks 16 on Metal / 8 on D3D12 and WebGL2 per stage, 16 samplers per stage. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity: the Metal arm packs all loose uniforms of a stage into ONE `constant s3dLooseUniforms& [[buffer(0)]]` (members at `slot*256`), so the 31-entry buffer table no longer bounds their count; blocks are renumbered from buffer(1) (vertex stage at most 22, leaving `S3D_STREAM_BASE` 23+ to the vertex streams), see zh 6.14 / 6.30 | 16 texture units (both stages **share** one global unit namespace); 64 loose-uniform slots x 256 bytes; 8 blocks per stage |
+| Limits | the host's own staging table: **Metal 64 / D3D12 128 / WebGL2 128 loose-uniform slots x 256 bytes per stage**, blocks 16 on Metal / 8 on D3D12 and WebGL2 per stage, 16 samplers per stage. 31 is SPIRV-Cross's automatic-binding ceiling, **not** host capacity: the Metal arm packs all loose uniforms of a stage into ONE `constant s3dLooseUniforms& [[buffer(0)]]` (members at `slot*256`), so the 31-entry buffer table no longer bounds their count; blocks are renumbered from buffer(1) (vertex stage at most 22, leaving `S3D_STREAM_BASE` 23+ to the vertex streams), see zh 6.14 / 6.30 | 16 texture units (both stages **share** one global unit namespace); 128 loose-uniform slots x 256 bytes; 8 blocks per stage |
 
 `test/unit/native-shader.ts` pins this contract in four assertions: wasm accepts the feature, wasm does not
 build `shader_compiler.cc`, wasm does not link `glslang`/`SPIRV-Cross`, and native still builds the shim when
@@ -1116,6 +1116,26 @@ table with the vertex streams), so a 35-uniform material would be refused there 
 moved into one constant/argument buffer; there is no macOS toolchain on this host, so it is recorded as a known
 limitation rather than changed blind. **(Stage 509 fixed exactly that on macOS/Metal: the loose uniforms are packed
 into one constant buffer in `shader_compiler.cc` and bound at buffer(0); see 6.30.)**
+
+#### 6.25.7 Loose-uniform tables raised to 128 on D3D12/WebGL2, and Stage3D/native render-target channel detachment (v0.4.501-v0.4.502, batch 38)
+
+Batch 38's two-cascade PCSS plus height-map distant shade pushed the deferred lighting fragment shader to **66 `$Globals` variables /
+84 layout slots**, past the 64-slot tables on D3D12 (`S3D_MAX_NVAR`/`S3D_MAX_NRV`) and WebGL2 (`S3D_MAX_NATIVE_UNIFORM`). D3D12 printed one
+warning and truncated `nvar`, silently dropping tail uniforms (shadow matrices/toggles).
+
+1. **Capacity (v0.4.501)**: D3D12 `S3D_MAX_NVAR`/`S3D_MAX_NRV` 64 -> 128 with `varIdx` widened from `signed char` to `short` (indices 64..127),
+   WebGL2 `S3D_MAX_NATIVE_UNIFORM` 64 -> 128 (`2*128*256 B = 64 KB` per context). **Metal remains at 64** (coupled to the prebuilt
+   `pack_msl_loose_uniforms` table in `shader_compiler`). Per-uniform payload stays 256 bytes (`setUniformFloats/Ints` still max 64 words per call).
+2. **Render-target channel detachment (v0.4.502)**: native draws and clears on all three backends preferred binding the previous
+   `nativeColors` / `nativeTarget` / `nativeColor` (and `nativeDepth`) set, while Stage3D `setRenderToTexture` / `setRenderToBackBuffer`
+   only updated Stage3D slots. Switching back to a Stage3D render target and drawing native meshes could therefore write into the stale
+   native target set. Now the last explicit RT switch wins: Stage3D `s3d_set_render_target` / `_at` first detaches the native target set and
+   sets `nativeNColor = rtCount > 0 ? rtCount : 1` so multi-output native programs bound to Stage3D MRT slots pass the attachment-count check;
+   D3D12 `s3d_native_set_targets_mip` calls `s3d_set_render_target` **before** writing native fields (the `n==0` end state keeps `nativeColors` all NULL, `nativeNColor=1`).
+3. **Verification**: `native-shader` 12/12 and `stage3d` 35/35 unit groups pass (including new `native-shader/stage3d-target-detach` and the
+   updated `varIdx` `short` pin). `probes/nyc-shadow` gained a cross-channel runtime assertion (draw to an unrelated native target via
+   `setRenderTargets`, then run the cascade Stage3D pass and read back map0/map1); D3D12 and WebGL2 both pass **30/30**, with `nyc-deferred`
+   (22/22) and `nyc-post` (21/21) green on both backends.
 
 #### 6.25.7 The WebGL2 program pool 16 -> 128 (stage 502)
 
