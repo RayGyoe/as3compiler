@@ -3438,6 +3438,15 @@ static void s3d_write_srv(S3DContext* c, UINT index, S3DTexture* t) {
   D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
   sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   sd.Format = t->format;
+  // Depth resources carry a DSV format (D32_FLOAT / D16_UNORM / D24_UNORM_S8_UINT),
+  // which is illegal for CreateShaderResourceView: D3D12 returns E_INVALIDARG and
+  // the descriptor slot stays zeroed/stale. Shader reads of depth32f/depth16 via
+  // sampler2D must view the resource as the matching float R format instead.
+  if (t->isDepth) {
+    if (t->format == DXGI_FORMAT_D32_FLOAT) sd.Format = DXGI_FORMAT_R32_FLOAT;
+    else if (t->format == DXGI_FORMAT_D16_UNORM) sd.Format = DXGI_FORMAT_R16_UNORM;
+    else if (t->format == DXGI_FORMAT_D24_UNORM_S8_UINT) sd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+  }
   if (t->faces == 6) {
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
     sd.TextureCube.MipLevels = (UINT)-1;
@@ -3620,10 +3629,21 @@ int s3d_draw(void* ctx, int numTriangles) {
   // the reading that cannot lose the clear).
   if (c->clearPending && c->clearColor) {
     const float cc[4] = { c->clearR, c->clearG, c->clearB, c->clearA };
-    c->list->ClearRenderTargetView(s3d_rtv_cpu(c, s3d_rtv_for_mip(c, t, drawMip)), cc, 0, NULL);
-    // MRT：clear 作用于全部活跃附件（adl 实测：双 slot clear 蓝后单 oc draw
-    // 被丢，rt1 保留蓝）。
-    if (!c->nativeMode) {
+    if (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL) {
+      // Native MRT (Context3DNative.setRenderTargets): previously only colors[0]
+      // (renderOverride t) was cleared and the rtSlots loop was skipped, leaving
+      // G-buffer attachments 1..5 with stale pixels on background/sky texels.
+      // Clear EVERY native colour attachment at the live mip level.
+      for (int i = 0; i < c->nativeNColor; i++) {
+        S3DTexture* ct = c->nativeColors[i];
+        if (ct == NULL) continue;
+        const int cr = s3d_rtv_for_mip(c, ct, drawMip);
+        if (cr >= 0) c->list->ClearRenderTargetView(s3d_rtv_cpu(c, cr), cc, 0, NULL);
+      }
+    } else {
+      c->list->ClearRenderTargetView(s3d_rtv_cpu(c, s3d_rtv_for_mip(c, t, drawMip)), cc, 0, NULL);
+      // MRT：clear 作用于全部活跃附件（adl 实测：双 slot clear 蓝后单 oc draw
+      // 被丢，rt1 保留蓝）。
       for (int i = 1; i < c->rtCount; i++)
         if (c->rtSlots[i] != NULL && c->rtSlots[i]->rtvSlot >= 0)
           c->list->ClearRenderTargetView(s3d_rtv_cpu(c, c->rtSlots[i]->rtvSlot), cc, 0, NULL);

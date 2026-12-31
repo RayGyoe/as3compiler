@@ -2030,3 +2030,8 @@ AIR 已定义的 `Context3D.setRenderToTexture` / `Texture.uploadFromByteArray` 
 
 - **非数组 uniform 元素数恒为 1**：`setUniform4f` 给 `float`/`vec2`/`vec3` 传 16B（Metal/D3D 四槽字填充约定）时，`s3d_apply_native_uniforms` 原先按 `staged/comps` 推出 `n=4`/`n=2` 调 `glUniform1fv`/`glUniform2fv`，WebGL 对非数组 uniform 以 `INVALID_OPERATION` 拒绝，uniform 静默保留旧值。现非数组恒传 `1`，数组元素数夹在 `1..nativeSize`。钉：`native-shader/uniform-width`。
 - **单 mip 纹理上的 `MIPNEAREST`/`MIPLINEAR` 不再令纹理不完整**：原 `s3d_set_tex_params` 对 `m=1` 无条件设 `NEAREST_MIPMAP_NEAREST`（即便 `filter=linear`），又不设 `MAX_LOD`。在 WebGL2 下只有 level 0 的纹理配 mipmap `MIN_FILTER` 即 texture incomplete，`texture()` 与 `texelFetch()` 全返黑；而 D3D12 的 SRV 只有 1 层 mip 自动收敛到 level 0。现原生路径用 `s3d_set_native_tex_params`：`MIPNONE` 或非 mip 纹理上的 `MIPNEAREST` 回落非 mipmap `MIN_FILTER` 并设 `MAX_LOD=0`；`MIPNEAREST`/`MIPLINEAR` 尊重 `filter`（`LINEAR` → `LINEAR_MIPMAP_*`）并在多 mip 纹理上设 `MAX_LOD=1000`。钉：`native-shader/web-sampler-mip`。
+
+### Stage 516 补丁二（v0.4.500）：D3D12 深度纹理 SRV 格式与 native MRT 清屏
+
+- **深度纹理的 SRV 不再使用 DSV 格式**：`depth32f` 资源格式是 `D32_FLOAT`，直接拿它创建 `CreateShaderResourceView` 在 D3D12 会返回 `E_INVALIDARG`（debug layer 报错、槽位为空描述符），导致延迟光照里 `sampler2D` 采样 `depth32f` 读到 0 或脏值。现 `s3d_write_srv` 在 `t->isDepth` 时把 SRV 格式覆写为 `R32_FLOAT`（`D16_UNORM` → `R16_UNORM`，`D24_UNORM_S8_UINT` → `R24_UNORM_X8_TYPELESS`），与 DSV 共享同一底层资源内存、类型解释互不冲突。钉：`native-shader/depth-srv-mrt-clear`。
+- **native MRT 下 `Context3D.clear()` 清全部 `nativeColors` 附件**：原 `s3d_encode_draw` 只清 `renderOverride`（即 `nativeColors[0]`）并因 `if (!c->nativeMode)` 跳过了其余附件，6 路 G-buffer 的 1..5 号附件在背景像素保留未定义内容（`gSurface.a` 清屏 1 的约定被破坏）。现 native 分支按 `drawMip` 对全部 `nativeNColor` 个颜色附件逐一 `ClearRenderTargetView`（非 native 路径行为不变）。钉：`native-shader/depth-srv-mrt-clear`。

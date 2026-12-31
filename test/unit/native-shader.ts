@@ -906,3 +906,20 @@ function checkNativeWebSamplerMip(): string[] {
 }
 
 registerGroup('native-shader/web-sampler-mip', checkNativeWebSamplerMip);
+
+function checkNativeDepthSrvAndMrtClear(): string[] {
+  const bad: string[] = [];
+  const d3 = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const srv = fnSlice(d3, 'static void s3d_write_srv(');
+  if (!srv.includes('if (t->isDepth) {') || !srv.includes('sd.Format = DXGI_FORMAT_R32_FLOAT') || !srv.includes('sd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS')) {
+    bad.push('D3D12 native SRV: depth textures must override SRV format (D32_FLOAT -> R32_FLOAT, D24 -> R24_UNORM_X8_TYPELESS) for shader depth reads');
+  }
+  const cStart = d3.indexOf('if (c->clearPending && c->clearColor) {');
+  const cBlock = cStart >= 0 ? d3.slice(cStart, cStart + 1300) : '';
+  if (!cBlock.includes('c->nativeMode && c->nativeNColor > 0') || !cBlock.includes('s3d_rtv_for_mip(c, ct, drawMip)')) {
+    bad.push('D3D12 native MRT clear: clear() must ClearRenderTargetView every nativeColors attachment, not only nativeColors[0]');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/depth-srv-mrt-clear', checkNativeDepthSrvAndMrtClear);
