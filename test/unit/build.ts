@@ -4168,3 +4168,66 @@ function checkTracePolicy(): string[] {
   return bad;
 }
 registerGroup('unit: build/TracePolicy', checkTracePolicy);
+
+function checkWebAssetDelivery(): string[] {
+  const bad: string[] = [];
+  let ok = 0;
+  const check = (label: string, cond: boolean): void => {
+    if (cond) ok++; else { bad.push(label); console.log('FAIL  [web-asset] ' + label); }
+  };
+
+  const src = 'import flash.net.URLLoader;\nimport flash.net.URLRequest;\n' +
+    'var l:URLLoader = new URLLoader();\nl.load(new URLRequest("./assets/big/a.binz"));\n';
+  const c = generateC(parse(src)).c;
+  check('emitted C gates ./assets/ on __EMSCRIPTEN__ only',
+    /#if defined\(__EMSCRIPTEN__\)\s*if \(strncmp\(url, "http:\/\/", 7\) == 0 \|\| strncmp\(url, "https:\/\/", 8\) == 0 \|\| strncmp\(url, "\.\/assets\/", 9\) == 0\) \{\s*#else\s*if \(strncmp\(url, "http:\/\/", 7\) == 0 \|\| strncmp\(url, "https:\/\/", 8\) == 0\) \{\s*#endif/.test(c));
+
+  const d = mkdtempSync(join(tmpdir(), 'as3-preload-excl-'));
+  try {
+    mkdirSync(join(d, 'src'), { recursive: true });
+    writeFileSync(join(d, 'src', 'Main.as'),
+      'package { import flash.display.Sprite; public class Main extends Sprite { public function Main() {} } }\n');
+    writeFileSync(join(d, 'Test-app.xml'),
+      '<application xmlns="http://ns.adobe.com/air/application/51.1">' +
+      '<id>com.test.PreloadExcl</id><filename>Test</filename>' +
+      '<name>Test</name><initialWindow><content>Test.swf</content>' +
+      '<renderMode>direct</renderMode></initialWindow></application>\n');
+    writeFileSync(join(d, 'preload-excludes.txt'),
+      '# big trees fetched on demand\nassets/nyc/v2\n');
+    const prep = prepareAirApp(join(d, 'Test-app.xml'), 'Main', resolve(root, 'vendor'), true, null, join(d, 'out', 'web'));
+    const m = JSON.parse(readFileSync(prep.manifestPath, 'utf8')) as Record<string, unknown>;
+    const ex = (m['preload-excludes'] as string[]) ?? [];
+    const host = resolve(d, 'assets/nyc/v2').replace(/\\/g, '/');
+    check('preload-excludes.txt adds host subtree patterns to web manifest',
+      ex.includes(host) && ex.includes(host + '/**'));
+    check('preload-excludes.txt also adds staged-relative patterns',
+      ex.includes('assets/nyc/v2') && ex.includes('assets/nyc/v2/**'));
+
+    // Without the file (or with web=false) nothing extra is added.
+    const d2 = mkdtempSync(join(tmpdir(), 'as3-preload-noexcl-'));
+    try {
+      mkdirSync(join(d2, 'src'), { recursive: true });
+      writeFileSync(join(d2, 'src', 'Main.as'),
+        'package { import flash.display.Sprite; public class Main extends Sprite { public function Main() {} } }\n');
+      writeFileSync(join(d2, 'Test-app.xml'),
+        '<application xmlns="http://ns.adobe.com/air/application/51.1">' +
+        '<id>com.test.PreloadNoExcl</id><filename>Test</filename>' +
+        '<name>Test</name><initialWindow><content>Test.swf</content>' +
+        '<renderMode>direct</renderMode></initialWindow></application>\n');
+      writeFileSync(join(d2, 'preload-excludes.txt'), 'assets/nyc/v2\n');
+      const prepNative = prepareAirApp(join(d2, 'Test-app.xml'), 'Main', resolve(root, 'vendor'), false, null, join(d2, 'out', 'n'));
+      const mn = JSON.parse(readFileSync(prepNative.manifestPath, 'utf8')) as Record<string, unknown>;
+      check('preload-excludes.txt ignored for non-web targets',
+        (((mn['preload-excludes'] as string[]) ?? []).length) === 0);
+    } finally {
+      rmSync(d2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+
+  check('web as_app_dir uses MEMFS root so app:/ File paths stay absolute (#2004 regression)', c.includes('strcpy(as_app_dir_buf, "/")'));
+  console.log(`     [web-asset] ${ok} check(s) passed`);
+  return bad;
+}
+registerGroup('unit: build/WebAssetDelivery', checkWebAssetDelivery);

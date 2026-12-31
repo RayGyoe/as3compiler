@@ -1027,6 +1027,12 @@ JSON 文件，对标 TypePHP 的 `project.yml`，用于固定可复用、可版�
 | `timestamp-server` | string | Authenticode RFC 3161 时间戳服务，默认 `http://timestamp.digicert.com` |
 | `targets` | `{ native?, wasm? }` | **按目标覆盖块**（§4.1）：顶层字段为公共默认，`targets.<目标>` 块对**匹配的目标**整体替换其声明的字段，使一份清单可服务链接集互斥的多目标 |
 
+> **Web 大资源按需加载（阶段五百一十五，v0.4.497）**：`--air-app` 的 Web 构建若存在应用目录下的
+> `preload-excludes.txt`（每行一个相对 `dir` 的路径或 glob，`#` 注释与空行忽略），会把这些路径（及 `/**/` 子树）
+> 追加进 `preload-excludes`，不打进 `.data` FS 镜像。配合 AS3 里不带 `app:` 的显式相对 URL
+> `"./assets/..."`（仅 `__EMSCRIPTEN__` 下 `URLLoader` 走 `fetch()` 网络通道，浏览器按页面 URL 解析相对路径；
+> `app:/assets/...` 与原生路径行为完全不变），即可只按需下载被引用的文件，避免几十 MB 资产在启动时整包进 MEMFS。
+
 路径类字段（`sources` / `swc-paths` / `include-paths` / `link-paths` / `objects` / `preload-excludes` / `icon` / `air-icons` / `entitlements`）**相对清单文件所在目录解析**
 （与 TypePHP 的 YAML 路径规则一致）。示例见
 [`examples/skia-link.build.example.json`](../../examples/skia-link.build.example.json)：

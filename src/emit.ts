@@ -19138,7 +19138,16 @@ int as_snd_dyn_dispatch(void) {
     // whether the transfer can happen at all (native + ASC_HAVE_CURL) and reports
     // AS_JOB_ERR_UNSUPPORTED otherwise — the URL is never handed to fopen(), which
     // used to make a remote URL indistinguishable from a missing local file.
+    // On Emscripten, an explicit "./assets/..." URL is a browser-relative HTTP
+    // resource (fetch() resolves it against location.href), not a MEMFS file:
+    // large asset trees can stay out of the preloaded .data image via
+    // preload-excludes.txt and be fetched on demand. AIR scheme URLs (app:/,
+    // app-storage:/, file://) and all native relative paths are unchanged.
+    this.line('#if defined(__EMSCRIPTEN__)');
+    this.line('if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0 || strncmp(url, "./assets/", 9) == 0) {');
+    this.line('#else');
     this.line('if (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0) {');
+    this.line('#endif');
     this.indent++;
     this.line('net_req r; net__prepare_request(request, &r);');
     // Tagged as a flash.net target so the frame-boundary pre-pass dispatches this
@@ -20833,7 +20842,13 @@ static char* as_path_norm(const char* p) {
     this.line('// No executable path (a platform without one, or a probe that failed):');
     this.line('// "." is what this function returned unconditionally before, so a program');
     this.line('// that relied on CWD resolution keeps working.');
-    this.line('if (as_app_dir_buf[0] == \'\\0\') { as_app_dir_buf[0] = \'.\'; as_app_dir_buf[1] = \'\\0\'; }');
+    // On Emscripten the preloaded MEMFS root is '/' (dest 'assets' mounts at /assets);
+    // '.' here turned app:/ URLs into relative paths that File_new() rejects with #2004.
+    this.line('#if defined(__EMSCRIPTEN__)');
+    this.line('strcpy(as_app_dir_buf, "/");');
+    this.line('#else');
+this.line('if (as_app_dir_buf[0] == \'\\0\') { as_app_dir_buf[0] = \'.\'; as_app_dir_buf[1] = \'\\0\'; }');
+    this.line('#endif');
     this.indent--;
     this.line('}');
     this.line('return as_app_dir_buf;');

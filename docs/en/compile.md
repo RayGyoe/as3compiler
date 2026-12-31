@@ -1133,6 +1133,14 @@ kebab-case.
 | `timestamp-server` | string | Authenticode RFC 3161 timestamp service, default `http://timestamp.digicert.com` |
 | `targets` | `{ native?, wasm? }` | **Per-target override block** (§4.1): top-level fields are the shared default, and the `targets.<target>` block **replaces wholesale** the fields it declares for the **matching target**, letting one manifest serve multiple targets with mutually exclusive link sets |
 
+> **On-demand Web asset loading (stage 515, v0.4.497)**: for an `--air-app` web build, an optional
+> `preload-excludes.txt` beside the AIR descriptor (one path or glob relative to the descriptor directory per
+> line; `#` comments and blank lines ignored) appends those entries (and their `/**/` subtrees) to
+> `preload-excludes` so they stay out of the packed `.data` FS image. Combined with an explicit relative URL
+> `"./assets/..."` in `URLLoader` (only under `__EMSCRIPTEN__` it goes through the `fetch()` HTTP seam, resolved
+> by the browser against the page URL; `app:/assets/...` and native paths are unchanged), large asset trees
+> download on demand instead of inflating startup `.data` into MEMFS.
+
 Path-type fields (`sources` / `swc-paths` / `include-paths` / `link-paths` / `objects` / `preload-excludes` / `icon` / `air-icons` / `entitlements`)
 resolve **relative to the directory containing the manifest file** (same as TypePHP's YAML path rule). See
 [`examples/skia-link.build.example.json`](../../examples/skia-link.build.example.json):

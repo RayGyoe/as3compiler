@@ -26255,3 +26255,17 @@ demo 钉成 1800×1169，内容在 AIR 的 320 宽窗口里同样落在窗外，
 
 **验收证据**：`node --test test/unit/agent-cli.ts test/unit/diagnostics.ts test/unit/cli.ts test/unit/build.ts`、`npm run test:unit`、`npm run test:examples`
 与一次全量 `npm test > temp/stage514-full-test.log 2>&1` 日志落 `temp/`；`npm pack --dry-run` 核对 `skills`/`templates`/`llms.txt`/`AGENTS.md` 进包而 `examples/`/`vendor/` 不进。
+
+## 阶段五百一十五：Web 大资源按需加载 —— `./assets/` 相对 URL 走 `fetch()` 与 `preload-excludes.txt`（v0.4.496 → v0.4.497）
+
+> 来源：nyc-m36 对齐 slop-newyork@3c90d3d 需要 ~72 MB 二进制/贴图/烘焙资产；若沿用 `app:/assets/` 全量进 `.data`，
+> 浏览器启动必须整包下载并写入 MEMFS。平台语义边界：`app:/`、`app-storage:/`、`file://` 及原生所有路径保持原行为。
+
+- **`URLLoader` C 发射（`src/emit.ts`）**：`__EMSCRIPTEN__` 分支在 `http(s)://` 之外额外把 `./assets/` 前缀交给
+  `as_async_submit_http`（Web 即页面 `fetch()`，自动按文档 URL 解析相对路径）；非 Emscripten 分支生成的 `if` 条件逐字不变。
+- **`preload-excludes.txt`（`src/air-app.ts`）**：`--air-app` 的 Web 构建读取描述符同目录可选 `preload-excludes.txt`，
+  把每行相对路径展开为宿主绝对路径与虚拟相对路径（含 `/**` 子树），追加进 manifest `preload-excludes`。
+- **附带 Web 缺陷根修**：`as_app_dir()` 在 `__EMSCRIPTEN__` 原返回 `"."`（MEMFS 根实为 `/`），使 `new File("app:/...")`
+  转成相对路径后被 `File_new` 的绝对路径校验以 `#2004` 拒绝；现 Web 分支返回 `"/"`，native 分支不变。
+- **钉与文档**：`unit: build/WebAssetDelivery`（C 分支守卫、host/virtual 排除模式、非 Web 忽略）；`docs/{zh-cn,en}/compile.md`
+  `preload-excludes` 表后新增按需加载说明。

@@ -1310,6 +1310,20 @@ export function prepareAirApp(appXmlPath: string, mainClassOpt: string | null, v
   // Keep those same fonts out of the FS image: the page fetches them itself, so
   // the copy a preload root sweeps in is never read (see BuildConfig.preloadExcludes).
   const preloadExcludes = web ? fontUrls.map(escapeFnmatch) : [];
+  // App-local extra preload opt-outs (one relative path or glob per line, '#'
+  // comments allowed). Both the host path (emcc file_packager matches host
+  // source paths) and the staged virtual path are listed, so a directory entry
+  // excludes its whole subtree without relying on preload-root layout.
+  const preloadListPath = resolve(dir, 'preload-excludes.txt');
+  if (web && existsSync(preloadListPath)) {
+    for (const rawLine of readFileSync(preloadListPath, 'utf8').split(/\r?\n/)) {
+      const item = rawLine.trim();
+      if (item === '' || item.startsWith('#')) continue;
+      const hostPat = resolve(dir, item).replace(/\\/g, '/');
+      preloadExcludes.push(hostPat, hostPat + '/**');
+      if (!item.includes('*')) preloadExcludes.push(item, item + '/**');
+    }
+  }
   // Networking is detected from the app's own sources (see detectNetworking).
   // Native needs the vendored static curl on disk; saying so here beats letting
   // clang report a bare "'curl/curl.h' file not found" against a path the user
