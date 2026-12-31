@@ -880,3 +880,29 @@ export function checkNativeMipRegion(): string[] {
 }
 
 registerGroup('native-shader/mip-region', checkNativeMipRegion);
+
+function checkNativeUniformWidth(): string[] {
+  const bad: string[] = [];
+  const web = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const fn = fnSlice(web, 'static void s3d_apply_native_uniforms(');
+  if (!fn.includes('int uSize = c->nativeSize[stage][slot]') || !fn.includes('int n = uSize > 1 ? staged / comps : 1;') || !fn.includes('if (n > uSize) n = uSize;') || !fn.includes('int nm = uSize > 1 ? staged / comps : 1;')) {
+    bad.push('WebGL native uniforms: non-array uniforms must be uploaded with element count 1 (ignore 4-word Metal/D3D padding); array counts capped by nativeSize');
+  }
+  return bad;
+}
+
+registerGroup('native-shader/uniform-width', checkNativeUniformWidth);
+
+function checkNativeWebSamplerMip(): string[] {
+  const bad: string[] = [];
+  const web = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const fn = fnSlice(web, 'static void s3d_set_native_tex_params(');
+  if (!fn.includes('glTexParameterf(target, GL_TEXTURE_MAX_LOD, 0.0f)') || !fn.includes('m == 0 || (m == 1 && !hasMips)') || !fn.includes('GL_LINEAR_MIPMAP_NEAREST') || !fn.includes('c->rtTex[i].mips > 1')) {
+    bad.push('WebGL native samplers: MIPNONE must set MAX_LOD=0 and MIPNEAREST on 1-level textures must fall back to non-mipmap MIN_FILTER (no incomplete black textures)');
+  }
+  const bindFn = fnSlice(web, 'static void s3d_bind_native_textures(');
+  if (!bindFn.includes('s3d_set_native_tex_params(c, tgt, tex, f, w, m)')) bad.push('s3d_bind_native_textures must use native mip-aware sampler params');
+  return bad;
+}
+
+registerGroup('native-shader/web-sampler-mip', checkNativeWebSamplerMip);

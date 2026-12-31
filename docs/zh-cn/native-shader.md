@@ -2025,3 +2025,8 @@ AIR 已定义的 `Context3D.setRenderToTexture` / `Texture.uploadFromByteArray` 
 - [three.js r187 ShaderMaterial](https://threejs.org/docs/#api/en/materials/ShaderMaterial)
 - 本文引用的仓内事实：`src/symbols.ts:7556`（纹理格式）、`src/runtime.ts`（AGAL 翻译器）、
   `vendor/stage3d_{glue.mm,webgl.cc,d3d.cc}`（三端胶水）、`asaot3d/seam/asaot/three/{IRenderer,AGALRenderer}.as`。
+
+### Stage 516 补丁（v0.4.499）：WebGL 原生 uniform 宽度与单 mip 纹理采样器完整性
+
+- **非数组 uniform 元素数恒为 1**：`setUniform4f` 给 `float`/`vec2`/`vec3` 传 16B（Metal/D3D 四槽字填充约定）时，`s3d_apply_native_uniforms` 原先按 `staged/comps` 推出 `n=4`/`n=2` 调 `glUniform1fv`/`glUniform2fv`，WebGL 对非数组 uniform 以 `INVALID_OPERATION` 拒绝，uniform 静默保留旧值。现非数组恒传 `1`，数组元素数夹在 `1..nativeSize`。钉：`native-shader/uniform-width`。
+- **单 mip 纹理上的 `MIPNEAREST`/`MIPLINEAR` 不再令纹理不完整**：原 `s3d_set_tex_params` 对 `m=1` 无条件设 `NEAREST_MIPMAP_NEAREST`（即便 `filter=linear`），又不设 `MAX_LOD`。在 WebGL2 下只有 level 0 的纹理配 mipmap `MIN_FILTER` 即 texture incomplete，`texture()` 与 `texelFetch()` 全返黑；而 D3D12 的 SRV 只有 1 层 mip 自动收敛到 level 0。现原生路径用 `s3d_set_native_tex_params`：`MIPNONE` 或非 mip 纹理上的 `MIPNEAREST` 回落非 mipmap `MIN_FILTER` 并设 `MAX_LOD=0`；`MIPNEAREST`/`MIPLINEAR` 尊重 `filter`（`LINEAR` → `LINEAR_MIPMAP_*`）并在多 mip 纹理上设 `MAX_LOD=1000`。钉：`native-shader/web-sampler-mip`。

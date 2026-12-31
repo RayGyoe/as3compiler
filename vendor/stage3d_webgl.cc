@@ -659,6 +659,40 @@ static void s3d_set_tex_params(GLenum target, int f, int w, int m) {
                            : ((m == 1) ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR));
 }
 
+
+// Native-shader sampler state on one bound 2D texture. Unlike s3d_set_tex_params
+// (shared with AGAL whose sampler cache keys on f/w/m), this also honours the
+// texture's allocated mip count and resets GL_TEXTURE_MAX_LOD explicitly:
+//  - m=0 (MIPNONE) clamps MAX_LOD to 0 like D3D12, so explicit textureLod never reads
+//    an unuploaded mip and only level 0 is required for completeness.
+//  - MIPNEAREST keeps the caller's mag/min texel filter choice (LINEAR means
+//    linear filtering WITHIN the selected mip, not NEAREST_MIPMAP_NEAREST).
+//  - MIPNEAREST/MIPLINEAR on a level-0-only texture must fall back to the non-mipmap
+//    MIN_FILTER (plus MAX_LOD=0): on WebGL2 a mipmap MIN_FILTER on a texture whose
+//    levels are not all present makes it texture-incomplete, and every texture()
+//    AND texelFetch() on it returns (0,0,0,1) instead of reading level 0 like D3D12.
+static void s3d_set_native_tex_params(S3DContext* c, GLenum target, GLuint tex, int f, int w, int m) {
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, (w == 1) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+  glTexParameteri(target, GL_TEXTURE_WRAP_T, (w == 1) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+  if (target == GL_TEXTURE_CUBE_MAP) glTexParameteri(target, GL_TEXTURE_WRAP_R, (w == 1) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+  glTexParameteri(target, GL_TEXTURE_MAG_FILTER, (f == 1) ? GL_NEAREST : GL_LINEAR);
+  int hasMips = (target == GL_TEXTURE_CUBE_MAP) ? 1 : 0;
+  if (target != GL_TEXTURE_CUBE_MAP) {
+    for (int i = 0; i < c->rtTexN; i++) {
+      if (c->rtTex[i].id == tex) { hasMips = c->rtTex[i].mips > 1 ? 1 : 0; break; }
+    }
+  }
+  if (m == 0 || (m == 1 && !hasMips)) {
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, (f == 1) ? GL_NEAREST : GL_LINEAR);
+    glTexParameterf(target, GL_TEXTURE_MAX_LOD, 0.0f);
+  } else if (m == 1) {
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, (f == 1) ? GL_NEAREST_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_NEAREST);
+    glTexParameterf(target, GL_TEXTURE_MAX_LOD, 1000.0f);
+  } else {
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, (f == 1) ? GL_NEAREST_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameterf(target, GL_TEXTURE_MAX_LOD, 1000.0f);
+  }
+}
 // Apply the recorded sampler state to one bound texture (cached: sampler state
 // lives on the texture object in GL, so a steady state issues no GL calls).
 static void s3d_apply_sampler(S3DContext* c, GLuint tex, int unit) {
@@ -2516,16 +2550,24 @@ static void s3d_apply_native_uniforms(S3DContext* c) {
       // next one. A scalar/vec3 is routinely uploaded as 4 words (the padding Metal
       // wants), so the integer division simply drops that padding.
       int staged = c->nativeUniformLen[stage][slot] / 4;
+      // Element count for a NON-array uniform must always be 1, even when the caller
+      // staged 4 words (setUniform4f on float/vec2/vec3, the 16-byte padding Metal/D3D
+      // slots want). staged/comps turned that padding into glUniform1fv(loc, 4, ...)
+      // on a scalar, which WebGL rejects with INVALID_OPERATION on a non-array and
+      // silently leaves the uniform at its previous value.
+      int uSize = c->nativeSize[stage][slot] > 0 ? c->nativeSize[stage][slot] : 1;
       if (comps == 16 || comps == 9) {
-        int nm = staged / comps;
+        int nm = uSize > 1 ? staged / comps : 1;
         if (nm < 1) nm = 1;
+        if (nm > uSize) nm = uSize;
         if (comps == 16) glUniformMatrix4fv(loc, nm, GL_FALSE, f);
         else glUniformMatrix3fv(loc, nm, GL_FALSE, f);
         continue;
       }
       if (comps < 1 || comps > 4) comps = 4;
-      int n = staged / comps;
+      int n = uSize > 1 ? staged / comps : 1;
       if (n < 1) n = 1;
+      if (n > uSize) n = uSize;
       if (base == ASC_SHADER_BASE_INT || base == ASC_SHADER_BASE_BOOL) {
         const GLint* v = (const GLint*)f;
         switch (comps) {
@@ -2579,7 +2621,7 @@ static void s3d_bind_native_textures(S3DContext* c) {
         int f = c->nativeSampler[stage][slot][0];
         int w = c->nativeSampler[stage][slot][1];
         int m = c->nativeSampler[stage][slot][2];
-        s3d_set_tex_params(tgt, f, w, m);
+        s3d_set_native_tex_params(c, tgt, tex, f, w, m);
         c->texStateN = 0;
         dirty = 1;
       }
