@@ -856,7 +856,7 @@ static void s3d_wait_slot(S3DContext* c, int slot) {
 // reset its allocator and start recording. Called by the first draw of a batch.
 static int s3d_batch_begin(S3DContext* c) {
   if (c->listOpen) return 1;
-  if (c->list == NULL) return 0;
+  if (c->list == NULL || c->device == NULL || c->queue == NULL || c->alloc[c->slot] == NULL) return 0;
   s3d_drain_releases(c);
   const int idx = c->slot;
   s3d_wait_slot(c, idx);
@@ -867,6 +867,16 @@ static int s3d_batch_begin(S3DContext* c) {
   c->lastSrvTable.ptr = 0;
   c->lastSmpTable.ptr = 0;
   c->lastDescKey = 0;
+  // Native SRV/sampler tables cache GPU descriptor handles pointing into THIS
+  // batch's descriptor ring slice (srvCursor resets to srvSlotBase per batch).
+  // Keeping them across batches reused a stale block that later batches (or
+  // compute/mipgen s3d_srv_block_n calls) could overwrite later, handing this
+  // batch another draw's SRVs. Rebind from current nativeTex once per batch.
+  c->lastNativeDescKey = 0;
+  c->lastNativeSrv[0].ptr = 0;
+  c->lastNativeSrv[1].ptr = 0;
+  c->lastNativeSmp[0].ptr = 0;
+  c->lastNativeSmp[1].ptr = 0;
   c->boundRT = NULL;
   c->boundN = 0;
   for (int i = 0; i < 4; i++) c->boundRTs[i] = NULL;
@@ -1597,6 +1607,7 @@ static int s3d_ensure_zero_buf(S3DContext* c);
 // them was the label (the image never changed) -- the very symptom stage3d_glue.mm
 // records for Metal in its own header.
 static ID3D12PipelineState* s3d_select_pso(S3DContext* c, S3DProg* pr) {
+  if (c->device == NULL) return NULL;
   const int dsNeeded = s3d_ds_needed(c);
   unsigned streamSig = 0;
   unsigned divSig = 0;
@@ -2016,6 +2027,7 @@ void s3d_destroy(void* ctx);
 static void s3d_cprog_release(S3DCProg* cp);   // M43 compute program slot (defined with the compute channel)
 
 static int s3d_ensure_cb(S3DContext* c, int slot, int isFragment, UINT need) {
+  if (c->device == NULL) return 0;
   ID3D12Resource** slotRes = isFragment ? &c->fcBuf[slot] : &c->vcBuf[slot];
   void** slotMap = isFragment ? &c->fcMap[slot] : &c->vcMap[slot];
   const UINT have = isFragment ? c->fcBytes : c->vcBytes;
@@ -2300,6 +2312,7 @@ int s3d_resize(void* ctx, int width, int height) {
 // bounded by 2x on a 4 KB floor. A freed entry keeps its index so the `ub` fields in
 // S3DStream stay valid.
 static S3DUploadBuf* s3d_ubuf_new(S3DContext* c, UINT bytes) {
+  if (c->device == NULL) return NULL;
   int slot = -1;
   for (int i = 0; i < c->nubuf; i++) if (c->ubuf[i].res == NULL) { slot = i; break; }
   if (slot < 0) {
@@ -2358,6 +2371,7 @@ static int s3d_ubuf_bound(S3DContext* c, ID3D12Resource* res) {
 }
 
 static S3DUploadBuf* s3d_acquire_upload(S3DContext* c, UINT bytes) {
+  if (c->device == NULL || c->queue == NULL || c->fence == NULL) return NULL;
   if (bytes == 0) return NULL;
   const uint64_t done = c->fence != NULL ? c->fence->GetCompletedValue() : ~(uint64_t)0;
   S3DUploadBuf* best = NULL;
@@ -2495,6 +2509,7 @@ int s3d_bind_vertex_words(void* ctx, int stream, const void* key, unsigned seria
                           int bytes4, int sv, int nv) {
   if (ctx == NULL || stream < 0 || stream >= S3D_MAX_STREAMS) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  if (c->device == NULL || c->queue == NULL || c->fence == NULL) return 0;
   if (words == NULL) {
     // Stage3D unbind: the slot no longer feeds any draw. Clear the live pointer
     // (the cache entry keeps ownership of the upload resource).
@@ -2698,6 +2713,7 @@ int s3d_bind_index_words(void* ctx, const void* key, unsigned serial,
                          const uint32_t* data, int numIndices) {
   if (ctx == NULL || key == NULL || data == NULL || numIndices <= 0) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  if (c->device == NULL || c->queue == NULL || c->fence == NULL) return 0;
   if (s3d_env("ASC_S3D_DUMP")) {
     unsigned mx = 0;
     for (int q = 0; q < numIndices; q++) if (data[q] > mx) mx = data[q];
@@ -2845,6 +2861,7 @@ int s3d_upload_index(void* ctx, const uint32_t* data, int numIndices) {
 int s3d_upload_constants(void* ctx, int isFragment, const double* data, int count) {
   if (ctx == NULL || count <= 0 || data == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  if (c->device == NULL || c->queue == NULL || c->fence == NULL) return 0;
   const UINT need = (UINT)count * 4u;
   if (need > S3D_CB_REGION) {
     // Loud, never silent (AGENTS.md 2.5): a file this large cannot fit one region,
@@ -3468,6 +3485,7 @@ static UINT s3d_smp_block(S3DContext* c, unsigned long long key) {
 int s3d_draw(void* ctx, int numTriangles) {
   if (ctx == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  if (c->device == NULL || c->list == NULL || c->queue == NULL || c->fence == NULL) return 0;
   if (numTriangles <= 0) return 0;
 
   // AIR fidelity: a mip-filtered sampler (miplinear/mipnearest) on a texture that
@@ -4034,6 +4052,7 @@ int s3d_native_use(void* ctx, const char* vs, const char* fs, int ncolor,
 // The AGAL bump allocator is shared on purpose: the two channels never draw at the
 // same time, and one allocator means a region cannot be live for both.
 static int s3d_native_upload_globals(S3DContext* c) {
+  if (c->device == NULL || c->queue == NULL || c->fence == NULL) return 0;
   const int slot = c->slot;
   for (int st = 0; st < 2; st++) {
     const int isFrag = (st == 1);
@@ -4315,7 +4334,7 @@ int s3d_native_uniform(void* ctx, int stage, int slot, const float* f, int nfloa
 }
 
 void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex) {
-  if (ctx == NULL || tex == NULL) return;
+  if (ctx == NULL) return;
   S3DContext* c = (S3DContext*)ctx;
   if (stage < 0 || stage > 1 || slot < 0 || slot >= S3D_MAX_TEX) {
     fprintf(stderr, "stage3d_d3d: native texture stage %d slot %d is outside this seam's "
