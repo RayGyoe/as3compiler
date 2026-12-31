@@ -50,7 +50,7 @@ ActionScript 源码 (.as)
   └────────────────┘
 ```
 
-关键分工（见 [`AGENTS.md`](../../../.talkmed-agentpilot/AGENTS.md) §2.8）：
+关键分工（见工作区根 `../../../.talkmed-agentpilot/AGENTS.md`（不在本 git 仓库内）§2.8）：
 
 | 模块 | 职责 |
 |---|---|
@@ -109,7 +109,10 @@ Options:
                  keeps the source tree free of build output
   --run          run the compiled output after building
   --cc <name>    C compiler to use (default: cc)
-  --target <t>   native (default) | wasm (WASI)
+  --target <t>   native (default) | wasm (WASI) | ios (iOS 模拟器 / 真机)
+  --ios-device   --target ios: 配对的真机 iPhone（替代模拟器）
+  --ios-headless --target ios: 控制台程序（运行后退出，非 UIKit 窗口应用）
+  --ios-window   --target ios: 链接 SDL2+Skia 窗口臂（与 --ios-headless 互斥）
   --package <p>  raw (default) | app | dmg | exe | xcode-project | android-project | web (browser)
   --manifest <f> build manifest JSON (extra sources / include / link libs)
   --air-app <xml> AIR app descriptor: generate bootstrap + build manifest
@@ -135,7 +138,7 @@ Options:
   --extdir <dir> where the .ane packages an --air-app descriptor declares live
                  (repeatable; replaces the default <appDir>/ext-aot then
                  <appDir>/lib then <appDir>/ext-folder — see docs/zh-cn/ane.md §3.6)
-  --as-class-path <dir> --air-app: an EXTRA source root compiled alongside src/, so a
+  --as-class-path <dir> --air-app 专用（非 --air-app 报错）: EXTRA source root alongside src/, so a
                  library shared by several apps lives in one place (repeatable; paths
                  are cwd-relative; a class declared under two roots is an error, never
                  last-wins — see §3.5.2)
@@ -156,14 +159,22 @@ Options:
   -w             shorthand for --cflag -w (silence warnings)
   --debug-info   keep DWARF: add -g to every backend and stop stripping it from the
                  default wasm build (default: off — artifacts carry no debug info; see §4.3)
+  --member-gaps  诊断扫描：一次收集全部缺失成员与参数个数缺口（替换为占位 null；必须配
+                 --dry，绝不发布其产物）。stderr 输出 === AS3_GAPS === 块（等价 AS3_MEMBERGAPS=1）
   --dry          emit C and print the compile command without compiling
   -V, --version  print the compiler version (read from package.json) and exit
   -h, --help     show this help
 ```
 
 `as-aot --version`（或 `-V` / `version` 子命令）打印编译器版本——版本**只有一个来源**
-（`package.json`，`doctor` 报告的头行也带它），报 bug 时请先把它带上。出错时 stderr 只印一行
-错误信息；要连 Node 堆栈一起看（那是报**编译器自身**的 bug 时需要的）设 `AS3_TRACE=1`。
+（`package.json`，`doctor` 报告的头行也带它），报 bug 时请先把它带上。出错时 stderr **首行**仍是原
+红色错误行（`err.message` 一字不改）；其后可能追加独立的黄色 **`hint: ...`** 行，覆盖 top5 高频坑：
+asaotui `too many arguments` 两组工厂签名、`Array` 四方法缺失及通用 undefined method/property/field
+（所有此类提示末尾附精确短语 `rerun with --member-gaps --dry to list all missing members at once`）、
+`Function(x)` 改写 `value as Function`、隐式 coercion 到 `int` 提示 `var x;` 默认 int 应改 `var x:*;`、
+主类推导失败提示显式 `--main-class pkg.Main`。多文件 parse 失败还会单独打一行 **`  in <abs-file>`**。
+`--air-app` 每次重写清单会往 stderr（非 stdout）打一行 dim `note:` 提示。
+要连 Node 堆栈一起看（报**编译器自身** bug 时需要的）设 `AS3_TRACE=1`。`--json` **仅 `doctor` 可用**。
 
 开关写错时，那一行会**给出下一步**而不只是重复你敲的名字：与某个真开关相近（`--versoin`、
 `--feat`）直接提示 `did you mean --version?`；差得太远（`--sss`）则指向 `as-aot --help`。
@@ -171,6 +182,28 @@ Options:
 而只是**以 `-` 开头**的值（`--opt -O3`、`-D FOO=-1`）仍算值。
 
 ### 3.1 基本编译
+
+#### Agent 推荐回路：先 `--member-gaps --dry` 一次拿全缺口
+
+默认 codegen 遇到**第一个**缺失成员/参数个数错误就停。加 `--member-gaps --dry`（或旧环境变量
+`AS3_MEMBERGAPS=1`）可在**一轮**内收集全部缺口，stderr 末尾输出排序去重的 `=== AS3_GAPS ===` …
+`=== /AS3_GAPS ===` 块。
+
+```bash
+# 普通构建只编译显式列出的全部 .as（-o 指到 temp/，避免源码目录散落中间产物）：
+node src/index.ts /abs/util.as /abs/main.as --member-gaps --dry -o "$PWD/temp/scan/app"
+# 缺口清空后正常编译运行：
+node src/index.ts /abs/util.as /abs/main.as -o "$PWD/temp/app" --run
+node src/index.ts --air-app /abs/app.xml --main-class pkg.Main --member-gaps --dry -o "$PWD/temp/app/A"
+```
+
+**务必把 `--member-gaps` 与 `--dry` 配对**：它为继续分析会把缺失成员替换成占位 `null`，产出的 C 只供诊断、
+不可链接或发布。普通构建把列出文件合并成**同一个顶层脚本**——入口写顶层语句，不要写 `function main()`
+（改名为 `asc_user_main` 且不会作为入口调用）。起手模板用 `templates/` 下的
+[`templates/hello-console`](../../templates/hello-console)（控制台自检 `SELFTEST OK`）和
+[`templates/air-window`](../../templates/air-window)（纯 AIR 窗口，AOT 与 `mxmlc`/`adl` 双兼容），不要直接抄
+`examples/` 回归探针（354+ 个，参数藏在 `test/examples.ts` 的 `EXAMPLE_ARGS`）。英文 agent 指南见
+[`skills/as3-aot/SKILL.md`](../../skills/as3-aot/SKILL.md)。
 
 ```bash
 # 编译：生成同名 .c 并产出可执行文件（默认输出 = 去掉 .as 后缀的路径）
@@ -398,6 +431,9 @@ as-aot app.as --air-app app.xml --features none     # 清空（见下：会把�
   复活一个过期的生成值（一个已被去掉的宏、一个旧的链接库）就是一次静默的错误构建。这两个例外表达的是
   **用户的显式选择**、不是推导出来的事实（描述符里没有它们的位置，源码里也推不出来），且各自有独立的
   清除手段：`--features none` 清增强集合，`--gpu-backend auto` 清后端。
+- 每次 `--air-app` 运行都会往 **stderr** 打印 dim `note:`（含 `carried over: features, gpu-backend`，绝不进
+  stdout）。`extra-roots` **不继承**（生成器也不写出它）：每次在 CLI 传 `--extra-roots`，或放进单独手写的
+  `--manifest` overlay JSON 的 `"extra-roots"` 字段。
 
 #### 3.4.3 图片解码的 SVG 通道也是 opt-in 宏（`ASC_USE_SVG`）
 
@@ -566,7 +602,7 @@ AIR 描述符的 `<windows>` 里确实有同类先例 —— `<maxD3D>` 选择 D
 
 ##### 五种情况会被**拒绝**，而不是「开了但什么都不变」
 
-按 [`../AGENTS.md`](../../../AGENTS.md) §1.5/§2.5：一个看起来生效、实际没生效的开关比没有开关更糟。
+按 [`AGENTS.md`](../../../.talkmed-agentpilot/AGENTS.md)（父工作区文件，不在本仓库内）§1.5/§2.5：一个看起来生效、实际没生效的开关比没有开关更糟。
 
 | 情况 | 报错要点 |
 |---|---|
@@ -967,7 +1003,7 @@ JSON 文件，对标 TypePHP 的 `project.yml`，用于固定可复用、可版�
 | `defines` | string[] | 预处理宏（→ `-D`） |
 | `c-flags` | string[] | **原样透传**给 C/C++ 编译器的旗标（`--cflag <f>` / `-w` 的清单写法）。落在**每一个**编译步骤与链接步骤上（C 源、C++ 胶水层、链接），位置在对象与 `-l` 库**之前**（`-Wl,--as-needed` 这类链接旗标对顺序敏感）。**不做白名单**：编译器不认的旗标必须让构建**响亮的失败**——那正是「旗标真的到了编译器」的唯一证据。默认空 ⇒ 不写就与以前的产物逐字节相同。顶层 append（CLI 与清单可并存）、`targets.<目标>` 块 replace（按 §4.1 的规则） |
 | `features` | string[] | **具名增强开关**（§3.4.2），如 `["svg"]`。默认空。未知名字报错；开了会在构建横幅里点名，不开则产物与 `adl` 同构。`--features` 在 CLI 侧是**替换**整个集合（`-D` 才是追加） |
-| `extra-roots` | string[] | **额外闭包根**（§3.5.1）：只被 `getDefinitionByName("…")` 等**字符串**命名、因而没有 AST 引用边的类 FQN（如 `["asaot.three.NativeShaderRenderer"]`）。只把名字塞进根集合，不解析路径、不展开语义；去重；同名类不存在时**忽略不报错**。由 `--air-app --extra-roots <fqns>` 写入，**只允许出现在顶层**。不写该字段的构建**逐字节不变** |
+| `extra-roots` | string[] | **额外闭包根**（§3.5.1）：只被 `getDefinitionByName("…")` 等**字符串**命名、因而没有 AST 引用边的类 FQN（如 `["asaot.three.NativeShaderRenderer"]`）。只把名字塞进根集合，不解析路径、不展开语义；去重；同名类不存在时**忽略不报错**。适用于手写 `--manifest` 文件/overlay，**只允许出现在顶层**。生成的 `<Main>.build.json` **不会**写出它，且下次重写后读取前即抹掉手改值——`--air-app` 每次运行请从 CLI 传 `--extra-roots`。不写该字段的构建**逐字节不变** |
 | `gpu-backend` | `"auto" \| "d3d12" \| "gl"` | Windows 的**窗口 GPU 后端**（§3.4.6），缺省不写 = `auto`（D3D12）。由 `--air-app --gpu-backend` 写入，**只允许出现在顶层**（写进 `targets.<目标>` 块报错：后端由描述符与宿主共同决定，不是按目标分层的量）。不写该字段的构建**逐字节不变**。它与 `defines` **交叉校验**：`gl` 必须带 `ASC_RENDER_GL=1`、`d3d12` 必须带 `ASC_RENDER_D3D=1`，两个宏同时出现直接报错 |
 | `objects` | string[] | 预编译 `.o` 直接加入链接 |
 | `frameworks` | string[] | macOS 框架（→ `-framework X`，Skia 的 CoreText/CoreGraphics 后端需要）。**只在 `darwin` + `target=native` 上发射**：其他宿主静默丢弃（不报错），因此同一份清单可以同时写着 `Cocoa`/`Metal` 与 `gdi32`（后者走 `link-libs` 的 `${win:}`，见 §4.1.1）；以前在 Windows 上它们会被当成**输入文件**丢给链接器，报 `lld-link: could not open 'Cocoa'` |
@@ -1661,4 +1697,4 @@ Retina 高清渲染（`ASC_DISPLAY_HIGH=1`）：
 - [`release-packaging.md`](release-packaging.md) — `.app` / DMG / Windows `.exe` 发布打包、签名与公证
 - [`win32.md`](win32.md) — Windows 原生后端（`<architecture>` 位宽、`vendor/provision/windows.ps1`、Skia D3D12 直连 GPU、首跑核对清单）
 - [`skia.md`](skia.md) — 渲染后端（Skia 光栅化 + wasm 字体注入）
-- [`AGENTS.md`](../../../.talkmed-agentpilot/AGENTS.md) — 开发规范（§2.9 构建与链接）
+- `../../../.talkmed-agentpilot/AGENTS.md`（父工作区文件，不在本 git 仓库内）— 开发规范（§2.9 构建与链接）

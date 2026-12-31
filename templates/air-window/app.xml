@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<application xmlns="http://ns.adobe.com/air/application/51.0">
+  <id>com.example.aotwin</id>
+  <versionNumber>1.0</versionNumber>
+  <filename>AotWin</filename>
+  <initialWindow>
+    <content>AotWin.swf</content>
+    <title>AOT Window Template</title>
+    <visible>true</visible>
+    <width>640</width>
+    <height>360</height>
+    <resizable>true</resizable>
+    <renderMode>cpu</renderMode>
+  </initialWindow>
+</application>

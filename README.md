@@ -1,5 +1,11 @@
 # A native AOT compiler for ActionScript 3
 
+> **Using this compiler to write an app?** Start at [`AGENTS.md`](AGENTS.md) → [`skills/as3-aot/SKILL.md`](skills/as3-aot/SKILL.md) and copy from [`templates/`](templates/) (`hello-console`, `air-window`), not from `examples/` regression probes.
+> **CLI quick wins:** run `--member-gaps --dry` first to list all missing members at once; stderr adds yellow `hint:` lines for common errors and a `note:` when `<Main>.build.json` is rewritten (only `features` and `gpu-backend` carry over).
+> **npm vs git checkout:** `npm i -g as3compiler` ships `dist/`, `docs/`, `skills/`, `templates/`, `AGENTS.md`, `llms.txt` — no `examples/` and no `vendor/`. Skia/window/Stage3D/audio builds and `examples/` paths below need a **git checkout**.
+> **Cross-repo UI / 3D:** load sibling skills `../asaotui/skills/asaotui/SKILL.md` / `../asaot3d/skills/asaot3d/SKILL.md` alongside `as3-aot`; workspace skill links (`.claude/skills`, `.qoder/skills` using `../../` relative paths) are in [`AGENTS.md`](AGENTS.md).
+> **Developing the compiler?** Citations like `AGENTS.md §2.x` in this README/docs refer to the Chinese dev spec in the **parent workspace** `.talkmed-agentpilot/AGENTS.md` (outside this git repo), not this repo's root `AGENTS.md`.
+
 Compile ActionScript 3 source code **ahead-of-time (AOT) into native machine code**, producing native executables — while keeping the AS3 syntax you already know.
 
 Design philosophy: the compiler frontend only handles
@@ -45,7 +51,7 @@ archive. Assembly and measurements: [`ios.md`](docs/en/ios.md).
 
 "Generating a single readable `.c`" is the **default form** (simple to build, easy to read), not a law against linking third-party libraries:
 when implementing heavy lifting such as graphics (skia/cairo/SDL), the correct approach is to **link** mature libraries (`-lskia`) rather than hand-rolling rasterization.
-See "Build & Linking" and AGENTS.md §2.9.
+See "Build & Linking" and compiler-development spec §2.9 (`.talkmed-agentpilot/AGENTS.md` in the parent workspace, outside this repo).
 
 "Readable" is not only about layout: a real 414k-line product file now compiles with **0 warnings**
 under clang's **default** warning set (it used to produce 725). Every one of those used to mark a place
@@ -64,16 +70,17 @@ stripping. In a **source checkout** the equivalent is `node src/index.ts ...` / 
 
 `dist/` is generated before publishing by `scripts/build-dist.ts` (wired to `prepare`, so `npm pack` / `npm publish` run
 it) — it converts `src/*.ts` to `.js` verbatim with Node's own `module.stripTypeScriptTypes()`, zero third-party
-dependencies (AGENTS.md §3.1). **It is not optional**: Node refuses to strip types for files under `node_modules`
+dependencies (compiler-development spec §3.1, `.talkmed-agentpilot/AGENTS.md` in parent workspace). **It is not optional**: Node refuses to strip types for files under `node_modules`
 (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`, a permanent loader restriction rather than a version gate), so pointing
 `bin` back at `src/index.ts` makes **every** install crash on first run. The conversion blanks annotations in place
 (line numbers map 1:1 onto `src/`, so stack traces still name the source), and the emitted C is **byte-identical** to
 running the `.ts` directly.
 
-**The npm package ships the compiler only** (`dist/` + `docs/`, about 2 MB compressed); it does **not** include the
-third-party prebuilt libraries under `vendor/` (Skia / SDL2 / curl / sqlite) — plain C and WASI targets do not need them,
-and only graphics / windowing / audio / networking / Stage3D targets do. Those libraries come with the **source checkout**;
-`as-aot doctor` reports exactly what is missing (item, suggested command, remediation), and the recipes for rebuilding or
+**The npm package ships the compiler plus docs/skills/templates** (`dist/`, `docs/`, `skills/`, `templates/`, `AGENTS.md`,
+`llms.txt`), but **does not include `examples/` or the third-party prebuilt libraries under `vendor/`** (Skia / SDL2 / curl /
+sqlite). Plain C and WASI targets do not need `vendor/`; graphics / windowing / audio / networking / Stage3D targets do,
+so those examples (and every `examples/...` command in this README) require a **git checkout** run with the right cwd or
+absolute paths. `vendor/` libraries come with the **source checkout**; `as-aot doctor` reports exactly what is missing (item, suggested command, remediation), and the recipes for rebuilding or
 re-downloading them live in [`vendor/provision/`](vendor/provision/README.md); external fixtures are listed in
 [`examples/EXTERNAL-FIXTURES.md`](examples/EXTERNAL-FIXTURES.md).
 
@@ -122,6 +129,14 @@ as-aot examples/web/hello-web.as --manifest examples/web/hello-web.build.json
 
 > Full compilation instructions (CLI arguments, build manifest JSON, multi-target backends, WASI toolchain) are in
 > [`compile.md`](docs/en/compile.md).
+
+**Before your first build of new code**, run `as-aot files... --member-gaps --dry -o "$PWD/temp/scan/app"` to collect all
+missing members and call-arity gaps in one `=== AS3_GAPS ===` block (always pair `--member-gaps` with `--dry` — it uses
+placeholder `null`s and its C must not be linked). Plain builds compile **exactly** the `.as` files you list into one
+top-level script (entry = top-level statements, not `function main()`); `--as-class-path` is `--air-app`-only, and
+`--air-app` rewrites `<Main>.build.json` every run carrying over only `features` and `gpu-backend` (pass `--extra-roots`
+via CLI every time or via a separate `--manifest` overlay). Ready-to-copy minimal apps: [`templates/hello-console`](templates/hello-console)
+and [`templates/air-window`](templates/air-window) (only in source checkouts / npm `templates/`, never `examples/`).
 
 Supports multiple targets and linking third-party libraries:
 

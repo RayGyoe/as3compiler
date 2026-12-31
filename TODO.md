@@ -26203,3 +26203,55 @@ demo 钉成 1800×1169，内容在 AIR 的 320 宽窗口里同样落在窗外，
 > **2026-12-30 追加（阶段五百一十二：web 键盘输入接线，v0.4.494）**：**新登记 0 行 / 改写 1 行 / 移出 1 行** ⇒ 按表内实际行数重数，主表 **95 → 94 行**（`未开始` **65** / `部分完成` **19** / `调研完成` **2** / 已修·销账类 **8**；历史注记不改动）。**移出 1 行**：「web 目标键盘未接线」——`vendor/web_glue.cc` 已把 DOM `keydown`/`keyup`/`blur`（注册在 `EMSCRIPTEN_EVENT_TARGET_WINDOW`）接入既有 `on_key` 通道，`keyCode` 对齐 `flash.ui.Keyboard`（Meta→15、逗号/括号等 Windows VK 码与 `Keyboard.LEFTBRACKET=219` 等同源）、`charCode` 取 `e.key` 布局字符，`keyDown` 后立即在 `g_on_key` 通道发 `"textInput"` 并由 `sk_window_text_take` 同步排入 `Stage_dispatchText`（`preventDefault` 经 `as_key_text_suppressed` 生效），含 `229` IME 键放行、修饰键重复折叠、Tab/方向键阻止默认滚动、`window.blur` 补发 `keyUp` 防卡键；真 Chrome CDP 驱动 `examples/web/keyboard-web.as` 逐项实测通过（`unit: text-input/WebKeyboard` 结构钉 + `docs/zh-cn/html5-web.md` §3.8）。**改写 1 行**：「web 目标合成事件未接」收窄为 IME marked-text/提交路径专属（非 IME 普通键入已通）。
 
 > **2026-12-30 追加（阶段五百一十三：G41 light 文本快路径在 Windows 反向慢 ~20× 修复，v0.4.495）**：`vendor/skia_text_glue.cc` 的 `sk_g42_nominal_glyph` 原逐字符调 `SkFont::unicharToGlyph`，Windows 直落 `IDWriteFontFace::GetGlyphIndices(count=1)`（≈9.3 µs/字）：50 字 light 整形 0.475 ms vs SkParagraph 0.025 ms，asaotui `frame-perf` `all:300` p50 104 ms、`all:1000` 超时、`probes/perf` `layout` 61.7 ms。修法：每个整形字体建 128 项 ASCII glyph-id 表（建字时一次 `unicharsToGlyphs(128)` 批量取），回调查表、非 ASCII 才回落 `unicharToGlyph`；修后 0.012 ms / 17 ms / 33 ms / 4.7 ms。钉子 `unit: display/TextLightNominal`（5 项，换回原码 4 项红），文本族示例 25/25。文档：`docs/{zh-cn,en}/skia.md` §8.6。**主表登记行不变**。
+## 阶段五百一十四：Agent 使用方入口 —— `--member-gaps` 旗标、错误 `hint:` 提示、最小模板与 `as3-aot` Skill（v0.4.495 → v0.4.496）
+
+> 目标读者从「编译器开发者」扩到「用编译器写应用的 Agent / 用户」：不读百万字节 README/TODO 和源码也能一次写对。
+> 本轮只做**使用侧轻量配合**（`err.message` 一字未改，`test/unit/diagnostics.ts` 期望零修改）与文档/模板/Skill。
+
+**1. CLI 与诊断配合（A1）**：
+- 正式布尔旗标 `--member-gaps`（`KNOWN_FLAGS` + `Options` + `parseArgs` 三处同步，`unit: cli/ArgErrors` 双向一致钉通过），
+  在 codegen 前 `enableMemberGaps()`（设 `process.env.AS3_MEMBERGAPS = '1'` 并挂退出时 `=== AS3_GAPS ===` … `=== /AS3_GAPS ===`
+  汇总打印，原环境变量用法完全兼容）。推荐用法 `--member-gaps --dry`：一次列出 ≥2 个未定义方法，占位 `null` 只进 `--dry`
+  诊断 C、不进真实链接。`--help` 补 `ios` target、`--ios-device/--ios-headless/--ios-window`、`--member-gaps`、`--extra-roots`
+  不结转说明、`--as-class-path` 标明 `--air-app ONLY`、`.build.json` 每次重写只结转 `features`/`gpu-backend` 说明、`Examples:`
+  可复制命令块与 `docs/en/enhancements.md` 指针；`--json` 明确仍只属 `doctor`（`usage()` 仍以 `.join('\n');` 结尾）。
+- 新纯函数 `src/hints.ts::hintForError(msg)`，顶层 catch 在红色错误行之后向 stderr 追加独立黄色 `hint: ...` 行（绝不改 `err.message`）。
+  覆盖 top5：① `too many arguments` → asaotui `button/checkbox/menu/select/toast/textField` 只收 `(opts)` 与
+  `column/row/box/card/overlay` 收 `(opts, children)` 两组签名及外层 `column` 指向误导读内层行内子工厂；② `undefined Array method`
+  四方法（指出 `Vector` 有 `forEach/map/filter` 或改索引循环）与所有 `undefined method/property/field`（含真实文案
+  `undefined static String method` / `undefined field '...' on class` / `undefined property '...' on superclass`）末尾统一附精确短语
+  `rerun with --member-gaps --dry to list all missing members at once`；③ `Function(x)` 与 coercion 到 `Function` → `value as Function`；
+  ④ 隐式 coercion 到 `int` 用保守措辞 `if this variable was declared with \`var x;\`` 提示改 `var x:*;`；⑤ 主类推导失败 → 显式
+  `--main-class pkg.Main`（推导只认唯一字面名 `Main.as`）。保留 backtick / JSON.stringify / `.as` ENOENT / package 函数 import 提示。
+- 多文件 `parse` 循环 `try/catch`：stderr 独立一行 `  in <abs-file>`，`err.message` 不变。
+- `src/air-app.ts` 写 `<Main>.build.json` 后 stderr 输出 `note: <file> is regenerated on each --air-app build (carried over: features, gpu-backend; ...)`（stdout 零污染）；
+  修正 `:1384` 注释。实测核清：`airManifest` 不把 `extra-roots` 写进生成清单，手改 `extra-roots` 在下次重写后、读取前就被抹掉；
+  CLI `--extra-roots` 在 `computeReachable` 前并入 `cfg.extraRoots` 有效；单独手写 `--manifest overlay.json`（含 `extra-roots`）在生成清单之后应用同样有效。
+- 新单测 `test/unit/agent-cli.ts`（`unit: cli/AgentUx`）钉住 `KNOWN_FLAGS` 一致、`--help` 新条目、`--member-gaps --dry` 多缺口与 env 兼容、
+  上述全部 hint 映射及精确尾句、真实 CLI hint / parse `  in` 行、`.build.json` stderr note 不污染 stdout、`extra-roots` 手改被吞而 CLI/overlay 保留
+  （用真实字符串 `getDefinitionByName` 类验证 C 内存在性，临时目录结束清理）。`test/unit/diagnostics.ts` 未改。
+
+**2. 最小模板（A2，放 `templates/` 绝不放 `examples/`）**：
+- `templates/hello-console/`（`main.as` 顶层语句 + `var s:*` + 断言 + `SELFTEST OK`、`util.as` 默认包 `Greeter` 类、`build.sh` 显式多文件列表
+  `-o as3compiler/temp/templates/hello-console/app --run`）：实测 AOT exit 0 且打印 `SELFTEST OK`。
+- `templates/air-window/`（`<filename>AotWin</filename>`、`renderMode=cpu`、`src/pkg/Main.as` 纯 AIR `Sprite`：`ADDED_TO_STAGE` 设 `NO_SCALE`/`TOP_LEFT`、
+  画矩形 + `TextField` 并 `System.output("BOOT OK\n")`；`build.sh` 支持 `aot` 与 `air`（`AIRSDK_HOME` 下 `mxmlc` + `airglobal.swc`），产物全落 `temp/`）：
+  实测 AOT 构建 0、跑 7s timeout `124` 输出 `BOOT OK` 且无 `#1009`/`#1063`；`mxmlc` 构建 AIR SWF 成功、`adl` 限时 8s 运行捕获 stdout 含 `BOOT OK`（同样 `124` 预期 kill）。
+- `.gitignore` 增加 `templates/**/*.build.json` 等模板产物忽略规则。所有模板文件**逐字**内嵌进 `SKILL.md` 第 3 节（脚本校验 byte 相等）。
+
+**3. `skills/as3-aot/`、探针与路由（A3）**：
+- `skills/as3-aot/SKILL.md`（英文，≤13 KB 按字节实测）按统一 8 段骨架；四个 reference：
+  `references/errors.md`（`Seen | Cause | Write` 表 + `--member-gaps` 盲区）、`references/cookbook.md`（已实测配方）、
+  `references/air-app-and-manifests.md`（根目录/软链/`extra-roots` 实测/manifest overlay/`mxmlc`/`adl`）、`references/api-subset.md`。
+- `scripts/probe-subset.ts`：只读内存 `lex`/`parse`/`generateC` 验证 27 项真值（`?.` 拒、`??`/`for each`/`namespace`/`dynamic class` 支持、`enum`/反引号拒、
+  Array 四方法拒 vs map/filter/includes/sortOn 与 Vector forEach/map/filter 支持、`var x;` int 而参数/字段默认 `*`、`Function(x)` 拒/`as Function` 过、
+  尾逗号 AOT 接受、`Date.now()` 未实现而 `new Date().getTime()` 可用等），`--check` 退出码 0。
+- 根 `AGENTS.md`（英文路由表 + `.claude/skills`/`.qoder/skills` `../../` 相对软链恢复命令 + 底部独立 "Developing this compiler" 节指向工作区
+  `../.talkmed-agentpilot/AGENTS.md` 并说明不在本 git 仓库内）、`CLAUDE.md`（单行 `@AGENTS.md`）、`llms.txt`；`README.md`/`README-CN.md` H1 下 5 行路由框并修正 npm 包内容/示例说明。
+- 定点纠偏：`docs/{en,zh-cn}/as3-semantics.md` 的 `dynamic` 行（旧文误写 `dynamic not supported`，实际通用 `dynamic class` 已支持）；
+  `docs/{en,zh-cn}/embed.md` §4 行与 §7 加现状更正（阶段 124 起默认传递闭包、只对 `keptFiles` 跑 `collectEmbeds`，旧整包表保留为历史基线并标 `--all-sources` 条件）；
+  `docs/{en,zh-cn}/compile.md` 同步 `--member-gaps`/hints/`ios`/模板与 `.build.json` 说明、修正「出错 stderr 只一行」旧句与指向悬空 `../../../AGENTS.md` 的坏链。
+- `package.json` `version` → `0.4.496`，`files` 增加 `skills`、`templates`、`llms.txt`、`AGENTS.md`；`npm run build:dist` 更新 `dist/`（`dist/` 被 `.gitignore` 忽略、不入 git）并实测 `dist/index.js`。
+
+**验收证据**：`node --test test/unit/agent-cli.ts test/unit/diagnostics.ts test/unit/cli.ts test/unit/build.ts`、`npm run test:unit`、`npm run test:examples`
+与一次全量 `npm test > temp/stage514-full-test.log 2>&1` 日志落 `temp/`；`npm pack --dry-run` 核对 `skills`/`templates`/`llms.txt`/`AGENTS.md` 进包而 `examples/`/`vendor/` 不进。

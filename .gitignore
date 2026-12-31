@@ -217,3 +217,12 @@ examples/ane/asaot.dll
 # friends): per-user editor/workspace config, never a build input, and rewritten by the
 # IDE on every open -- the same category as .DS_Store and **/xcuserdata/ above.
 .idea/
+
+# Agent templates: build outputs and generated manifests all point into temp/,
+# except --air-app writes <filename>.build.json beside the template app.xml.
+# Keep those and any stray compiler intermediates out of the source tree.
+templates/**/*.build.json
+templates/**/*.c
+templates/**/*.o
+templates/**/build/
+templates/**/app

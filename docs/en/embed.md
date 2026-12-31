@@ -84,7 +84,7 @@ lexer → parser → parser keeps `[Embed(...)]` as Metadata.named / Field.metad
 | Semi-transparent pixels | AIR un-premultiplies the RGB of semi-transparent pixels before storing them in **bitmapData** (measured to be a definite function of `(c,a)`, but not a clean premultiply/un-premultiply pair); we store **straight-through ARGB**. Opaque pixels are pixel-for-pixel identical |
 | Embedded audio | A real `Sound` subclass is generated, decoding handed to the audio backend; in a build **without** an audio backend `loadCompressedDataFromByteArray` returns −1 ⇒ `#2068` (different from AIR's behavior when a device is present, but this is a backend capability, not `[Embed]` semantics) |
 | Rejection set | `.txt`/`.svg`/`.wav`/`application/xml` are rejected just like AIR; an unknown extension/`mimeType` also **errors loudly** and lists the supported set (§1.5, never silent) |
-| **Compile scope = the whole `src/`** | We do **no reachability analysis**: every `.as`'s `[Embed]` under `<appRoot>/src` is packed in (including **other demos**' resources) and **survives into the output**; `mxmlc`/`adl` compile **transitively**, handling only reachable classes' `[Embed]`. Knock-on consequence: a bad `[Embed]` in an unreachable class makes us **fail at compile time**. Measurement and criteria in **§7**; registered in `TODO.md`'s leftover table |
+| **Compile scope under `--air-app`** | Since **stage 124** default `--air-app` compiles the **transitive closure** from `--main-class` (`computeReachable` in `src/reach.ts`, plus SWC bases and `--extra-roots`), so **unreachable classes' `[Embed]` are NOT expanded or packed** (matching `mxmlc`/`adl`). `--all-sources` restores the old whole-`src/` face (where unreachable `[Embed]`s do get packed and can fail the build); plain builds compile only the explicitly listed `.as` files. Classes named only by strings need `--extra-roots` on every CLI run (see **§7**) |
 | Sound's `extract`/`id3` | Depends on audio-backend capability, see `docs/en/audio.md` |
 
 ## 5. Usage
@@ -111,13 +111,22 @@ text.
   binding helpers), `test/unit/embed.ts` (source-level nails, 3 groups).
 
 
-## 7. Compile Scope: Whose Embeds Get Packed (a Known Deviation)
+## 7. Compile Scope: Whose Embeds Get Packed
+
+> **Status update (stage 124+, supersedes the stage-122 measurements below):** default `--air-app` now
+> computes the main class's **transitive closure** (`computeReachable`, `src/index.ts`) and runs
+> `collectEmbeds` **only on `keptFiles`** — unreachable classes' `[Embed]`s are neither expanded nor packed,
+> and `kept` replaces the old `485 sources` whole-tree face (stage-124 A/B recorded `485→165` sources and
+> `40→6` embeds on `Basic_SkyBox`). Pass `--extra-roots` on the CLI for classes named only by strings (it is
+> NOT carried in the regenerated `.build.json`). `--all-sources` (or plain whole-tree builds) reproduces the
+> old behaviour described below. The tables and byte counts below are retained as the **historical stage-122
+> baseline** that motivated stage 124.
 
 **The AIR side compiles transitively**: `mxmlc` starts from the main class (`-source-path+=src` + `$MAIN_SRC`)
 and handles only `[Embed]` in **reachable classes** (`src/air-app.ts`'s script comment says this too:
 "AIR/mxmlc compiles transitively from the main class").
 
-**We compile the whole package**: `--air-app`'s `walk(srcDir)` pulls **every** `.as` under `<appRoot>/src` into
+**Historical stage-122 behaviour (now only with `--all-sources`)**: we compiled the whole package: `--air-app`'s `walk(srcDir)` pulls **every** `.as` under `<appRoot>/src` into
 the compile (excepting only `SKIP_FILES` and the reverse-domain directories `com/org/net`), with **no
 reachability analysis**; `src/index.ts`'s `collectEmbeds` runs the embed expansion over **every** parsed file ⇒
 **every** `[Embed]` becomes a resource. Both away3d-core main programs therefore get
@@ -162,7 +171,7 @@ Compare against **SWF size** (AIR's transitively-compiled output carries only it
 
 If all 40 resources were meant to go in, any single SWF should be ≥4.6 MB.
 
-### Knock-on Consequence: a Bad `[Embed]` in an Unreachable Class Fails Our Compile
+### Historical Knock-on Consequence (with `--all-sources` only): Bad `[Embed]` in Unreachable Classes
 
 If a class in **another** demo (or one nobody calls at all) has an `[Embed]` pointing at a nonexistent file, an
 `adl` build is fine (that class is not in the closure), while we **fail loudly**. This is a **fidelity gap**

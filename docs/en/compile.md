@@ -119,8 +119,11 @@ Options:
                  keeps the source tree free of build output
   --run          run the compiled output after building
   --cc <name>    C compiler to use (default: cc)
-  --target <t>   native (default) | wasm (WASI)
+  --target <t>   native (default) | wasm (WASI) | ios (iOS Simulator / device)
   --package <p>  raw (default) | app | dmg | exe | xcode-project | android-project | web (browser)
+  --ios-device   --target ios: paired physical iPhone instead of Simulator
+  --ios-headless --target ios: console program (runs and exits), not a UIKit app
+  --ios-window   --target ios: link SDL2+Skia window arm (excludes --ios-headless)
   --manifest <f> build manifest JSON (extra sources / include / link libs)
   --air-app <xml> AIR app descriptor: generate bootstrap + build manifest
   --main-class <n> main class for --air-app (default: infer src/**/Main.as)
@@ -133,8 +136,8 @@ Options:
   --framework <n> link a macOS framework (repeatable; distinct from clang -F, which is a search path)
   --source <f>   extra C/C++ source to compile and link (repeatable)
   --swc <f>      .swc library: bake its named bitmap resources, vector shapes and
-                 display tree at compile time (repeatable; see docs/zh-cn/swc.md §5/§6/§9)
-  --as-class-path <dir> --air-app: an EXTRA source root compiled alongside src/, so a
+                 display tree at compile time (repeatable; see docs/en/swc.md §5/§6/§9)
+  --as-class-path <dir> --air-app ONLY (rejected on plain builds): EXTRA source root alongside src/, so a
                  library shared by several apps lives in one place (repeatable; paths
                  are cwd-relative; a class declared under two roots is an error, never
                  last-wins — see §3.5.2)
@@ -155,6 +158,9 @@ Options:
   -w             shorthand for --cflag -w (silence warnings)
   --debug-info   keep DWARF: add -g to every backend and stop stripping it from the
                  default wasm build (default: off — artifacts carry no debug info; see §4.3)
+  --member-gaps  scan mode: report missing members and call-arity gaps in one pass
+                 (substitutes placeholder nulls; ALWAYS pair with --dry, never ship).
+                 Prints === AS3_GAPS === block on stderr (alias for AS3_MEMBERGAPS=1)
   --dry          emit C and print the compile command without compiling
   -V, --version  print the compiler version (read from package.json) and exit
   -h, --help     show this help
@@ -162,8 +168,15 @@ Options:
 
 `as-aot --version` (or `-V`, or the `version` subcommand) prints the compiler version. There is
 **one source** for it -- `package.json`, which the report header also carries -- so please include it in a
-bug report. On failure stderr carries one line and nothing else; set `AS3_TRACE=1` to get the Node stack
-too (that is what reporting a bug in the *compiler itself* wants).
+bug report. On failure the FIRST stderr line is the red error message (`err.message` is unchanged). After
+it stderr may carry a separate yellow **`hint: ...`** line covering the top-5 traps: asaotui `too many
+arguments` factory groups, missing Array `forEach`/`every`/`some`/`reduce` and general undefined
+method/property/field hints (all ending with exact phrase `rerun with --member-gaps --dry to list all
+missing members at once`), `Function(x)` -> `value as Function`, untyped `var x;` -> `int` coercion
+(`var x:*;`), and main-class inference failure -> explicit `--main-class pkg.Main`. Multi-file parse
+errors also print a separate **`  in <abs-file>`** stderr line naming the file `line:col` belongs to.
+`--air-app` runs print a dim stderr `note:` about `<filename>.build.json` regeneration (never stdout).
+Set `AS3_TRACE=1` to get the Node stack (what reporting a *compiler* bug wants). `--json` is ONLY for `doctor`.
 
 A mistyped flag is answered with a **next step**, not just a repeat of the name you typed: a near miss
 of a real flag (`--versoin`, `--feat`) gets `did you mean --version?`, and one nothing resembles
@@ -172,6 +185,28 @@ command line, or `-o --dry` swallowing the next flag as its value -- is refused 
 at; a value that merely *starts* with a dash (`--opt -O3`, `-D FOO=-1`) is still a value.
 
 ### 3.1 Basic Compilation
+
+#### Recommended agent loop: `--member-gaps --dry` before the first build
+
+By default codegen stops at the **first** missing member or call-arity mismatch. `--member-gaps --dry`
+(or legacy env `AS3_MEMBERGAPS=1`) collects all of them in one pass and prints a sorted, de-duplicated
+`=== AS3_GAPS ===` … `=== /AS3_GAPS ===` block on stderr:
+
+```bash
+# Plain builds compile EXACTLY the listed .as files (list every file explicitly; keep -o in temp/):
+node src/index.ts /abs/util.as /abs/main.as --member-gaps --dry -o "$PWD/temp/scan/app"
+# Compile normally once the gap list is empty:
+node src/index.ts /abs/util.as /abs/main.as -o "$PWD/temp/app" --run
+node src/index.ts --air-app /abs/app.xml --main-class pkg.Main --member-gaps --dry -o "$PWD/temp/app/A"
+```
+
+**Always pair `--member-gaps` with `--dry`** — it substitutes placeholder `null`s for missing members so
+analysis can continue, so its C is diagnostic-only, never for linking or shipping. Plain builds merge
+listed files into one script: write top-level statements as entry, never `function main()` (renamed
+`asc_user_main` and never called as entry). Copy starting points from `templates/` rather than `examples/`
+probes: [`templates/hello-console`](../../templates/hello-console) (console `SELFTEST OK`) and
+[`templates/air-window`](../../templates/air-window) (pure AIR window for AOT and `mxmlc`/`adl`). Full agent
+guide: [`skills/as3-aot/SKILL.md`](../../skills/as3-aot/SKILL.md) (present in source checkouts and npm package).
 
 ```bash
 # Compile: generate the same-named .c and produce an executable (default output = path with .as suffix removed)
@@ -423,6 +458,9 @@ could only be repeated on the command line every time — exactly the reason thi
   a silent incorrect build. These two exceptions express an **explicit user choice** rather than a derived fact
   (the descriptor has no place to put them and the source cannot imply them), and each has its own clear-out:
   `--features none` for the enhancement set, `--gpu-backend auto` for the backend.
+- Every `--air-app` run prints a dim **stderr** note (`carried over: features, gpu-backend`; never stdout).
+  `extra-roots` is NOT carried (and is not written by the generator): pass `--extra-roots` on the CLI every
+  run, or put `"extra-roots"` in a separate hand-written `--manifest` overlay JSON.
 
 #### 3.4.3 Image decoding's SVG channel is also an opt-in macro (`ASC_USE_SVG`)
 
@@ -605,7 +643,7 @@ backend switch changes which native API the same semantics are drawn through.
 
 ##### Five combinations are **refused**, not “honoured but ineffective”
 
-Per [`AGENTS.md`](../../../AGENTS.md) §1.5/§2.5: a switch that looks honoured and changes nothing is worse than no
+Per [`AGENTS.md`](../../../.talkmed-agentpilot/AGENTS.md) (in parent workspace, outside this repo) §1.5/§2.5: a switch that looks honoured and changes nothing is worse than no
 switch at all.
 
 | Situation | Error says |
@@ -1071,7 +1109,7 @@ kebab-case.
 | `defines` | string[] | Preprocessor macros (→ `-D`) |
 | `c-flags` | string[] | Flags forwarded **verbatim** to the C/C++ compiler (the manifest form of `--cflag <f>` / `-w`). They land on **every** compile step and the link step (C source, C++ glue, link), positioned **before** the objects and `-l` libraries (link flags such as `-Wl,--as-needed` are order sensitive). There is **no allow-list**: a flag the compiler does not understand must fail the build loudly — that is the only proof the flag really reached the compiler. Empty by default, so a build that names none is byte-for-byte what it was. Top level appends (so CLI and manifest can coexist); a `targets.<target>` block replaces (§4.1's rule) |
 | `features` | string[] | **Named enhancement switches** (§3.4.2), e.g. `["svg"]`. Empty by default. An unknown name is an error; when on, the build banner names it, and when off the artifact matches `adl`. On the CLI `--features` **replaces** the whole set (`-D` is the one that appends) |
-| `extra-roots` | string[] | **Extra closure roots** (§3.5.1): fully-qualified names of classes that only a **string** names (`getDefinitionByName("…")`) and that therefore have no AST reference edge (e.g. `["asaot.three.NativeShaderRenderer"]`). Only seeds the root set — no path resolution, no semantic widening; deduplicated; a name that does not exist is **ignored, not an error**. Written by `--air-app --extra-roots <fqns>`, **top level only**. Builds without the field are **byte-for-byte unchanged** |
+| `extra-roots` | string[] | **Extra closure roots** (§3.5.1): fully-qualified names of classes that only a **string** names (`getDefinitionByName("…")`) and that therefore have no AST reference edge (e.g. `["asaot.three.NativeShaderRenderer"]`). Only seeds the root set — no path resolution, no semantic widening; deduplicated; a name that does not exist is **ignored, not an error**. Valid in a hand-written `--manifest` file/overlay, **top level only**. Generated `<Main>.build.json` does **not** write it and wipes hand-edits before reading — pass CLI `--extra-roots` on every `--air-app` run. Builds without the field are **byte-for-byte unchanged** |
 | `gpu-backend` | `"auto" \| "d3d12" \| "gl"` | Windows' **window GPU backend** (§3.4.6); absent = `auto` (D3D12). Written by `--air-app --gpu-backend`, and **top level only** (inside a `targets.<target>` block it is an error: the backend is decided by the descriptor plus the host, not a per-target quantity). Builds without the field are **byte-for-byte unchanged**. It is **cross-checked** against `defines`: `gl` must carry `ASC_RENDER_GL=1`, `d3d12` must carry `ASC_RENDER_D3D=1`, and both macros at once is a hard error |
 | `objects` | string[] | Precompiled `.o` added directly to the link |
 | `frameworks` | string[] | macOS frameworks (→ `-framework X`, needed for Skia's CoreText/CoreGraphics backend) |

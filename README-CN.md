@@ -1,5 +1,11 @@
 # A native AOT compiler for ActionScript 3
 
+> **要用本编译器写应用？** 入口看 [`AGENTS.md`](AGENTS.md) → [`skills/as3-aot/SKILL.md`](skills/as3-aot/SKILL.md)，模板抄 [`templates/`](templates/)（`hello-console`、`air-window`），不要直接抄 `examples/` 回归探针。
+> **CLI 提效**：新代码先跑 `--member-gaps --dry` 一次列出全部缺失成员；stderr 对高频报错附黄色 `hint:` 行，`--air-app` 重写 `<Main>.build.json` 时打 `note:`（只结转 `features` 与 `gpu-backend`）。
+> **npm 包 vs git clone**：`npm i -g as3compiler` 含 `dist/`、`docs/`、`skills/`、`templates/`、`AGENTS.md`、`llms.txt`，**不含 `examples/` 和 `vendor/`**；下文 Skia/窗口/Stage3D/音频示例及 `examples/` 路径需 **git checkout**。
+> **跨仓库 UI / 3D**：同时加载 `../asaotui/skills/asaotui/SKILL.md` / `../asaot3d/skills/asaot3d/SKILL.md`；工作区软链恢复（`.claude/skills`、`.qoder/skills` 用 `../../` 相对路径）见 [`AGENTS.md`](AGENTS.md)。
+> **要开发编译器本身？** README/docs 中 `AGENTS.md §2.x` 指的是**父工作区** `.talkmed-agentpilot/AGENTS.md` 的中文开发规范（不在本 git 仓库内），不是本仓库根的 `AGENTS.md`。
+
 把 ActionScript 3 源码**提前编译（AOT）成原生机器码**，生成原生可执行文件——同时保留你熟悉的 AS3 语法。
 
 设计思路：编译器前端只负责
@@ -42,7 +48,7 @@ iOS 目标（`--target ios`）产出 `.app`，可选 `--ios-device`（真机开�
 
 「生成单个可读 `.c`」是**默认形态**（构建简单、便于阅读），不是禁止链接第三方库的铁律：
 实现图形（skia/cairo/SDL）等重活时，正确做法是把成熟库**链接**进来（`-lskia`），而不是自研光栅化。
-参见「构建与链接」与 AGENTS.md §2.9。
+参见「构建与链接」与编译器开发规范 §2.9（父工作区 `.talkmed-agentpilot/AGENTS.md`，不在本仓库内）。
 
 「可读」不只是排版：一份 41 万行的真实产物在 `clang -O2` 的**默认警告集**下现在是 **0 条警告**
 （曾 725 条）。以前每一条都指向「翻成了 C 而不是 AS3」的地方，其中 `false == null` 的真值相反、
@@ -66,14 +72,15 @@ iOS 目标（`--target ios`）产出 `.app`，可选 `--ios-device`（真机开�
 要求 Node ≥ 22.18（类型擦除默认开启的版本；22.6–22.17 需额外加 `--experimental-strip-types`）。
 
 `dist/` 由 `scripts/build-dist.ts` 在发布前生成（挂在 `prepare` 钩子上，`npm pack` / `npm publish` 都会跑）——
-用 Node 自带的 `module.stripTypeScriptTypes()` 把 `src/*.ts` 原样转成 `.js`，零第三方依赖（符合 AGENTS.md §3.1）。
+用 Node 自带的 `module.stripTypeScriptTypes()` 把 `src/*.ts` 原样转成 `.js`，零第三方依赖（符合编译器开发规范 §3.1，规范在父工作区 `.talkmed-agentpilot/AGENTS.md`）。
 **这不是可选项**：Node 拒绝对 `node_modules/` 下的文件擦类型（`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`，
 是永久性的加载器限制而非版本门槛），`bin` 一旦指回 `src/index.ts`，**每一种安装方式**都会装完即崩。
 转换是**等长空白替换**（行号与 `src/` 一一对应，堆栈仍指得到源码），生成的 C 与直接跑 `.ts` **逐字节相同**。
 
-**npm 包只含编译器本体**（`dist/` + `docs/`，约 2 MB 压缩），**不含 `vendor/` 的第三方预编译库**
-（Skia / SDL2 / curl / sqlite）——纯 C 与 WASI 目标并不需要它们，只有图形、窗口、音频、网络、Stage3D 等目标才要。
-这些库随**源码 clone** 一起提供；缺什么由 `as-aot doctor` **逐条报明**（缺项 + 建议命令 + 修复指引），
+**npm 包含编译器与文档/技能/模板**（`dist/`、`docs/`、`skills/`、`templates/`、`AGENTS.md`、`llms.txt`），但
+**不含 `examples/` 和 `vendor/` 的第三方预编译库**（Skia / SDL2 / curl / sqlite）。纯 C 与 WASI 目标不需要 `vendor/`，
+图形、窗口、音频、网络、Stage3D 目标才需要——因此本 README 里所有 `examples/...` 命令都需要 **git checkout**
+并以正确 cwd 或绝对路径运行。`vendor/` 随**源码 clone** 提供；缺什么由 `as-aot doctor` **逐条报明**（缺项 + 建议命令 + 修复指引），
 重建/重新下载的配方在 [`vendor/provision/`](vendor/provision/README.md)，外部夹具见 [`examples/EXTERNAL-FIXTURES.md`](examples/EXTERNAL-FIXTURES.md)。
 
 依赖：Node ≥ 18（跑发布的 `dist/`；从源码直接跑、或自行 `npm run build:dist` 则需 Node ≥ 22.18）、系统装有 `cc`/`clang`；
@@ -119,6 +126,13 @@ as-aot examples/web/hello-web.as --manifest examples/web/hello-web.build.json
 
 > 完整编译说明（命令行参数、构建清单 JSON、多目标后端、WASI 工具链）见
 > [`compile.md`](docs/zh-cn/compile.md)。
+
+**写新代码后先跑缺口扫描**：`as-aot 文件... --member-gaps --dry -o "$PWD/temp/scan/app"` 一次在 stderr 列出全部
+缺失成员与参数个数缺口（`=== AS3_GAPS ===` 块）。`--member-gaps` 会拿占位 `null` 顶替缺失成员，**必须配 `--dry`**，
+产物不可链接或发布。普通构建只编译显式列出的 `.as` 并合并成一个顶层脚本（入口是顶层语句，不是 `function main()`）；
+`--as-class-path` 仅限 `--air-app`；`--air-app` 每次重写 `<Main>.build.json` 只结转 `features`/`gpu-backend`，
+`--extra-roots` 每次走 CLI（或单独 `--manifest` overlay）。最小可抄模板见 [`templates/hello-console`](templates/hello-console)
+和 [`templates/air-window`](templates/air-window)（不进 `examples/`，避免被回归套件扫入）。
 
 支持多目标与链接第三方库：
 

@@ -50,6 +50,7 @@ import './unit/vsync.ts';
 import './unit/native-shader.ts';
 import './unit/npm-package.ts';
 import './unit/cli.ts';
+import './unit/agent-cli.ts';
 import './unit/fre.ts';
 import './unit/setjmp.ts';
 import './unit/stacktrace.ts';

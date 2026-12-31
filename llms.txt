@@ -1,0 +1,21 @@
+# as3compiler (as-aot)
+
+ActionScript 3 subset AOT compiler: lex/parse AS3 -> readable C -> native executable (cc/clang), WASI wasm, iOS, or browser wasm (Emscripten). Language and API surface differ from JS/TS and from full AIR (no `?.`, no `enum`, `var x;` defaults to `int`, Array lacks `forEach/every/some/reduce`, `Function` is not callable).
+
+## Start here (agent entry points)
+- [AGENTS.md](AGENTS.md): root routing table (compiler skill vs sibling `asaotui` / `asaot3d` skills) and workspace skill-symlink setup.
+- [SKILL.md](skills/as3-aot/SKILL.md): app-authoring workflow (`--member-gaps --dry` first, exact build commands, timed run checks, verbatim minimal templates, AS3/AOT differences table).
+
+## Reference details (load on demand)
+- [errors.md](skills/as3-aot/references/errors.md): `Seen | Cause | Write` lookup table for real compiler/runtime diagnostics.
+- [cookbook.md](skills/as3-aot/references/cookbook.md): tested multi-file, Vector, Dictionary, JSON, FileStream and window-loop recipes.
+- [air-app-and-manifests.md](skills/as3-aot/references/air-app-and-manifests.md): `--air-app`, `--main-class`, `--as-class-path`, reachability + `--extra-roots`, `<Main>.build.json` regeneration rules, mxmlc/adl oracle.
+- [api-subset.md](skills/as3-aot/references/api-subset.md): measured language/API truth table (`scripts/probe-subset.ts --check` re-verifies in memory).
+
+## Official docs and templates
+- [compile.md](docs/en/compile.md): CLI flags, build manifests, targets and packages. [enhancements.md](docs/en/enhancements.md): opt-in AIR-superset features. [stubs.md](docs/en/stubs.md): shell classes that return null/0/false with at most 5 stderr notices. [as3-semantics.md](docs/en/as3-semantics.md): AS3 semantics fidelity.
+- [templates/](templates/): `hello-console` (top-level multi-file console selftest) and `air-window` (pure AIR Sprite window, works under both AOT and mxmlc/adl). All build outputs go to `temp/`.
+- Note: `npm i -g as3compiler` ships `dist/`, `docs/`, `skills/`, `templates/`, `AGENTS.md`, `llms.txt` — NOT `examples/` or `vendor/`. `examples/` are regression probes needing `EXAMPLE_ARGS` in `test/examples.ts`; clone the repo for vendor-backed graphics/window builds.
+
+## Compiler development
+- Chinese compiler-development rules live OUTSIDE this git repo at `<parent workspace>/.talkmed-agentpilot/AGENTS.md` (`../.talkmed-agentpilot/AGENTS.md` from this repo root). `AGENTS.md §x.y` references in README/docs point there, not to the root `AGENTS.md` router.

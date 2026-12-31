@@ -34,6 +34,7 @@ import {
   type SwcBake,
 } from './swc.ts';
 import { embedCompileInputs, type EmbedResourceSpec } from './embed.ts';
+import { hintForError } from './hints.ts';
 
 // The compiler's own version, read from package.json rather than duplicated as a
 // constant: `version` is bumped in that one file once per stage (§2.7), and a
@@ -123,6 +124,10 @@ interface Options {
   // Read-only and opt-in (see doctor.ts); it rides along in Options like the
   // other doctor switches.
   doctorCheckUpdate: boolean;
+  // `--member-gaps`: diagnostic scan mode (sets AS3_MEMBERGAPS=1) — records
+  // missing members and arity mismatches instead of stopping at the first one,
+  // substituting placeholder nulls. Pair with `--dry`; never for shipping builds.
+  memberGaps: boolean;
 }
 
 // Every flag the parser accepts, in one list. Two things need to know what a
@@ -136,7 +141,7 @@ const KNOWN_FLAGS: readonly string[] = [
   '--video', '--no-video', '--video-formats', '--video-backend',
   '--check-update', '--verbose', '-v', '--opt', '--debug-info', '--lto', '--pgo', '--pgo-dir',
   '-I', '-L', '-l', '-D', '--features', '--extra-roots', '--framework', '--source', '--swc', '--ane',
-  '--ane-platform', '--export', '--cflag', '-w', '--version', '-V', '--help', '-h',
+  '--ane-platform', '--export', '--cflag', '-w', '--version', '-V', '--help', '-h', '--member-gaps',
 ];
 
 // The nearest known flag, or '' when nothing is close enough to be worth
@@ -171,7 +176,7 @@ function suggestFlag(arg: string): string {
 }
 
 function parseArgs(argv: string[], doctorMode = false): Options {
-  const opts: Options = { inputs: [], output: null, run: false, manifest: null, airApp: null, mainClass: null, allSources: false, includeThirdParty: false, extDirs: [], asClassPaths: [], gpuBackend: null, overrides: {}, doctor: doctorMode, doctorJson: false, doctorFix: false, doctorVerbose: false, doctorCheckUpdate: false };
+  const opts: Options = { inputs: [], output: null, run: false, manifest: null, airApp: null, mainClass: null, allSources: false, includeThirdParty: false, extDirs: [], asClassPaths: [], gpuBackend: null, overrides: {}, doctor: doctorMode, doctorJson: false, doctorFix: false, doctorVerbose: false, doctorCheckUpdate: false, memberGaps: false };
   const push = (key: 'includePaths' | 'linkLibs' | 'linkPaths' | 'defines' | 'cFlags' | 'features' | 'exports' | 'frameworks' | 'sources' | 'swcPaths' | 'anePaths', v: string): void => {
     (opts.overrides[key] ??= [] as string[]).push(v);
   };
@@ -205,6 +210,7 @@ function parseArgs(argv: string[], doctorMode = false): Options {
     else if (a === '--ios-headless') opts.iosHeadless = true;
     else if (a === '--ios-window') opts.iosWindow = true;
     else if (a === '--dry') opts.overrides.dry = true;
+    else if (a === '--member-gaps') opts.memberGaps = true;
     else if (a === '--cc') opts.overrides.cCompiler = value('--cc');
     else if (a === '--target') opts.overrides.target = value('--target') as Target;
     else if (a === '--package') opts.overrides.package = value('--package') as Package;
@@ -369,19 +375,22 @@ function usage(): string {
     '  -o <path>      output path (native: executable; wasm: .wasm appended)',
     '  --run          run the compiled output after building',
     '  --cc <name>    C compiler to use (default: cc)',
-    '  --target <t>   native (default) | wasm (WASI)',
+    '  --target <t>   native (default) | wasm (WASI) | ios (iOS Simulator / device)',
     '  --package <p>  raw (default) | app | dmg | exe | xcode-project | android-project | web (browser, needs --target wasm)\n                 | ipa (needs --target ios --ios-device)',
+    '  --ios-device   --target ios: build for a paired physical iPhone instead of Simulator',
+    '  --ios-headless --target ios: console program (runs and exits) instead of UIKit app',
+    '  --ios-window   --target ios: link SDL2+Skia window arm (mutually exclusive with --ios-headless)',
     '  --manifest <f> build manifest JSON (extra sources / include / link libs)',
     '  --air-app <xml> AIR app descriptor: generate bootstrap + build manifest',
     '  --main-class <n> main class for --air-app (default: infer src/**/Main.as)',
     '  --include-third-party  --air-app: also sweep src/com, src/org, src/net (a real app\n                 keeps its own framework layer there; skipped by default)',
     '  --extdir <dir> --air-app: where the <extensions> packages live (repeatable;\n                 default: ext-aot then lib then ext-folder). Each extensionID the\n                 descriptor names is resolved to a package there, so no --ane is needed\n                 per extension',
-    '  --as-class-path <dir>  --air-app: an EXTRA source root compiled alongside src/,',
-    '                 so a library shared by several apps lives in one place (repeatable).',
-    '                 Paths are working-directory relative; a class must not be declared',
-    '                 under two roots (that is an error, not last-wins)',
+    '  --as-class-path <dir>  --air-app ONLY (rejected without --air-app): an EXTRA source',
+    '                 root compiled alongside src/, so a library shared by several apps',
+    '                 lives in one place (repeatable). Paths are working-directory relative;',
+    '                 a class must not be declared under two roots (an error, not last-wins)',
     '  --all-sources  --air-app: compile every .as under src/ instead of the main class\n                 reachable closure (pre-阶段一百二十四 behaviour; see reach.ts)',
-    '  --gpu-backend <b>  --air-app: which native API composites the window:\n                 auto (default: D3D12 on Windows 10 1507+, Metal on macOS) | d3d12 |\n                 gl (WGL/OpenGL: does not need d3d12.dll, so it is the only GPU\n                 option below D3D12\'s Win10 1507 floor -- not yet run there).\n                 Persisted in the generated manifest, so it survives later\n                 --air-app runs; `auto` clears it. Windows-only, and needs a GPU\n                 window (<renderMode>direct</renderMode>); see docs/zh-cn/compile.md §3.4.6',
+    '  --gpu-backend <b>  --air-app: which native API composites the window:\n                 auto (default: D3D12 on Windows 10 1507+, Metal on macOS) | d3d12 |\n                 gl (WGL/OpenGL: does not need d3d12.dll, so it is the only GPU\n                 option below D3D12\'s Win10 1507 floor -- not yet run there).\n                 Persisted in the generated manifest, so it survives later\n                 --air-app runs; `auto` clears it. Windows-only, and needs a GPU\n                 window (<renderMode>direct</renderMode>); see docs/en/compile.md §3.4.6',
     '  -I <dir>       include path (repeatable)',
     '  -L <dir>       library search path (repeatable)',
     '  -l <lib>       link library (repeatable)',
@@ -391,18 +400,18 @@ function usage(): string {
     '  -w             shorthand for --cflag -w (silence warnings)',
   '  --features <list> enable an AIR-superset enhancement (comma-separated, repeatable;',
   '                 `none` clears). Default builds stay AIR-identical.',
-  `                 known: ${knownFeatures().join(', ')} (see docs/zh-cn/enhancements.md)`,
+  `                 known: ${knownFeatures().join(', ')} (see docs/en/enhancements.md)`,
   '  --framework <n> link a macOS framework (repeatable; distinct from clang -F, which is a search path)',
     '  --source <f>   extra C/C++ source to compile and link (repeatable)',
   '  --swc <f>      .swc library: bake bitmap resources, vector shapes and the display tree at',
-  '                 compile time (repeatable; see docs/zh-cn/swc.md §5/§6/§9)',
+  '                 compile time (repeatable; see docs/en/swc.md §5/§6/§9)',
     '  --export <name> export a C symbol into the .wasm export table (repeatable)',
     '  --ane <f>      AIR native extension: load its native library through the FRE host',
     '                 (<f> may be an .ane package or an unpacked directory: extension.xml',
     '                 beside <platform>/<nativeLibrary>)',
     '                 (repeatable; needs the host library from lib/build-asaot.bat on',
     '                 Windows / lib/build-asaot.sh on macOS, and an',
-    '                 ANE recompiled against it — see docs/zh-cn/ane.md §4)',
+    '                 ANE recompiled against it — see docs/en/ane.md §4)',
     '  --ane-platform <key> override the ANE platform entry, e.g. Windows-x86-64 |',
     '                 Windows-x86 | MacOS-x86-64 | iPhone-ARM; also selects',
     '                 which host-library width under lib/bin/ is used (default: this host;',
@@ -413,9 +422,34 @@ function usage(): string {
     '  --lto          add -flto to every compile step and the link step (E12)',
     '  --pgo <phase>  profile-guided optimization: generate | use (E12; pair with --pgo-dir)',
     '  --pgo-dir <d>  profile directory for --pgo (the two phases must name the same one)',
+    '  --extra-roots <fqns>  --air-app: comma-separated classes named only by strings',
+    '                 (e.g. getDefinitionByName) that reachability pruning must keep.',
+    '                 NOT carried over between builds: pass on every run',
+    '  --member-gaps  diagnostic scan: report missing members and call-arity mismatches',
+    '                 in one pass instead of failing on the first (substitutes placeholder',
+    '                 nulls; pair with --dry, never ship the output). Prints === AS3_GAPS ===.',
+    '                 Equivalent to AS3_MEMBERGAPS=1 (env form still supported)',
     '  --dry          emit C and print the compile command without compiling',
     '  -V, --version  print the compiler version (read from package.json) and exit',
     '  -h, --help     show this help',
+    '',
+    'Notes:',
+    '  * Plain builds compile EXACTLY the listed .as files (multiple files are allowed:',
+    '    `as-aot util.as main.as`). --as-class-path is --air-app only; a top-level',
+    '    `function main()` is renamed and is NOT the entry point — write top-level statements.',
+    '  * --air-app REGENERATES <filename>.build.json next to app.xml on every build: only',
+    '    "features" and "gpu-backend" are carried over. Put --extra-roots / --as-class-path /',
+    '    -D / --cflag on the command line (or pass a separate hand-written --manifest overlay).',
+    '  * Source language subset differs from JS/TS and AIR in places (e.g. `var x;` is int,',
+    '    no ?. or backtick strings, Function is not callable); see docs/en/as3-semantics.md,',
+    '    docs/en/enhancements.md (AIR extras) and docs/en/stubs.md (silent runtime stubs).',
+    '',
+    'Examples:',
+    '  as-aot main.as -o build/app --run',
+    '  as-aot util.as main.as -o build/app --run',
+    '  as-aot --air-app app.xml --main-class pkg.Main -o build/App',
+    '  as-aot --air-app app.xml --main-class pkg.Main --as-class-path ../ui/kit --extra-roots pkg.Renderer',
+    '  as-aot util.as main.as --member-gaps --dry     # list all missing members in one pass',
     '',
     'doctor options (only with the `doctor` subcommand):',
     '  --json         machine-readable report (one JSON object on stdout)',
@@ -635,12 +669,18 @@ async function runDoctorMode(opts: Options): Promise<number> {
   });
 }
 
+let memberGapsHookInstalled = false;
+function enableMemberGaps(): void {
+  process.env.AS3_MEMBERGAPS = '1';
+  if (memberGapsHookInstalled) return;
+  memberGapsHookInstalled = true;
+  process.on('exit', () => {
+    console.error('\n=== AS3_GAPS ===\n' + [...new Set(AS3_GAPS)].sort().join('\n') + '\n=== /AS3_GAPS ===');
+  });
+}
+
 async function main(): Promise<void> {
-  if (process.env.AS3_MEMBERGAPS) {
-    process.on('exit', () => {
-      console.error('\n=== AS3_GAPS ===\n' + [...new Set(AS3_GAPS)].sort().join('\n') + '\n=== /AS3_GAPS ===');
-    });
-  }
+  if (process.env.AS3_MEMBERGAPS) enableMemberGaps();
   // `version` is a subcommand, positional like `doctor`, and it is recognised
   // before parseArgs for the same reason doctor is: every non-dash argument is an
   // input file, so `as-aot version` would otherwise die trying to read a file
@@ -650,6 +690,7 @@ async function main(): Promise<void> {
     process.exit(0);
   }
   const opts = parseArgs(process.argv.slice(2), process.argv[2] === 'doctor');
+  if (opts.memberGaps) enableMemberGaps();
   if (opts.doctor) {
     process.exit(await runDoctorMode(opts));
   }
@@ -849,7 +890,15 @@ async function main(): Promise<void> {
     for (const input of opts.inputs) {
       const text = readFileSync(input, 'utf8');
       featureScanTexts.push(text);
-      const p = parse(text);
+      let p: Program;
+      try {
+        p = parse(text);
+      } catch (err) {
+        // Keep err.message unchanged (diagnostics.ts pins exact strings); name the
+        // offending file on its own stderr line because line:col is per-file.
+        process.stderr.write(`\x1b[33m  in ${resolve(input)}\x1b[0m\n`);
+        throw err;
+      }
       program.body.push(...p.body);
       program.imports.push(...p.imports);
       if (p.swfFrameRate !== undefined && program.swfFrameRate === undefined) program.swfFrameRate = p.swfFrameRate;
@@ -1755,6 +1804,8 @@ try {
 } catch (err) {
   const msg = err instanceof Error ? err.message : String(err);
   process.stderr.write(`\x1b[31m${msg}\x1b[0m\n`);
+  const hint = hintForError(msg);
+  if (hint !== '') process.stderr.write(`\x1b[33mhint: ${hint}\x1b[0m\n`);
   // The stack is for us, not for the user: it used to print unconditionally, so a
   // mistyped flag arrived buried under Node internals and read as a crash rather
   // than as "I do not know that flag". AS3_TRACE=1 brings it back -- that, plus

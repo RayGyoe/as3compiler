@@ -1381,11 +1381,11 @@ export function prepareAirApp(appXmlPath: string, mainClassOpt: string | null, v
   // hand-edited `features` would otherwise be wiped by the next build - which made
   // "turn SVG on" impossible to express except on the command line every time.
   // Read the previous file back and carry its set forward unless this invocation
-  // said otherwise. Only `features` is carried: every other field is a function of
-  // the descriptor and sources, and resurrecting a stale generated value (a
-  // dropped define, an old link lib) would be a silent wrong build. (`extra-roots`
-  // is NOT carried -- it has a `--extra-roots` flag of its own; pass it every run,
-  // which is what apps/shader-m30/build.sh does.)
+  // said otherwise. Only `features` and `gpu-backend` are carried: every other field
+  // is a function of the descriptor and sources, and resurrecting a stale generated
+  // value (a dropped define, an old link lib) would be a silent wrong build.
+  // (`extra-roots` is NOT carried -- it has a `--extra-roots` flag of its own; pass
+  // it every run, which is what apps/shader-m30/build.sh does.)
   let persistedFeatures: string[] = [];
   // `gpu-backend` is the second carried field, and for the same reason: the
   // manifest is regenerated in full every run, so the only memory of a
@@ -1483,6 +1483,13 @@ export function prepareAirApp(appXmlPath: string, mainClassOpt: string | null, v
     generatedDefines.push(`ASC_APP_ID="${info.id}"`, `ASC_SWF_PATH="${info.content}"`);
   }
   writeFileSync(manifestPath, JSON.stringify(generated, null, 2) + '\n');
+  // stderr ONLY: stdout is consumed by build-log parsers. Name the exact two
+  // carried-over fields so nobody trusts a hand-edited `extra-roots` next run.
+  process.stderr.write(
+    `\x1b[2mnote: ${basename(manifestPath)} is regenerated on each --air-app build` +
+    ` (carried over: features, gpu-backend; pass --extra-roots / --as-class-path / -D / --cflag` +
+    ` via CLI or a separate --manifest overlay)\x1b[0m\n`
+  );
 
   // Enforce (and warn about) exactly what `as-aot doctor` will report, using the
   // manifest just written as the input. Reading it back through applyManifest

@@ -81,7 +81,7 @@ lexer → parser → parser 保留 `[Embed(...)]` 为 Metadata.named / Field.met
 | 半透明像素 | AIR 会把半透明像素的 RGB 反预乘后存 **bitmapData**（实测其为 `(c,a)` 的确定函数、但不是一对干净的预乘/反预乘）；我们存**直通 ARGB**。opaque 像素逐像素一致 |
 | 内嵌音频 | 生成的是真正的 `Sound` 子类，解码交给音频后端；**没有**音频后端的构建里 `loadCompressedDataFromByteArray` 返回 −1 ⇒ `#2068`（与 AIR 在有设备时的行为不同，但这是后端能力而非 `[Embed]` 语义） |
 | 拒绝集 | `.txt`/`.svg`/`.wav`/`application/xml` 与 AIR 一样拒绝；未知扩展名/`mimeType` 也会**响亮报错**并列出支持集（§1.5 绝不静默） |
-| **编译范围 = 整个 `src/`** | 我们**不做可达性分析**：`<appRoot>/src` 下每个 `.as` 的 `[Embed]` 都会被打包（含**其它 demo** 的资源），且会**存活进产物**；`mxmlc`/`adl` 是**传递编译**、只处理可达类的 `[Embed]`。连带后果：不可达类里的坏 `[Embed]` 让我们**编译期失败**。实测与判据见 **§7**，已入 `TODO.md` 遗留表 |
+| **`--air-app` 编译范围** | 自**阶段一百二十四**起，默认 `--air-app` 只编译 `--main-class` 的**传递闭包**（`src/reach.ts` 的 `computeReachable`，外加 SWC 基类与 `--extra-roots`），**不可达类的 `[Embed]` 不再展开或打包**（对齐 `mxmlc`/`adl`）。`--all-sources` 才恢复旧的整棵 `src/` 面（此时不可达 `[Embed]` 才会被打包并可能令编译失败）；普通构建只编译命令行列出的 `.as`。只被字符串命名的类需每次在 CLI 传 `--extra-roots`（见 **§7**） |
 | 声音的 `extract`/`id3` | 依赖音频后端能力，见 `docs/zh-cn/audio.md` |
 
 ## 5. 用法
@@ -108,13 +108,19 @@ binary / sound 三种资源、Class 值同一性、去重、`new C(0,0)` 的 #10
   （字节与绑定助手）、`test/unit/embed.ts`（源级钉子，3 组）。
 
 
-## 7. 编译范围：谁的内嵌会被打包（已知偏差）
+## 7. 编译范围：谁的内嵌会被打包
+
+> **现状更正（阶段一百二十四起，优先于下方阶段一百二十二旧实测）**：默认 `--air-app` 现在计算主类的
+> **传递闭包**（`computeReachable`，`src/index.ts`），`collectEmbeds` **只对 `keptFiles`** 跑——不可达类的
+> `[Embed]` 不再展开也不打包（阶段一百二十四 A/B：`Basic_SkyBox` 源文件 `485→165`、嵌入资源 `40→6`）。
+> 只被字符串引用的类用 CLI `--extra-roots` 保活（`.build.json` 重写不继承它）。只有显式加 `--all-sources`
+> 才回到下文描述的旧行为。下方表格与字节数保留为促成阶段一百二十四的**阶段一百二十二历史基线**。
 
 **AIR 侧是传递编译**：`mxmlc` 从主类出发（`-source-path+=src` + `$MAIN_SRC`），
 只处理**可达类**里的 `[Embed]`（`src/air-app.ts` 的脚本注释也这么写着：
 「AIR/mxmlc compiles transitively from the main class」）。
 
-**我们是整包编译**：`--air-app` 的 `walk(srcDir)` 把 `<appRoot>/src` 下**所有** `.as`
+**阶段一百二十二旧行为（现仅 `--all-sources`）我们是整包编译**：`--air-app` 的 `walk(srcDir)` 把 `<appRoot>/src` 下**所有** `.as`
 都收进编译（只有 `SKIP_FILES` 与反向域名目录 `com/org/net` 除外），**没有可达性分析**；
 `src/index.ts` 的 `collectEmbeds` 对**每个**已解析文件跑一遍嵌入展开 ⇒
 **每一个** `[Embed]` 都变成资源。away3d-core 的两个主程序都因此拿到
@@ -159,7 +165,7 @@ binary / sound 三种资源、Class 值同一性、去重、`new C(0,0)` 的 #10
 
 若 40 个资源都要进，任何一份 SWF 都该 ≥4.6 MB。
 
-### 连带后果：不可达类里的坏 `[Embed]` 让我们编译期失败
+### 历史连带后果（仅 `--all-sources`）：不可达类里的坏 `[Embed]` 让我们编译期失败
 
 一个**其它** demo（或压根没人调用）的类里写着指向不存在文件的 `[Embed]`，
 `adl` 构建无恙（那个类不在闭包里），我们却会**响亮失败**。
