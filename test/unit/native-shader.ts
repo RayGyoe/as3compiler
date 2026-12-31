@@ -756,3 +756,127 @@ export function checkNativeShaderCompute(): string[] {
 }
 
 registerGroup('native-shader/compute', checkNativeShaderCompute);
+
+// ---- Stage 516 (nyc-m36 batch 34): E-G1 FBO pool + E-G2 mip render + E-G3 region upload ----
+
+function fnSlice(src: string, signature: string): string {
+  const a = src.indexOf(signature);
+  if (a < 0) return '';
+  const ob = src.indexOf('{', a);
+  if (ob < 0) return '';
+  let depth = 0;
+  for (let i = ob; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') { depth--; if (depth === 0) return src.slice(a, i + 1); }
+  }
+  return '';
+}
+
+export function checkNativeMipRegion(): string[] {
+  const bad: string[] = [];
+  const symbols = readNorm(join(root, 'src', 'symbols.ts'));
+  const runtime = readNorm(join(root, 'src', 'runtime.ts'));
+  const emit = readNorm(join(root, 'src', 'emit.ts'));
+  const webgl = readNorm(join(root, 'vendor', 'stage3d_webgl.cc'));
+  const d3d = readNorm(join(root, 'vendor', 'stage3d_d3d.cc'));
+  const metal = readNorm(join(root, 'vendor', 'stage3d_glue.mm'));
+
+  if (!/\['setRenderTargets',[\s\S]{0,220}'mipLevel', 'int', \{ kind: 'Num', value: 0, isInt: true \}/.test(symbols)) {
+    bad.push('symbols.ts: setRenderTargets must take default mipLevel: int = 0');
+  }
+  if (!/\['uploadTextureRegion',[\s\S]{0,400}p\('offset', 'uint'/.test(symbols)) {
+    bad.push('symbols.ts: uploadTextureRegion(tex, x, y, w, h, data, offset = 0) missing');
+  }
+
+  const src = [
+    'package {',
+    '  import flash.display3D.Context3DNative;',
+    '  import flash.display3D.textures.TextureBase;',
+    '  import flash.utils.ByteArray;',
+    '  public class Probe {',
+    '    public function Probe(n:Context3DNative, t:TextureBase, b:ByteArray) {',
+    '      n.setRenderTargets([t]);',
+    '      n.setRenderTargets([t], t);',
+    '      n.setRenderTargets([t], t, 2);',
+    '      n.setRenderTargets([t], null, 3);',
+    '      n.uploadTextureRegion(t, 1, 2, 4, 4, b);',
+    '      n.uploadTextureRegion(t, 0, 0, 2, 2, b, 64);',
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
+  const c = generateC(parse(src), [], [], undefined, [], undefined, undefined, [], ['native-shader']).c;
+  const rtCalls = c.split('\n').filter((l) => l.trim().startsWith('(Context3DNative_setRenderTargets('));
+  if (rtCalls.length !== 4) bad.push('expected 4 setRenderTargets call sites in generated C, got ' + rtCalls.length);
+  if (rtCalls.filter((l) => /, 0\)\);$/.test(l)).length !== 2) bad.push('2-arg and 1-arg setRenderTargets must default mipLevel to 0: ' + rtCalls.join(' | '));
+  if (!rtCalls.some((l) => /, 2\)\);$/.test(l)) || !rtCalls.some((l) => /, 3\)\);$/.test(l))) {
+    bad.push('explicit mipLevel 2 / 3 must reach C call: ' + rtCalls.join(' | '));
+  }
+  const upCalls = c.split('\n').filter((l) => l.trim().startsWith('(Context3DNative_uploadTextureRegion('));
+  if (upCalls.length !== 2) bad.push('expected 2 uploadTextureRegion call sites, got ' + upCalls.length);
+  if (!c.includes('void Context3DNative_uploadTextureRegion(void* _this, TextureBase* tex, int x, int y, int w, int h, ByteArray* data, unsigned int offset)')) {
+    bad.push('emit.ts: uploadTextureRegion C signature mismatch');
+  }
+  if (!d3d.includes('mipState')) bad.push('D3D12 per-mip state missing');
+
+  // runtime.ts bridge: externs + inline wrappers
+  for (const fn of ['s3d_native_set_targets_mip', 's3d_texture_mip_count', 's3d_upload_texture_region']) {
+    const short = fn.replace(/^s3d_/, '');
+    if (!new RegExp('extern [a-z]+ \\*?' + fn + '\\(').test(runtime) && !runtime.includes('extern int ' + fn + '(')) {
+      bad.push('runtime.ts: missing extern for ' + fn);
+    }
+    if (!runtime.includes('as_s3d_' + short)) bad.push('runtime.ts: missing as_s3d_ wrapper for ' + fn);
+  }
+
+  for (const [name, srcTxt] of [['stage3d_webgl.cc', webgl], ['stage3d_d3d.cc', d3d], ['stage3d_glue.mm', metal]] as const) {
+    for (const fn of ['s3d_native_set_targets_mip', 's3d_texture_mip_count', 's3d_upload_texture_region']) {
+      if (!srcTxt.includes('int ' + fn + '(')) bad.push(name + ': must define int ' + fn);
+    }
+  }
+
+  // E-G1 WebGL2: pool 64, mipLevel in key and glFramebufferTexture2D, LRU never blindly deletes slot 0.
+  if (!webgl.includes('#define S3D_MAX_NATIVE_TARGETS 64')) bad.push('E-G1: WebGL S3D_MAX_NATIVE_TARGETS must be 64');
+  if (!webgl.includes('e->ncolors != ncolors || e->depth != depth || e->mipLevel != mipLevel')) {
+    bad.push('E-G1/E-G2: WebGL FBO lookup key must include mipLevel');
+  }
+  const wgCreate = fnSlice(webgl, 'static S3DNativeTarget* s3d_native_target_find_or_create(');
+  if (!wgCreate.includes('colors[i], mipLevel)')) bad.push('E-G2: WebGL glFramebufferTexture2D must attach mipLevel');
+  if (wgCreate.includes('nativeTargets[0]')) bad.push('E-G1: pool eviction must never touch nativeTargets[0] by index');
+  if (!wgCreate.includes('e == c->nativeTarget') || !wgCreate.includes('e->lastUsed < victim->lastUsed')) {
+    bad.push('E-G1: pool full eviction must be LRU and skip the currently bound target');
+  }
+  const wgUp = fnSlice(webgl, 'int s3d_upload_texture_region(');
+  if (!wgUp.includes('glTexSubImage2D(') || !wgUp.includes('sk_gr_reset_context()') || wgUp.includes('glDeleteTextures') || wgUp.includes('glTexImage2D')) {
+    bad.push('E-G3: WebGL uploadTextureRegion must update in place via glTexSubImage2D without reallocating');
+  }
+
+  // E-G2 D3D12: per-subresource barriers only inside bind_target/batch_end restore, cached MipSlice RTV, viewport mip dims.
+  const dBind = fnSlice(d3d, 'static int s3d_bind_target(');
+  if (dBind.includes('D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES')) bad.push('E-G2: D3D s3d_bind_target must use subresource-scoped barriers, not ALL_SUBRESOURCES');
+  if (!dBind.includes('mip == c->boundMip') || !dBind.includes('s3d_rtv_for_mip(c, want[i], mip)')) {
+    bad.push('E-G2: D3D s3d_bind_target must key on mip and bind mip RTVs');
+  }
+  const dRtv = fnSlice(d3d, 'static int s3d_rtv_for_mip(');
+  if (!dRtv.includes('rd.Texture2D.MipSlice = (UINT)mip;') || !dRtv.includes('t->mipRtv[mip] = slot;')) {
+    bad.push('E-G2: D3D RTV cache must create MipSlice=mip and cache it');
+  }
+  if (!d3d.includes('bt->mipState[bm]') || !d3d.includes('vp.Width = (float)tw;') || !d3d.includes('s3d_rtv_for_mip(c, t, drawMip)')) {
+    bad.push('E-G2/E-G5: D3D draw must clear and set viewport/scissor for the mip level dimensions');
+  }
+  if (!d3d.includes('D3DCOMPILE_FP_CONTRACT_OFF')) bad.push('D3DCompile must pass D3DCOMPILE_FP_CONTRACT_OFF');
+  const dUp = fnSlice(d3d, 'int s3d_upload_texture_region(');
+  if (!dUp.includes('s3d_align256') || !dUp.includes('L->CopyTextureRegion(&dst, (UINT)x, (UINT)y, 0, &srcL, NULL)') || !dUp.includes('s3d_defer_release(c, (IUnknown*)up)') || dUp.includes('s3d_free_texture') || dUp.includes('s3d_make_texture')) {
+    bad.push('E-G3: D3D uploadTextureRegion must be an in-place aligned CopyTextureRegion with deferred release, not a texture rebuild');
+  }
+
+  // Metal mip + region upload pins.
+  if (!metal.includes('rp.colorAttachments[0].level = (NSUInteger)c->nativeMipLevel') || !metal.includes('[enc setViewport:vpv]')) {
+    bad.push('E-G2/E-G5: Metal native mip pass must set attachment level and explicit mip-size viewport');
+  }
+  const mUp = fnSlice(metal, 'int s3d_upload_texture_region(');
+  if (!mUp.includes('copyFromBuffer:buf') || !mUp.includes('toTexture:t')) bad.push('E-G3: Metal uploadTextureRegion must use an in-place blit copy');
+  if (!d3d.includes('#define S3D_MAX_RTV 1024') || !d3d.includes('#define S3D_MAX_DSV 1024')) bad.push('D3D RTV/DSV descriptor pools must have headroom for mip + deferred pipelines');
+  return bad;
+}
+
+registerGroup('native-shader/mip-region', checkNativeMipRegion);

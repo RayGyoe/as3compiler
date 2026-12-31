@@ -127,8 +127,8 @@ extern "C" {
 // S3D_DRAWS_PER_FRAME above.
 #define S3D_MAX_PROGRAMS 256
 #define S3D_MAX_PSOVAR 16
-#define S3D_MAX_RTV 64
-#define S3D_MAX_DSV 16
+#define S3D_MAX_RTV 1024   // mip-level RTV views share the same non-shader-visible heap
+#define S3D_MAX_DSV 1024   // deferred pipelines create many depth attachments; non-shader-visible heap
 #define S3D_RT_DEPTH_SLOTS 4
 // Sampler descriptor blocks: ONE immutable 2*S3D_MAX_TEX-descriptor block per
 // distinct state vector -- descriptors 0..15 are the AGAL arm's shared table
@@ -286,7 +286,18 @@ typedef struct {
   int isDepth;    // DSV slot
   int dsvSlot;
   int uav;        // ALLOW_UNORDERED_ACCESS (every Context3DNative texture)
+  // E-G2 (stage 516): per-mip resource state so rendering into mip k never barriers
+  // unrelated subresources. StateBefore/After of whole-resource transitions keep
+  // every entry synced through s3d_tex_state_all.
+  D3D12_RESOURCE_STATES mipState[32];
+  int mipRtv[32];   // cached extra RTV descriptor slots per mip (-1 = none; mip 0 uses rtvSlot)
 } S3DTexture;
+
+static void s3d_tex_state_all(S3DTexture* t, D3D12_RESOURCE_STATES st) {
+  if (t == NULL) return;
+  t->state = st;
+  for (int k = 0; k < 32; k++) t->mipState[k] = st;
+}
 
 // G-B：VideoTexture 零拷贝桥接条目（定义先于 S3DContext：ctx 内嵌数组）。
 struct S3DVideoBridge {
@@ -601,6 +612,7 @@ typedef struct S3DContext {
   // free -- where each NAMED uniform sits inside the implicit `$Globals` cbuffer,
   // plus the staged copy of that block per stage.
   int nativeMode;
+  int nativeMipLevel;               // E-G2: mip level of the bound native colour target set
   int nativeNColor;                 // colour attachments the live native target set has bound
   int nativeProgNColor;             // colour attachments the live native program writes
   S3DTexture* nativeColors[8];      // the bound set; [0] is what s3d_set_render_target also gets
@@ -640,6 +652,8 @@ typedef struct S3DContext {
   S3DTexture* boundRT;             // render target currently bound on the list
   S3DTexture* boundRTs[8];         // MRT：本 batch 绑定的全部 color attachment
   int boundN;
+  int boundMips[8];                  // mip level each boundRTs[i] entry was bound at
+  int boundMip;                    // mip of the current bound target set
   int boundDs;                     // whether a DSV is bound with it
 
   S3DStream streams[S3D_MAX_STREAMS];
@@ -879,7 +893,8 @@ static int s3d_batch_begin(S3DContext* c) {
   c->lastNativeSmp[1].ptr = 0;
   c->boundRT = NULL;
   c->boundN = 0;
-  for (int i = 0; i < 4; i++) c->boundRTs[i] = NULL;
+  c->boundMip = 0;
+  for (int i = 0; i < 8; i++) { c->boundRTs[i] = NULL; c->boundMips[i] = 0; }
   c->boundDs = -1;
   c->listOpen = 1;
   c->statFrames++;
@@ -891,22 +906,28 @@ static int s3d_batch_begin(S3DContext* c) {
 // PIXEL_SHADER_RESOURCE -- the invariant sk_gpu_draw_texture relies on.
 static void s3d_batch_end(S3DContext* c, int wait) {
   if (!c->listOpen) { if (wait) s3d_wait_idle(c); return; }
-  // MRT：本 batch 绑定的每个 color attachment 都要 barrier 回 SRV。
+  // Restore each colour attachment mip subresource back to PSR (E-G2).
   for (int i = 0; i < c->boundN; i++) {
     S3DTexture* bt = c->boundRTs[i];
-    if (bt != NULL && bt->state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
-      D3D12_RESOURCE_BARRIER b = {};
-      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      b.Transition.pResource = bt->res;
-      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-      b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-      b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-      c->list->ResourceBarrier(1, &b);
-      bt->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if (bt != NULL) {
+      const int bm = c->boundMips[i];
+      if (bm >= 0 && bm < 32 && bt->mipState[bm] == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = bt->res;
+        b.Transition.Subresource = (UINT)bm;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        c->list->ResourceBarrier(1, &b);
+        bt->mipState[bm] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      }
+      bt->state = bt->mipState[0];
     }
     c->boundRTs[i] = NULL;
+    c->boundMips[i] = 0;
   }
   c->boundN = 0;
+  c->boundMip = 0;
   c->boundRT = NULL;
   const int idx = c->slot;
   c->listOpen = 0;
@@ -1010,6 +1031,26 @@ static D3D12_CPU_DESCRIPTOR_HANDLE s3d_rtv_cpu(S3DContext* c, int slot) {
   D3D12_CPU_DESCRIPTOR_HANDLE h = c->rtvHeap->GetCPUDescriptorHandleForHeapStart();
   h.ptr += (SIZE_T)slot * c->rtvInc;
   return h;
+}
+// E-G2: RTV slot for (texture, mip), cached per texture so switching a mip chain's
+// levels every frame allocates zero descriptors after the first pass per level.
+// Returns -1 when mip is outside the resource's allocated chain or pool is full.
+static int s3d_rtv_for_mip(S3DContext* c, S3DTexture* t, int mip) {
+  if (t == NULL || c == NULL) return -1;
+  if (mip <= 0) return t->rtvSlot;
+  if (mip >= t->mips || mip >= 32) return -1;
+  if (t->mipRtv[mip] < 0) {
+    int slot = s3d_take_rtv(c);
+    if (slot < 0) return -1;
+    D3D12_RENDER_TARGET_VIEW_DESC rd = {};
+    rd.Format = t->format;
+    rd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    rd.Texture2D.MipSlice = (UINT)mip;
+    rd.Texture2D.PlaneSlice = 0;
+    c->device->CreateRenderTargetView(t->res, &rd, s3d_rtv_cpu(c, slot));
+    t->mipRtv[mip] = slot;
+  }
+  return t->mipRtv[mip];
 }
 static D3D12_CPU_DESCRIPTOR_HANDLE s3d_dsv_cpu(S3DContext* c, int slot) {
   D3D12_CPU_DESCRIPTOR_HANDLE h = c->dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -1248,7 +1289,8 @@ static S3DTexture* s3d_make_texture_fmt(S3DContext* c, int w, int h, int mips, i
   }
   // COMMON is the legal "unknown" starting state: the first use of this texture
   // (an upload, or binding it as a render target) transitions it explicitly.
-  t->state = D3D12_RESOURCE_STATE_COMMON;
+  s3d_tex_state_all(t, D3D12_RESOURCE_STATE_COMMON);
+  for (int k = 0; k < 32; k++) t->mipRtv[k] = -1;
   const HRESULT hr = c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
                                                         D3D12_RESOURCE_STATE_COMMON, cvp,
                                                         __uuidof(ID3D12Resource), (void**)&t->res);
@@ -1310,9 +1352,11 @@ static int s3d_revive_texture(S3DContext* c, S3DTexture* t) {
                                           t->format == DXGI_FORMAT_R16G16B16A16_FLOAT,
                                           t->format, t->uav);
   if (fresh == NULL) return 0;
+  for (int k = 1; k < 32; k++) { if (t->mipRtv[k] >= 0) s3d_release_rtv(c, t->mipRtv[k]); }
+  for (int k = 0; k < 32; k++) t->mipRtv[k] = -1;
   t->res = fresh->res;
   t->owner = c;
-  t->state = fresh->state;
+  s3d_tex_state_all(t, fresh->state);
   t->rtvSlot = fresh->rtvSlot;
   t->dsvSlot = fresh->dsvSlot;
   t->uav = fresh->uav;
@@ -1324,6 +1368,7 @@ static void s3d_free_texture(S3DContext* c, S3DTexture* t) {
   if (t == NULL) return;
   if (s3d_env("ASC_S3D_LIFE")) fprintf(stderr, "s3d(life) free_texture t=%p res=%p\n", (void*)t, (void*)t->res);
   s3d_release_rtv(c, t->rtvSlot);
+  for (int k = 1; k < 32; k++) if (t->mipRtv[k] >= 0) s3d_release_rtv(c, t->mipRtv[k]);
   s3d_release_dsv(c, t->dsvSlot);
   // The resource may still be referenced by an in-flight submission.
   s3d_defer_release(c, (IUnknown*)t->res);
@@ -1399,7 +1444,7 @@ static int s3d_upload_region_bpp(S3DContext* c, S3DTexture* t, int subres,
     b.Transition.StateBefore = t->state;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
     c->upList->ResourceBarrier(1, &b);
-    t->state = D3D12_RESOURCE_STATE_COPY_DEST;
+    s3d_tex_state_all(t, D3D12_RESOURCE_STATE_COPY_DEST);
   }
   D3D12_TEXTURE_COPY_LOCATION dst = {};
   dst.pResource = t->res;
@@ -1423,7 +1468,7 @@ static int s3d_upload_region_bpp(S3DContext* c, S3DTexture* t, int subres,
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     c->upList->ResourceBarrier(1, &b);
-    t->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    s3d_tex_state_all(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   }
   const int ok = s3d_run_immediate(c);
   up->Release();
@@ -1873,57 +1918,76 @@ static S3DTexture* s3d_cur_target(S3DContext* c) {
 // Make `t` the render target of the open command list: transition it in, bind its
 // RTV (plus the DSV when the draw needs one) and remember it, so the barrier out is
 // emitted exactly once at the batch's end.
-static void s3d_bind_target(S3DContext* c, S3DTexture* t, int dsNeeded) {
-  if (t == NULL) return;
-  // MRT：期望绑定集 = rtSlots[0..rtCount-1]；backbuffer 时单目标。
-  // slot0 缺失而高 slot 活跃是未定标边界：降级为 backbuffer 单目标（不静默画错）。
+static int s3d_bind_target(S3DContext* c, S3DTexture* t, int dsNeeded) {
+  if (t == NULL) return 0;
   S3DTexture* want[8]; int wn = 0;
-  if (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL) {
+  const int isNativeSet = (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL);
+  if (isNativeSet) {
     for (int i = 0; i < c->nativeNColor; i++) want[wn++] = c->nativeColors[i];
   } else if (c->rtCount > 0 && c->rtSlots[0] != NULL) {
     for (int i = 0; i < c->rtCount; i++) want[wn++] = c->rtSlots[i];
   } else {
     want[wn++] = t;
   }
-  int same = (wn == c->boundN);
+  const int mip = isNativeSet ? c->nativeMipLevel : 0;
+  if (mip < 0 || mip >= 32) return 0;
+  for (int i = 0; i < wn; i++) if (want[i] == NULL || mip >= want[i]->mips) return 0;
+  int same = (wn == c->boundN && mip == c->boundMip);
   if (same) for (int i = 0; i < wn; i++) if (c->boundRTs[i] != want[i]) { same = 0; break; }
   if (!same) {
+    // Leave previously bound mips in PSR (subresource-scoped barrier only).
     for (int i = 0; i < c->boundN; i++) {
       S3DTexture* bt = c->boundRTs[i];
-      if (bt != NULL && bt->state == D3D12_RESOURCE_STATE_RENDER_TARGET) {
-        D3D12_RESOURCE_BARRIER b = {};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = bt->res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        c->list->ResourceBarrier(1, &b);
-        bt->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      if (bt != NULL) {
+        const int bm = c->boundMips[i];
+        if (bm >= 0 && bm < 32 && bt->mipState[bm] == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+          D3D12_RESOURCE_BARRIER b = {};
+          b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          b.Transition.pResource = bt->res;
+          b.Transition.Subresource = (UINT)bm;
+          b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+          b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+          c->list->ResourceBarrier(1, &b);
+          bt->mipState[bm] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+        bt->state = bt->mipState[0];
       }
     }
     for (int i = 0; i < wn; i++) {
       S3DTexture* wt = want[i];
-      if (wt != NULL && wt->state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+      if (wt == NULL || mip >= wt->mips) return 0;
+      if (wt->mipState[mip] != D3D12_RESOURCE_STATE_RENDER_TARGET) {
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = wt->res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = wt->state;
+        b.Transition.Subresource = (UINT)mip;
+        b.Transition.StateBefore = wt->mipState[mip];
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
         c->list->ResourceBarrier(1, &b);
-        wt->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        wt->mipState[mip] = D3D12_RESOURCE_STATE_RENDER_TARGET;
       }
+      wt->state = wt->mipState[0];
       c->boundRTs[i] = wt;
+      c->boundMips[i] = mip;
     }
     c->boundN = wn;
     c->boundRT = want[0];
+    c->boundMip = mip;
     c->boundDs = -1;
   }
-  if (c->boundDs != dsNeeded) {
+  if (!same || c->boundDs != dsNeeded) {
     S3DTexture* ds = dsNeeded ? ((c->nativeMode && c->nativeDepth != NULL) ? c->nativeDepth
                                 : (c->renderOverride != NULL ? c->rtDepth : c->depth)) : NULL;
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[8];
-    for (int i = 0; i < wn; i++) rtvs[i] = s3d_rtv_cpu(c, want[i]->rtvSlot);
+    for (int i = 0; i < wn; i++) {
+      const int rslot = s3d_rtv_for_mip(c, want[i], mip);
+      if (rslot < 0) {
+        fprintf(stderr, "stage3d_d3d: no RTV for mip %d of attachment %d (out of RTV descriptors or level not allocated)\n", mip, i);
+        fflush(stderr);
+        return 0;
+      }
+      rtvs[i] = s3d_rtv_cpu(c, rslot);
+    }
     if (ds != NULL && ds->dsvSlot >= 0) {
       D3D12_CPU_DESCRIPTOR_HANDLE dsv = s3d_dsv_cpu(c, ds->dsvSlot);
       c->list->OMSetRenderTargets(wn, rtvs, FALSE, &dsv);
@@ -1933,6 +1997,7 @@ static void s3d_bind_target(S3DContext* c, S3DTexture* t, int dsNeeded) {
       c->boundDs = 0;
     }
   }
+  return 1;
 }
 
 // ---- lifecycle -------------------------------------------------------------
@@ -2138,7 +2203,7 @@ void* s3d_create(int width, int height) {
       b.Transition.StateBefore = firsts[i]->state;
       b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
       c->upList->ResourceBarrier(1, &b);
-      firsts[i]->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      s3d_tex_state_all(firsts[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     s3d_run_immediate(c);
   }
@@ -2295,7 +2360,7 @@ int s3d_resize(void* ctx, int width, int height) {
     b.Transition.StateBefore = c->target->state;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     c->upList->ResourceBarrier(1, &b);
-    c->target->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    s3d_tex_state_all(c->target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     s3d_run_immediate(c);
   }
   s3d_unbind_texture_everywhere(old);
@@ -2950,7 +3015,7 @@ static int s3d_upload_region_half(S3DContext* c, S3DTexture* t, int w, int h, co
     b.Transition.StateBefore = t->state;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
     c->upList->ResourceBarrier(1, &b);
-    t->state = D3D12_RESOURCE_STATE_COPY_DEST;
+    s3d_tex_state_all(t, D3D12_RESOURCE_STATE_COPY_DEST);
   }
   D3D12_TEXTURE_COPY_LOCATION dst = {};
   dst.pResource = t->res;
@@ -2974,7 +3039,7 @@ static int s3d_upload_region_half(S3DContext* c, S3DTexture* t, int w, int h, co
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     c->upList->ResourceBarrier(1, &b);
-    t->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    s3d_tex_state_all(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   }
   const int ok = s3d_run_immediate(c);
   up->Release();
@@ -3122,7 +3187,14 @@ static int s3d_compile_stage(S3DContext* c, const char* src, const char* entry, 
       return 1;
     }
   }
-  const HRESULT hr = D3DCompile(src, strlen(src), NULL, NULL, NULL, entry, profile, 0, 0, &blob, &errs);
+  // D3DCOMPILE_FP_CONTRACT_OFF mirrors clang's -ffp-contract=off: shaders keep IEEE
+  // mul/add rounding instead of fusing into FMA and changing observable results.
+#ifdef D3DCOMPILE_FP_CONTRACT_OFF
+  const UINT d3dcFlags = D3DCOMPILE_FP_CONTRACT_OFF;
+#else
+  const UINT d3dcFlags = 0;
+#endif
+  const HRESULT hr = D3DCompile(src, strlen(src), NULL, NULL, NULL, entry, profile, d3dcFlags, 0, &blob, &errs);
   if (FAILED(hr) || blob == NULL) {
     const char* msg = (errs != NULL) ? (const char*)errs->GetBufferPointer() : "(no message)";
     fprintf(stderr, "stage3d_d3d: %s compile failed: %s\n", profile, msg);
@@ -3508,7 +3580,7 @@ int s3d_draw(void* ctx, int numTriangles) {
       if (c->clearPending && c->clearColor && s3d_batch_begin(c)) {
         S3DTexture* t = s3d_cur_target(c);
         if (t != NULL && t->rtvSlot >= 0) {
-          s3d_bind_target(c, t, 0);
+          if (!s3d_bind_target(c, t, 0)) return 0;
           const float cc[4] = { c->clearR, c->clearG, c->clearB, c->clearA };
           c->list->ClearRenderTargetView(s3d_rtv_cpu(c, t->rtvSlot), cc, 0, NULL);
           for (int i = 1; i < c->rtCount; i++)
@@ -3537,7 +3609,8 @@ int s3d_draw(void* ctx, int numTriangles) {
 
   S3DTexture* t = s3d_cur_target(c);
   if (t == NULL || t->rtvSlot < 0) return 0;
-  s3d_bind_target(c, t, dsNeeded);
+  const int drawMip = (c->nativeMode && c->nativeColors[0] != NULL) ? c->nativeMipLevel : 0;
+  if (!s3d_bind_target(c, t, dsNeeded)) return 0;
 
   // Clear semantics, matching stage3d_glue.mm deliberately: the colour clear
   // applies to the first draw after clear() whatever the depth state is; the
@@ -3547,7 +3620,7 @@ int s3d_draw(void* ctx, int numTriangles) {
   // the reading that cannot lose the clear).
   if (c->clearPending && c->clearColor) {
     const float cc[4] = { c->clearR, c->clearG, c->clearB, c->clearA };
-    c->list->ClearRenderTargetView(s3d_rtv_cpu(c, t->rtvSlot), cc, 0, NULL);
+    c->list->ClearRenderTargetView(s3d_rtv_cpu(c, s3d_rtv_for_mip(c, t, drawMip)), cc, 0, NULL);
     // MRT：clear 作用于全部活跃附件（adl 实测：双 slot clear 蓝后单 oc draw
     // 被丢，rt1 保留蓝）。
     if (!c->nativeMode) {
@@ -3611,9 +3684,11 @@ int s3d_draw(void* ctx, int numTriangles) {
   c->list->SetGraphicsRootSignature(c->rootSig);
   c->list->SetPipelineState(pso);
 
+  int tw = t->width >> drawMip; if (tw < 1) tw = 1;
+  int th = t->height >> drawMip; if (th < 1) th = 1;
   D3D12_VIEWPORT vp = {};
-  vp.Width = (float)t->width;
-  vp.Height = (float)t->height;   // positive: no Y flip, like the Metal backend
+  vp.Width = (float)tw;
+  vp.Height = (float)th;   // positive: no Y flip, like the Metal backend
   vp.MinDepth = 0.0f;
   vp.MaxDepth = 1.0f;
   D3D12_RECT sc = {};
@@ -3621,15 +3696,15 @@ int s3d_draw(void* ctx, int numTriangles) {
     int x = c->scissorX, y = c->scissorY, w = c->scissorW, h = c->scissorH;
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (x > t->width) x = t->width;
-    if (y > t->height) y = t->height;
+    if (x > tw) x = tw;
+    if (y > th) y = th;
     if (w < 0) w = 0;
     if (h < 0) h = 0;
-    if (x + w > t->width) w = t->width - x;
-    if (y + h > t->height) h = t->height - y;
+    if (x + w > tw) w = tw - x;
+    if (y + h > th) h = th - y;
     sc.left = x; sc.top = y; sc.right = x + w; sc.bottom = y + h;
   } else {
-    sc.left = 0; sc.top = 0; sc.right = t->width; sc.bottom = t->height;
+    sc.left = 0; sc.top = 0; sc.right = tw; sc.bottom = th;
   }
   c->list->RSSetViewports(1, &vp);
   c->list->RSSetScissorRects(1, &sc);
@@ -4360,46 +4435,181 @@ void s3d_native_set_sampler_state(void* ctx, int stage, int unit, int filter, in
   c->nativeSmpSet[stage][unit] = 1;
 }
 
-void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
-  if (ctx == NULL) return;
-  S3DContext* c = (S3DContext*)ctx;
-  // The caller's depth texture is bound AS ITSELF when it carries a DSV view. A pass
-  // that only asks for depth without handing one in still gets the private D24S8 the
-  // AGAL RTT path builds -- that shape is AIR's and stays.
-  S3DTexture* dtex = (depth != NULL) ? (S3DTexture*)depth : NULL;
-  if (dtex != NULL && dtex->dsvSlot < 0) {
-    fprintf(stderr, "stage3d_d3d: the native pass's depth texture has no DSV view; "
-                    "depth is off\n");
-    fflush(stderr);
-    dtex = NULL;
+// Returns 1 on success; on refusal leaves the previously bound set intact and writes
+// a reason to err. Unlike the old code path, a depth/colour size mismatch REFUSES the
+// target set rather than silently dropping depth (E-G5).
+int s3d_native_set_targets_mip(void* ctx, void** colors, int ncolors, void* depth, int mipLevel,
+                               char* err, int errcap) {
+  if (err != NULL && errcap > 0) err[0] = 0;
+  if (ctx == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "null Stage3D context");
+    return 0;
   }
-  if (dtex != NULL && colors != NULL && ncolors > 0 && colors[0] != NULL) {
-    const S3DTexture* c0 = (const S3DTexture*)colors[0];
-    if (dtex->width != c0->width || dtex->height != c0->height) {
-      fprintf(stderr, "stage3d_d3d: the native pass's depth texture is %dx%d but the colour "
-                      "attachment is %dx%d; depth is off\n",
-              dtex->width, dtex->height, c0->width, c0->height);
-      fflush(stderr);
-      dtex = NULL;
+  S3DContext* c = (S3DContext*)ctx;
+  if (mipLevel < 0 || mipLevel >= 32) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "mipLevel %d out of range", mipLevel);
+    return 0;
+  }
+  int n = (colors != NULL) ? ncolors : 0;
+  if (n < 0 || n > 8) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "colour attachment count %d outside [0, 8]", n);
+    return 0;
+  }
+  if (n == 0 && mipLevel != 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "mipLevel requires non-empty colour attachments");
+    return 0;
+  }
+  int mw = 0, mh = 0;
+  for (int i = 0; i < n; i++) {
+    S3DTexture* ct = (S3DTexture*)colors[i];
+    if (ct == NULL || !ct->isRT || ct->rtvSlot < 0) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "colour attachment %d has no render-target view (pass renderable: true)", i);
+      return 0;
+    }
+    if (mipLevel >= ct->mips) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "colour attachment %d has %d mip levels; mipLevel %d is out of range", i, ct->mips, mipLevel);
+      return 0;
+    }
+    const int lw = ct->width >> mipLevel < 1 ? 1 : (ct->width >> mipLevel);
+    const int lh = ct->height >> mipLevel < 1 ? 1 : (ct->height >> mipLevel);
+    if (i == 0) { mw = lw; mh = lh; }
+    else if (lw != mw || lh != mh) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "colour attachment %d mip level size %dx%d differs from %dx%d", i, lw, lh, mw, mh);
+      return 0;
     }
   }
+  S3DTexture* dtex = (depth != NULL) ? (S3DTexture*)depth : NULL;
+  if (dtex != NULL) {
+    if (dtex->dsvSlot < 0) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "depth texture has no DSV view");
+      return 0;
+    }
+    if (n > 0 && (dtex->width != mw || dtex->height != mh)) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "depth texture is %dx%d but colour mip level %d is %dx%d (depth is refused rather than silently dropped)", dtex->width, dtex->height, mipLevel, mw, mh);
+      return 0;
+    }
+  }
+  c->nativeMipLevel = mipLevel;
   c->nativeDepth = dtex;
-  if (colors == NULL || ncolors <= 0) {
+  if (n == 0) {
     for (int i = 0; i < 8; i++) c->nativeColors[i] = NULL;
     c->nativeNColor = 1;
-    s3d_set_render_target(ctx, NULL, 0);   // back to the back buffer
-    return;
-  }
-  int n = ncolors;
-  if (n > 8) {
-    fprintf(stderr, "stage3d_d3d: native pass binds %d colour attachments; at most 8 "
-                    "are supported (the rest are not bound)\n", ncolors);
-    fflush(stderr);
-    n = 8;
+    s3d_set_render_target(ctx, NULL, 0);
+    return 1;
   }
   for (int i = 0; i < 8; i++) c->nativeColors[i] = (i < n) ? (S3DTexture*)colors[i] : NULL;
   c->nativeNColor = n;
   s3d_set_render_target(ctx, colors[0], (dtex == NULL && depth != NULL) ? 1 : 0);
+  return 1;
+}
+
+void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
+  (void)s3d_native_set_targets_mip(ctx, colors, ncolors, depth, 0, NULL, 0);
+}
+
+int s3d_texture_mip_count(void* ctx, void* tex) {
+  (void)ctx;
+  if (tex == NULL) return 1;
+  S3DTexture* t = (S3DTexture*)tex;
+  return t->mips > 0 ? t->mips : 1;
+}
+
+// E-G3: in-place level-0 subresource update. Records the upload into the current (or a
+// freshly opened) graphics batch so earlier draws of that batch execute before the copy,
+// and parks the upload buffer on s3d_defer_release (fence 0 = stamped at batch_end).
+// Never destroys/recreates t->res or changes its handle.
+int s3d_upload_texture_region(void* ctx, void* tex, int x, int y, int w, int h, int fmtId,
+                              const void* src, char* err, int errcap) {
+  if (err != NULL && errcap > 0) err[0] = 0;
+  static const int bppTab[9] = { 4, 16, 4, 8, 8, 2, 4, 4, 1 };
+  if (ctx == NULL || tex == NULL || src == NULL) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "null context, texture or source bytes");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  S3DTexture* t = (S3DTexture*)tex;
+  if (t->res == NULL || t->isDepth || t->faces != 1 || fmtId < 0 || fmtId > 8 || fmtId == 7) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "unsupported texture or format id %d for uploadTextureRegion", fmtId);
+    return 0;
+  }
+  const int bpp = bppTab[fmtId];
+  if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > t->width || y + h > t->height) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "rect (%d,%d %dx%d) outside level 0 (%dx%d)", x, y, w, h, t->width, t->height);
+    return 0;
+  }
+  const UINT rowPitch = s3d_align256((UINT)w * (UINT)bpp);
+  const UINT bytes = rowPitch * (UINT)h;
+  D3D12_HEAP_PROPERTIES hp = {};
+  hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC bd = {};
+  bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  bd.Width = bytes;
+  bd.Height = 1;
+  bd.DepthOrArraySize = 1;
+  bd.MipLevels = 1;
+  bd.SampleDesc.Count = 1;
+  bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource* up = NULL;
+  if (FAILED(c->device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
+                                                __uuidof(ID3D12Resource), (void**)&up))) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "upload buffer allocation failed");
+    return 0;
+  }
+  void* map = NULL;
+  D3D12_RANGE rr = { 0, 0 };
+  if (FAILED(up->Map(0, &rr, &map)) || map == NULL) {
+    up->Release();
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "upload buffer map failed");
+    return 0;
+  }
+  for (int r = 0; r < h; r++) {
+    memcpy((uint8_t*)map + (size_t)r * rowPitch, (const uint8_t*)src + (size_t)r * (size_t)w * (size_t)bpp,
+           (size_t)w * (size_t)bpp);
+  }
+  up->Unmap(0, NULL);
+
+  const int wasOpen = c->listOpen;
+  if (!s3d_batch_begin(c)) {
+    up->Release();
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "could not open command batch for upload");
+    return 0;
+  }
+  ID3D12GraphicsCommandList* L = c->list;
+  D3D12_RESOURCE_BARRIER b = {};
+  b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  b.Transition.pResource = t->res;
+  b.Transition.Subresource = 0;
+  b.Transition.StateBefore = t->mipState[0];
+  b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+  L->ResourceBarrier(1, &b);
+  t->mipState[0] = D3D12_RESOURCE_STATE_COPY_DEST;
+
+  D3D12_TEXTURE_COPY_LOCATION dst = {};
+  dst.pResource = t->res;
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  dst.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION srcL = {};
+  srcL.pResource = up;
+  srcL.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  srcL.PlacedFootprint.Offset = 0;
+  srcL.PlacedFootprint.Footprint.Format = t->format;
+  srcL.PlacedFootprint.Footprint.Width = (UINT)w;
+  srcL.PlacedFootprint.Footprint.Height = (UINT)h;
+  srcL.PlacedFootprint.Footprint.Depth = 1;
+  srcL.PlacedFootprint.Footprint.RowPitch = rowPitch;
+  L->CopyTextureRegion(&dst, (UINT)x, (UINT)y, 0, &srcL, NULL);
+
+  b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+  b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  L->ResourceBarrier(1, &b);
+  t->mipState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  t->state = t->mipState[0];
+  s3d_defer_release(c, (IUnknown*)up);
+  // If we opened this batch just for the upload, submit it now WITHOUT waiting on a fence
+  // so a caller that uploads and immediately reads back or presents sees the data queued.
+  if (!wasOpen) s3d_batch_end(c, 0);
+  return 1;
 }
 
 // ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) --------------
@@ -4784,7 +4994,7 @@ int s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int 
       b.Transition.StateBefore = t->state;
       b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       c->list->ResourceBarrier(1, &b);
-      t->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      s3d_tex_state_all(t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
   }
   // (2) upload the staged `$Globals` into a fresh region of the slot's fragment CB
@@ -4852,7 +5062,7 @@ int s3d_compute_dispatch(void* ctx, int gx, int gy, int gz, int lx, int ly, int 
       b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
       c->list->ResourceBarrier(1, &b);
-      t->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+      s3d_tex_state_all(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
   }
   c->list->SetComputeRootSignature(NULL);
@@ -5241,7 +5451,7 @@ static int s3d_generate_mips_gpu(S3DContext* c, S3DTexture* t) {
     b.Transition.StateBefore = t->state;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     L->ResourceBarrier(1, &b);
-    t->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    s3d_tex_state_all(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   }
   // One SRV descriptor per source level (slot lv-1) from the frame arena. The GPU is
   // idle here (s3d_batch_end above waited), so writing the descriptors now is safe.
@@ -5277,6 +5487,7 @@ static int s3d_generate_mips_gpu(S3DContext* c, S3DTexture* t) {
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     L->ResourceBarrier(1, &b);
+    if (lv < 32) t->mipState[lv] = D3D12_RESOURCE_STATE_RENDER_TARGET;
     L->OMSetRenderTargets(1, &rtv, FALSE, NULL);
     D3D12_VIEWPORT vp = {};
     vp.Width = (FLOAT)dw;
@@ -5294,6 +5505,7 @@ static int s3d_generate_mips_gpu(S3DContext* c, S3DTexture* t) {
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     L->ResourceBarrier(1, &b);
+    if (lv < 32) t->mipState[lv] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
   }
   return s3d_run_immediate(c);
 }
@@ -5449,7 +5661,7 @@ static int s3d_readback_into_bpp(S3DContext* c, S3DTexture* src, uint8_t* out, i
     b.Transition.StateBefore = before;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     c->upList->ResourceBarrier(1, &b);
-    src->state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    s3d_tex_state_all(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
   }
   D3D12_TEXTURE_COPY_LOCATION dst = {};
   dst.pResource = c->rbBuf;
@@ -5474,7 +5686,7 @@ static int s3d_readback_into_bpp(S3DContext* c, S3DTexture* src, uint8_t* out, i
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     c->upList->ResourceBarrier(1, &b);
-    src->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    s3d_tex_state_all(src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   }
   if (!s3d_run_immediate(c)) return 0;
 

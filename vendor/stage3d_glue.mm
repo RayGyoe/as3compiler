@@ -490,6 +490,7 @@ struct S3DContext {
   int nativeMode;
   int compilingNative;          // one-shot: the next s3d_compile is the native path's
   int nativeNColor;                // colour attachments the live native target set has bound
+  int nativeMipLevel;              // E-G2: mip level of nativeColor attachments (0 = level 0)
   int nativeProgNColor;            // colour attachments the live native program writes
   // A native program's pipeline can only be built once its vertex streams are
   // known, and a program is USED (s3d_native_use) long before the first draw binds
@@ -2761,7 +2762,7 @@ int s3d_draw(void* ctx, int numTriangles) {
   // context's on-screen pair, or neither. s3d_pass_samples has already validated that
   // every attachment of the pass has a companion with this sample count, so the
   // descriptor below can use them unconditionally.
-  const int msaaRtt = (msaa > 1 && c->nativeMode && c->nativeColor[0] != nil);
+  const int msaaRtt = (msaa > 1 && c->nativeMode && c->nativeColor[0] != nil && c->nativeMipLevel == 0);
   if (msaa > 1 && !msaaRtt) {
     rp.colorAttachments[0].texture = c->msaaColor;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2774,6 +2775,7 @@ int s3d_draw(void* ctx, int numTriangles) {
                      : (c->renderOverride != nil ? c->renderOverride : c->target);
     rp.colorAttachments[0].texture = a0;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    if (c->nativeMode && c->nativeColor[0] != nil) rp.colorAttachments[0].level = (NSUInteger)c->nativeMipLevel;
   }
   // Only the first draw after a clear() clears; subsequent draws accumulate onto
   // the same render target (Starling's clear-then-many-drawTriangles model).
@@ -2799,6 +2801,7 @@ int s3d_draw(void* ctx, int numTriangles) {
     int nn = c->nativeNColor > 8 ? 8 : c->nativeNColor;
     for (int ai = 1; ai < nn; ai++) {
       rp.colorAttachments[ai].texture = c->nativeColor[ai];
+      rp.colorAttachments[ai].level = (NSUInteger)c->nativeMipLevel;
       rp.colorAttachments[ai].loadAction = MTLLoadActionLoad;
       rp.colorAttachments[ai].storeAction = MTLStoreActionStore;
     }
@@ -2911,6 +2914,10 @@ int s3d_draw(void* ctx, int numTriangles) {
   if (c->scissorOn) {
     int rw = c->renderOverride != nil ? (int)c->renderOverride.width : c->width;
     int rh = c->renderOverride != nil ? (int)c->renderOverride.height : c->height;
+    if (c->nativeMode && c->nativeColor[0] != nil && c->nativeMipLevel > 0) {
+      rw = (int)(c->nativeColor[0].width >> c->nativeMipLevel); if (rw < 1) rw = 1;
+      rh = (int)(c->nativeColor[0].height >> c->nativeMipLevel); if (rh < 1) rh = 1;
+    }
     int x = c->scissorX, y = c->scissorY, w = c->scissorW, h = c->scissorH;
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
@@ -2922,6 +2929,15 @@ int s3d_draw(void* ctx, int numTriangles) {
     if (y + h > rh) h = rh - y;
     MTLScissorRect sr; sr.x = x; sr.y = y; sr.width = (NSUInteger)w; sr.height = (NSUInteger)h;
     [enc setScissorRect:sr];
+  }
+  // Metal default viewport uses texture level-0 dimensions even when attachment .level > 0;
+  // set it explicitly for native attachments (mip 0: identical to default).
+  if (c->nativeMode && c->nativeColor[0] != nil && rp.colorAttachments[0].texture != nil) {
+    NSUInteger ml = (NSUInteger)c->nativeMipLevel;
+    NSUInteger lw = rp.colorAttachments[0].texture.width >> ml; if (lw < 1) lw = 1;
+    NSUInteger lh = rp.colorAttachments[0].texture.height >> ml; if (lh < 1) lh = 1;
+    MTLViewport vpv = { 0.0, 0.0, (double)lw, (double)lh, 0.0, 1.0 };
+    [enc setViewport:vpv];
   }
   // Constant arrays vs native uniform buffers. They occupy the SAME index space in
   // Metal ([[buffer(0)]]) but are two different models: AGAL packs every vertex
@@ -3666,26 +3682,102 @@ void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
   }
 }
 
-void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
-  if (ctx == NULL) return;
+int s3d_native_set_targets_mip(void* ctx, void** colors, int ncolors, void* depth, int mipLevel,
+                               char* err, int errcap) {
+  if (err != NULL && errcap > 0) err[0] = 0;
+  if (ctx == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
+  int n = (colors != NULL) ? ncolors : 0;
+  if (n < 0 || n > 8 || mipLevel < 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "invalid colour count %d or mipLevel %d", n, mipLevel);
+    return 0;
+  }
+  if (mipLevel > 0 && (n == 0 || s3d_pass_samples(c) > 1)) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "mipLevel > 0 requires non-empty colour attachments on a single-sampled pass");
+    return 0;
+  }
+  int mw = 0, mh = 0;
+  for (int i = 0; i < n; i++) {
+    id<MTLTexture> t = (id<MTLTexture>)colors[i];
+    if (t == nil || mipLevel >= (int)t.mipmapLevelCount) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "colour attachment %d does not have mip level %d", i, mipLevel);
+      return 0;
+    }
+    int lw = (int)(t.width >> mipLevel); if (lw < 1) lw = 1;
+    int lh = (int)(t.height >> mipLevel); if (lh < 1) lh = 1;
+    if (i == 0) { mw = lw; mh = lh; }
+    else if (lw != mw || lh != mh) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "colour attachment %d mip level size differs from attachment 0", i);
+      return 0;
+    }
+  }
+  id<MTLTexture> dt = (id<MTLTexture>)depth;
+  if (dt != nil && n > 0 && ((int)dt.width != mw || (int)dt.height != mh)) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "depth texture level-0 size must match colour attachments at mipLevel %d (%dx%d)", mipLevel, mw, mh);
+    return 0;
+  }
+  c->nativeMipLevel = mipLevel;
   for (int i = 0; i < 8; i++) {
-    c->nativeColor[i] = (colors != NULL && i < ncolors) ? (id<MTLTexture>)colors[i] : nil;
+    c->nativeColor[i] = (colors != NULL && i < n) ? (id<MTLTexture>)colors[i] : nil;
     c->nativeColorFmt[i] = 0;
   }
-  c->nativeDepth = (id<MTLTexture>)depth;
-  int n = colors != NULL ? ncolors : 0;
-  if (n > 8) {
-    // The AS3 side throws for this (setRenderTargets), so reaching here means a C
-    // caller bypassed it: say what was dropped rather than binding a shorter set.
-    fprintf(stderr, "stage3d_glue: native pass binds %d colour attachments; at most 8 "
-                    "are supported (the rest are not bound)\n", ncolors);
-    n = 8;
-  }
+  c->nativeDepth = dt;
   c->nativeNColor = n > 0 ? n : 1;
   for (int i = 0; i < n; i++) {
     if (c->nativeColor[i] != nil) c->nativeColorFmt[i] = (int)c->nativeColor[i].pixelFormat;
   }
+  return 1;
+}
+
+void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
+  (void)s3d_native_set_targets_mip(ctx, colors, ncolors, depth, 0, NULL, 0);
+}
+
+int s3d_texture_mip_count(void* ctx, void* tex) {
+  (void)ctx;
+  if (tex == NULL) return 1;
+  return (int)((id<MTLTexture>)tex).mipmapLevelCount;
+}
+
+// E-G3: in-place level-0 update via a blit encoder on the context's current command buffer
+// (or a fresh one on the same queue). Queue/encoder order guarantees earlier draws into the
+// texture run before the copy and later render passes read the updated texels -- no fence wait.
+int s3d_upload_texture_region(void* ctx, void* tex, int x, int y, int w, int h, int fmtId,
+                              const void* src, char* err, int errcap) {
+  if (err != NULL && errcap > 0) err[0] = 0;
+  static const int bppTab[9] = { 4, 16, 4, 8, 8, 2, 4, 4, 1 };
+  if (ctx == NULL || tex == NULL || src == NULL || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+      fmtId < 0 || fmtId > 8 || fmtId == 7) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "invalid arguments or format id %d for uploadTextureRegion", fmtId);
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  id<MTLTexture> t = (id<MTLTexture>)tex;
+  if (x + w > (int)t.width || y + h > (int)t.height) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "rect (%d,%d %dx%d) exceeds texture (%dx%d)", x, y, w, h, (int)t.width, (int)t.height);
+    return 0;
+  }
+  const int bpp = bppTab[fmtId];
+  id<MTLBuffer> buf = [c->device newBufferWithBytes:src length:(NSUInteger)(w * bpp * h)
+                                            options:MTLResourceStorageModeShared];
+  if (buf == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "Metal staging buffer allocation failed");
+    return 0;
+  }
+  int ownCb = 0;
+  id<MTLCommandBuffer> cb = c->batch;
+  if (cb == nil) { cb = [c->queue commandBuffer]; ownCb = 1; }
+  if (cb == nil) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "Metal command buffer unavailable");
+    return 0;
+  }
+  id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+  [bl copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:(NSUInteger)(w * bpp)
+      sourceBytesPerImage:(NSUInteger)(w * bpp * h) sourceSize:MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1)
+      toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0)];
+  [bl endEncoding];
+  if (ownCb) [cb commit];
+  return 1;
 }
 
 // ---- compute channel (M43, asaot3d/docs/gpu-compute-design.md) --------------

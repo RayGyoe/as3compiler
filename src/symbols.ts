@@ -8786,7 +8786,20 @@ export class SymbolTable {
           // program needs both, and only this call can say so. `stage` is the
           // compiler's numbering: 0 = vertex, 1 = fragment.
           ['setSamplerStateAtStage', im({ kind: 'void' }, [p('stage', 'int'), p('unit', 'int'), p('wrap', 'String'), p('filter', 'String'), p('mipfilter', 'String')])],
-          ['setRenderTargets', im({ kind: 'void' }, [p('colors', 'Array'), p('depth', 'TextureBase', { kind: 'Null' })])],
+          // mipLevel (E-G2, stage 516): render into mip level k of mipmapped colour attachments.
+          // Default 0 keeps the AIR/enhancement 2-argument shape identical; depth binds level 0
+          // and must match the colour attachments' level-k dimensions.
+          ['setRenderTargets', im({ kind: 'void' }, [p('colors', 'Array'), p('depth', 'TextureBase', { kind: 'Null' }), p('mipLevel', 'int', { kind: 'Num', value: 0, isInt: true })])],
+          // In-place subresource upload (E-G3, stage 516): updates [x, y, w, h) of level 0 of a
+          // Texture WITHOUT destroying or recreating the GPU texture (unlike Texture.uploadFromByteArray,
+          // whose rgbaHalfFloat branch rebuilds o->gpu). Raw little-endian texel bytes from data[offset],
+          // same convention as Stage3D Texture.uploadFromByteArray (set endian = Endian.LITTLE_ENDIAN when
+          // filling with writeFloat/writeShort). Supported formats: bgra, rgba32f, r32f, rg32f,
+          // rgbaHalfFloat, r16f, rg16f, r8 (r11g11b10f and depth formats are refused with #2004).
+          ['uploadTextureRegion', im({ kind: 'void' }, [
+            p('tex', 'TextureBase'), p('x', 'int'), p('y', 'int'), p('w', 'int'), p('h', 'int'),
+            p('data', 'ByteArray'), p('offset', 'uint', { kind: 'Num', value: 0, isInt: false }),
+          ])],
           ['setBackBuffer', im({ kind: 'void' }, [])],
         ]),
         getters: new Map(),

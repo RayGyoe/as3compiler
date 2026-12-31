@@ -21888,6 +21888,18 @@ extern int s3d_native_block(void* ctx, int stage, int slot, const void* bytes, i
 extern void s3d_native_bind_texture(void* ctx, int stage, int slot, void* tex);
 extern void s3d_native_set_sampler_state(void* ctx, int stage, int unit, int filter, int wrap, int mip);
 extern void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth);
+// E-G1/E-G2 (stage 516): target set with mip level. Returns 1 on success, 0 with a
+// human-readable reason in err (incomplete FBO, out-of-range mip, non-renderable attachment,
+// depth/color level-size mismatch, full pool of in-use targets).
+extern int s3d_native_set_targets_mip(void* ctx, void** colors, int ncolors, void* depth, int mipLevel,
+                                      char* err, int errcap);
+// Number of mip levels allocated on a Texture (>= 1).
+extern int s3d_texture_mip_count(void* ctx, void* tex);
+// E-G3 (stage 516): in-place update of [x,y,w,h) on level 0 of an existing GPU texture.
+// Tightly packed source rows (w * bpp bytes per row, little-endian component bytes).
+// Returns 1 on success, 0 with reason in err. Never recreates or rebinds the texture handle.
+extern int s3d_upload_texture_region(void* ctx, void* tex, int x, int y, int w, int h, int fmtId,
+                                     const void* src, char* err, int errcap);
 extern void s3d_native_layout(void* ctx, const char* const* names, const int* kinds,
                               const int* stages, const int* slots, const int* base_types,
                               const int* components, const int* sizes, int count);
@@ -21965,6 +21977,33 @@ static inline void as_s3d_native_set_targets(void* ctx, void** colors, int ncolo
     s3d_native_set_targets(ctx, colors, ncolors, depth);
 #else
     (void)ctx; (void)colors; (void)ncolors; (void)depth;
+#endif
+}
+static inline int as_s3d_native_set_targets_mip(void* ctx, void** colors, int ncolors, void* depth, int mipLevel,
+                                                char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_native_set_targets_mip(ctx, colors, ncolors, depth, mipLevel, err, errcap);
+#else
+    (void)ctx; (void)colors; (void)ncolors; (void)depth; (void)mipLevel;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
+#endif
+}
+static inline int as_s3d_texture_mip_count(void* ctx, void* tex) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_texture_mip_count(ctx, tex);
+#else
+    (void)ctx; (void)tex; return 1;
+#endif
+}
+static inline int as_s3d_upload_texture_region(void* ctx, void* tex, int x, int y, int w, int h, int fmtId,
+                                               const void* src, char* err, int errcap) {
+#ifdef ASC_RENDER_STAGE3D
+    return s3d_upload_texture_region(ctx, tex, x, y, w, h, fmtId, src, err, errcap);
+#else
+    (void)ctx; (void)tex; (void)x; (void)y; (void)w; (void)h; (void)fmtId; (void)src;
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "this build has no Stage3D backend (ASC_RENDER_STAGE3D is off)");
+    return 0;
 #endif
 }
 static inline void* as_s3d_create_texture_fmt(void* ctx, int w, int h, int fmtId, int renderable, int mipmapped) {

@@ -2464,7 +2464,7 @@ registerGroup('stage3d/mrt-attachments', () => {
   ck('d3d: native target set binds every attachment, upload accepts ncolor>1',
     d3d.includes('S3DTexture* nativeColors[8];')
     && d3d.includes('c->nativeColors[i] = (i < n) ? (S3DTexture*)colors[i] : NULL;')
-    && d3d.includes('if (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL) {')
+    && d3d.includes('isNativeSet = (c->nativeMode && c->nativeNColor > 0 && c->nativeColors[0] != NULL)')
     && !d3d.includes('this backend binds one colour attachment'));
   // 程序输出数与目标数是两个量：三后端都各写各的，draw 门按原生通道的方向判。
   ck('metal/webgl/d3d: program output count is its own field',

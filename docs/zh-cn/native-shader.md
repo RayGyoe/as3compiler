@@ -362,7 +362,8 @@ if (nat != null) {
 | `createTexture(w, h, format, renderable, mipmapped = false)` | 11 个格式 id；`renderable` = 可做渲染目标 | M2 / M3（`mipmapped`） |
 | `createDepthTexture(w, h, format)` | `DEPTH_32F` / `DEPTH_16`（只作附件，见 §6.4f） | M3 |
 | `generateMipmaps(tex)` | Metal blit 编码器生成 mip 链 | M3 |
-| `setRenderTargets(colors, depth)` / `setBackBuffer()` | MRT；**空目标集非法**（§6.9 #4） | M2 |
+| `setRenderTargets(colors, depth = null, mipLevel = 0)` / `setBackBuffer()` | MRT；**空目标集非法**（§6.9 #4） | M2 |
+| `uploadTextureRegion(tex, x, y, w, h, data, offset = 0)` | **原位**更新 level 0 子矩形，不销毁/重建纹理（§阶段 516） | 阶段 516 |
 | `setRenderTargetSamples(tex, samples)` | 给**单个**离屏目标挂一张 multisample companion（`1/2/4/8`；返回是否真的生效，见 §6.10） | M34 |
 | `bindTexture(prog, name, tex)` / `bindAttribute(...)` / `drawTriangles(...)` | 绑定与绘制 | M2 |
 
@@ -1973,6 +1974,47 @@ E6 一个阶段「做完」须同时满足（对齐 AGENTS.md §4）。**下表�
 2. **浮点目标的验证口径**：容差怎么定（逐位 / 相对误差 1e-5 / 只比形状）？M3 余项要拿它写断言。
 
 ---
+
+
+---
+
+## 阶段 516（v0.4.498）：原生目标集 mip 级渲染、原位区域上传与 FBO/描述符池（E-G1/E-G2/E-G3/E-G5）
+
+面向多 pass 延迟渲染（G-buffer、SSR 粗糙度 mip 模糊链、每帧 GPU 骨骼矩阵更新）的原生通道补齐，全部为 opt-in 增强，
+AIR 已定义的 `Context3D.setRenderToTexture` / `Texture.uploadFromByteArray` 行为保持不变。
+
+- **`setRenderTargets(colors:Array, depth:TextureBase = null, mipLevel:int = 0):void`**：
+  新增尾部默认参数 `mipLevel = 0`，既有 1/2 参数调用生成 C 逐字传 `0`（`unit: native-shader/mip-region` 钉住）。
+  - **WebGL2**：`S3D_MAX_NATIVE_TARGETS` 由 8 提到 **64**；FBO 缓存键为 `(colors[], depth, mipLevel)`，
+    `glFramebufferTexture2D` 的 level 传 `mipLevel`（depth 固定绑 level 0）。池满时只淘汰**非当前绑定**且 `lastUsed` 最小的
+    LRU 槽，**严禁盲删 `nativeTargets[0]`**。`createTexture(..., mipmapped: true)` 现在直接预分配全部 mip 层存储，
+    因此写 mip k 不必先 `generateMipmaps` 就有完整 FBO。FBO incomplete（含 `glGetError` 非 0）销毁临时 FBO、清空槽位并返回失败，
+    不会把坏 FBO 留在缓存里。
+  - **D3D12**：`S3DTexture` 增 `mipState[32]`（每 subresource 独立状态）与 `mipRtv[32]`（每 mip 缓存的 RTV 描述符槽，mip 0 仍用 `rtvSlot`）；
+    所有原本整资源状态转移都经 `s3d_tex_state_all` 同步各层，而目标切换与 batch 结束只对绑定的那一 subresource 发 barrier 并转回
+    `PIXEL_SHADER_RESOURCE`。`s3d_bind_target` 的 `same` 判定加入 `boundMip`，切到同一张纹理的另一 mip 也会重绑 `OMSetRenderTargets`。
+    draw 的 `ClearRenderTargetView`、viewport 与 scissor 都按目标 mip 尺寸计算（`max(1, w >> mip)`）。创建期另修：纹理销毁/revive
+    释放并复位扩展 `mipRtv`；`S3D_MAX_RTV` 64 → **1024**、`S3D_MAX_DSV` 16 → **1024**（均为非着色器可见描述符堆，服务多目标与多深度附件管线）。
+  - **Metal**：`rp.colorAttachments[i].level` 设为 `nativeMipLevel`，并显式 `setViewport` 为 mip 尺寸（Metal 默认 viewport 用 level 0 宽高）；
+    `mipLevel > 0` 在多采样 pass 上明确拒绝（不支持 MSAA mip 附件）。mip 0 行为与旧路径完全一致。
+  - **E-G5 显式报错不静默**：`mipLevel < 0 || >= 32`、空颜色附件却传非 0 `mipLevel`、非 mipmapped 纹理或越界 mipLevel、颜色附件互不同尺寸、
+    depth level 0 尺寸与颜色 mip 尺寸不符（后端**拒绝整个目标集**，不再像旧代码那样只打 stderr 然后把深度关掉）都抛 `ArgumentError #2004`，
+    消息带具体附件序号与期望/实际尺寸。
+- **`uploadTextureRegion(tex:TextureBase, x:int, y:int, w:int, h:int, data:ByteArray, offset:uint = 0):void`**：
+  对 level 0 的 `[x, y, w, h)` 矩形做**原位 GPU 纹理更新**，绝不销毁/重建 `tex->gpu`（根治 `uploadFromByteArray` 对
+  `rgbaHalfFloat` 销毁重建并丢 renderable 的问题，且补上 `rgba32f` 上传路径）。
+  支持格式：`bgra`、`rgba32f`、`r32f`、`rg32f`、`rgbaHalfFloat`、`r16f`、`rg16f`、`r8`；`r11g11b10f` 与 depth 格式明确抛 `#2004`。
+  字节约定与 Stage3D `Texture.uploadFromByteArray` 一致：从 `data[offset]` 起读取紧密排列的小端纹素行（用 `writeFloat`/`writeShort` 写入前把
+  `ByteArray.endian` 设为 `Endian.LITTLE_ENDIAN`）。越界矩形、空 `ByteArray`（`#2007`）或字节数不足抛 `#2004` 且带 needed/available 字节数。
+  - **D3D12**：行 pitch 按 256 B 对齐拷入上传堆缓冲，在**当前打开的 batch**（或临时打开的 batch，录完立即不阻塞提交）里记录
+    子资源 0 的 `COPY_DEST` → `CopyTextureRegion`（`DstX/DstY` 偏移）→ `PIXEL_SHADER_RESOURCE` barrier，并用 `s3d_defer_release`
+    把临时缓冲挂到本次提交 fence 后释放——**不做阻塞 fence 等待、不重建纹理**。
+  - **WebGL2**：`glBindTexture` + `glPixelStorei(GL_UNPACK_ALIGNMENT, 1)` + `glTexSubImage2D` + 恢复默认对齐 + `sk_gr_reset_context()`。
+  - **Metal**：在当前 `MTLCommandBuffer`（同一队列）上插 blit encoder `copyFromBuffer:toTexture:`，编码器顺序保证与前后渲染 pass 自动排序、无 fence 等待。
+- **D3DCompile 浮点契约**：`s3d_compile_stage` 传 `D3DCOMPILE_FP_CONTRACT_OFF`（若 SDK 头定义了该宏），与构建层 `-ffp-contract=off`
+  对齐，禁止 HLSL 编译器把 mul+add 融合成 FMA 改变 IEEE 舍入结果。
+- **验收**：`unit: native-shader/mip-region` + `stage3d/*`、`native-shader/*` 单元全绿；`asaot3d/probes/native-mip-region/` 运行时 GPU 探针在
+  D3D12（39 项 PASS（含 `mat4[4]` std140 步长））与浏览器 WebGL2（E-G1 32 组×32 帧 FBO create/delete 增量精确为 0、80 组超 64 池后 LRU 淘汰且颜色全对，E-G2/G3/G5 全过）实测通过。
 
 ## 13. 参考链接
 

@@ -154,6 +154,7 @@ struct S3DRtTex {
   GLuint id;
   int width, height;
   int isHalf;     // GL_RGBA16F instead of GL_RGBA8 (readback must narrow it)
+  int mips;       // mip levels allocated on the GL texture (1 = level 0 only)
 };
 
 // A native (Context3DNative) target set: up to four colour attachments plus an
@@ -166,10 +167,15 @@ struct S3DNativeTarget {
   GLuint colors[8];
   int ncolors;
   GLuint depth;
-  int width, height;
+  int width, height;    // attachment pixel dimensions AT mipLevel
+  int mipLevel;         // mip level attached on colour attachments
+  unsigned long long lastUsed;   // LRU tick of last bind
   int complete;      // 0 = the GL driver refused this set (reported once)
 };
-#define S3D_MAX_NATIVE_TARGETS 8
+// E-G1 (stage 516): pool of 64 target FBOs with LRU eviction; slot 0 is never blindly
+// deleted (only an unreferenced slot with smallest lastUsed and not currently bound is
+// evicted). The FBO cache key is (colors[], depth, mipLevel).
+#define S3D_MAX_NATIVE_TARGETS 64
 // Samplers a native program may declare in one stage. Not S3D_MAX_TEX (8): that is the
 // AGAL limit on texture *registers*, and a translated GLSL ES 3.00 program is not
 // written in AGAL. GLES3 guarantees 16 per stage, which is the real ceiling here.
@@ -483,6 +489,8 @@ struct S3DContext {
   GLuint nativeBlockBuf[2][S3D_MAX_NATIVE_BLOCK];
   int nativeBlockIndex[2][S3D_MAX_NATIVE_BLOCK];  // glGetUniformBlockIndex, -1 = not declared
   S3DNativeTarget nativeTargets[S3D_MAX_NATIVE_TARGETS];
+  unsigned long long nativeTick;      // monotonically increasing LRU clock
+  unsigned long long nativeFboCreates; // cumulative FBO creations (diagnostics)
   S3DNativeTarget* nativeTarget;          // NULL = draw to the back buffer
   GLuint nativeLayoutProg;                // program the layout table was resolved for
   unsigned long long nativeLayoutHash;    // and the table it was resolved from
@@ -1048,14 +1056,14 @@ int s3d_upload_constants(void* ctx, int isFragment, const double* data, int coun
 // be asked to make drawable. Growing is not optional bookkeeping: losing an entry
 // means the FBO below falls back to the screen size, which draws wrong rather than
 // failing, so a failed realloc is reported instead of swallowed.
-static void s3d_rt_register(S3DContext* c, GLuint id, int width, int height, int isHalf) {
+static S3DRtTex* s3d_rt_register(S3DContext* c, GLuint id, int width, int height, int isHalf) {
   if (c->rtTexN >= c->rtTexCap) {
     int cap = c->rtTexCap == 0 ? 32 : c->rtTexCap * 2;
     S3DRtTex* nx = (S3DRtTex*)realloc(c->rtTex, (size_t)cap * sizeof *nx);
     if (nx == NULL) {
       fprintf(stderr, "stage3d_webgl: out of memory recording texture %u (%dx%d); a framebuffer for it would be sized from the screen\n",
               (unsigned)id, width, height);
-      return;
+      return NULL;
     }
     c->rtTex = nx;
     c->rtTexCap = cap;
@@ -1065,6 +1073,8 @@ static void s3d_rt_register(S3DContext* c, GLuint id, int width, int height, int
   e->width = width;
   e->height = height;
   e->isHalf = isHalf;
+  e->mips = 1;
+  return e;
 }
 
 
@@ -1225,6 +1235,17 @@ void s3d_destroy_texture(void* tex) {
     }
     for (int i = 0; i < c->rtTexN; i++) {
       if (c->rtTex[i].id == t) { c->rtTex[i] = c->rtTex[--c->rtTexN]; break; }
+    }
+    for (int j = 0; j < S3D_MAX_NATIVE_TARGETS; j++) {
+      S3DNativeTarget* nt = &c->nativeTargets[j];
+      if (!nt->used) continue;
+      int hit = (nt->depth == t);
+      for (int m = 0; m < nt->ncolors && m < 8; m++) if (nt->colors[m] == t) hit = 1;
+      if (hit) {
+        if (c->nativeTarget == nt) c->nativeTarget = NULL;
+        if (nt->fbo != 0) glDeleteFramebuffers(1, &nt->fbo);
+        memset(nt, 0, sizeof *nt);
+      }
     }
   }
   sk_gr_reset_context();
@@ -2568,87 +2589,166 @@ static void s3d_bind_native_textures(S3DContext* c) {
   (void)dirty;
 }
 
-// A native target set: up to four colour textures plus an optional depth texture, cached
-// by identity. Everything is attached as a TEXTURE (not a renderbuffer) because the
-// whole point of a native target is that the same object is sampled afterwards.
-static S3DNativeTarget* s3d_native_target_create(S3DContext* c, const GLuint* colors, int ncolors, GLuint depth) {
+// A native target set: up to 8 colour textures at mip level mipLevel plus an optional
+// depth texture (attached at level 0). Cached by (colors[], depth, mipLevel); pool size is
+// 64 and eviction is LRU of a slot that is NOT currently bound (never blindly slot 0).
+static S3DNativeTarget* s3d_native_target_find_or_create(S3DContext* c, const GLuint* colors, int ncolors,
+                                                         GLuint depth, int mipLevel, char* err, int errcap) {
+  c->nativeTick++;
+  for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++) {
+    S3DNativeTarget* e = &c->nativeTargets[i];
+    if (!e->used || e->ncolors != ncolors || e->depth != depth || e->mipLevel != mipLevel) continue;
+    int same = 1;
+    for (int k = 0; k < ncolors; k++) if (e->colors[k] != colors[k]) { same = 0; break; }
+    if (same) { e->lastUsed = c->nativeTick; return e; }
+  }
   S3DNativeTarget* t = NULL;
-  for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++)
+  for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++) {
     if (!c->nativeTargets[i].used) { t = &c->nativeTargets[i]; break; }
+  }
   if (t == NULL) {
-    // No free slot: recycle the first. A pass list with more than eight live sets is
-    // outside what this channel is used for, and reusing one is visible (a wasted
-    // create) rather than silently wrong.
-    t = &c->nativeTargets[0];
-    if (t->fbo != 0) glDeleteFramebuffers(1, &t->fbo);
+    // Pool full: evict the least-recently-used set that is not currently bound.
+    S3DNativeTarget* victim = NULL;
+    for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++) {
+      S3DNativeTarget* e = &c->nativeTargets[i];
+      if (!e->used || e == c->nativeTarget) continue;
+      if (victim == NULL || e->lastUsed < victim->lastUsed) victim = e;
+    }
+    if (victim == NULL) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "native target FBO pool (%d) exhausted", S3D_MAX_NATIVE_TARGETS);
+      return NULL;
+    }
+    if (victim->fbo != 0) glDeleteFramebuffers(1, &victim->fbo);
+    t = victim;
   }
   memset(t, 0, sizeof *t);
   t->ncolors = ncolors;
   t->depth = depth;
+  t->mipLevel = mipLevel;
   for (int i = 0; i < ncolors && i < 8; i++) t->colors[i] = colors[i];
-  // Size comes from the registry: WebGL2 has no glGetTexLevelParameteriv (that is ES
-  // 3.1), so every texture this file creates records its dimensions at creation.
   int w = 0, h = 0;
   for (int i = 0; i < c->rtTexN; i++) {
     if (ncolors > 0 && c->rtTex[i].id == colors[0]) { w = c->rtTex[i].width; h = c->rtTex[i].height; break; }
     if (ncolors == 0 && depth != 0 && c->rtTex[i].id == depth) { w = c->rtTex[i].width; h = c->rtTex[i].height; break; }
   }
   if (w <= 0 || h <= 0) { w = c->width; h = c->height; }
+  w >>= mipLevel; if (w < 1) w = 1;
+  h >>= mipLevel; if (h < 1) h = 1;
   t->width = w;
   t->height = h;
+  while (glGetError() != 0) { }
   glGenFramebuffers(1, &t->fbo);
   glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
   GLenum bufs[8] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3,
                      GL_COLOR_ATTACHMENT4, GL_COLOR_ATTACHMENT5, GL_COLOR_ATTACHMENT6, GL_COLOR_ATTACHMENT7 };
   for (int i = 0; i < ncolors && i < 8; i++) {
-    if (colors[i] != 0) glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, colors[i], 0);
+    if (colors[i] != 0) glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, colors[i], mipLevel);
   }
   if (ncolors > 0) glDrawBuffers(ncolors, bufs);
   else { GLenum none = GL_NONE; glDrawBuffers(1, &none); }
   if (depth != 0) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
   GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  GLenum ge = glGetError();
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  t->used = 1;
-  t->complete = (st == GL_FRAMEBUFFER_COMPLETE);
-  if (!t->complete) {
-    // Reported with the ids so the caller can map them back to its own passes: an
-    // incomplete native target is otherwise a silently black picture. The most common
-    // cause on WebGL2 is a MRT set whose attachments differ in FORMAT (the spec
-    // requires them to match), which no amount of correct shader code fixes.
-    fprintf(stderr, "stage3d_webgl: native target FBO incomplete (0x%x) colors=%u,%u,%u,%u,%u,%u,%u,%u depth=%u %dx%d\n",
-            (unsigned)st, (unsigned)t->colors[0], (unsigned)t->colors[1], (unsigned)t->colors[2],
-            (unsigned)t->colors[3], (unsigned)t->colors[4], (unsigned)t->colors[5],
-            (unsigned)t->colors[6], (unsigned)t->colors[7], (unsigned)depth, w, h);
+  if (st != GL_FRAMEBUFFER_COMPLETE || ge != 0) {
+    fprintf(stderr, "stage3d_webgl: native target FBO incomplete (0x%x, gl err 0x%x) mipLevel=%d colors=%u,%u,%u,%u depth=%u %dx%d\n",
+            (unsigned)st, (unsigned)ge, mipLevel, (unsigned)t->colors[0], (unsigned)t->colors[1],
+            (unsigned)t->colors[2], (unsigned)t->colors[3], (unsigned)depth, w, h);
+    if (err != NULL && errcap > 0) {
+      snprintf(err, (size_t)errcap, "native FBO incomplete (0x%x) at mipLevel %d (%dx%d); attachments must share format compatibility and mip %d must be allocated",
+               (unsigned)st, mipLevel, w, h, mipLevel);
+    }
+    if (t->fbo != 0) glDeleteFramebuffers(1, &t->fbo);
+    memset(t, 0, sizeof *t);
+    sk_gr_reset_context();
+    return NULL;
   }
+  t->used = 1;
+  t->complete = 1;
+  t->lastUsed = c->nativeTick;
+  c->nativeFboCreates++;
+  sk_gr_reset_context();
   return t;
 }
 
-void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
-  if (ctx == NULL) return;
+int s3d_native_set_targets_mip(void* ctx, void** colors, int ncolors, void* depth, int mipLevel,
+                               char* err, int errcap) {
+  if (err != NULL && errcap > 0) err[0] = 0;
+  if (ctx == NULL) return 0;
   S3DContext* c = (S3DContext*)ctx;
-  int n = colors != NULL ? ncolors : 0;
-  if (n > 8) {
-    fprintf(stderr, "stage3d_webgl: native pass binds %d colour attachments; at most 8 "
-                    "are supported (the rest are not bound)\n", ncolors);
-    n = 8;
+  int n = (colors != NULL) ? ncolors : 0;
+  if (n < 0 || n > 8 || mipLevel < 0 || (n == 0 && mipLevel != 0)) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "invalid colour count %d or mipLevel %d", n, mipLevel);
+    return 0;
   }
-  if (n < 0) n = 0;
   GLuint col[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
   for (int i = 0; i < n; i++) col[i] = (GLuint)(uintptr_t)(colors[i]);
   GLuint d = (GLuint)(uintptr_t)depth;
-  if (n == 0 && d == 0) { c->nativeTarget = NULL; sk_gr_reset_context(); return; }
-  S3DNativeTarget* t = NULL;
-  for (int i = 0; i < S3D_MAX_NATIVE_TARGETS; i++) {
-    S3DNativeTarget* e = &c->nativeTargets[i];
-    if (!e->used || e->ncolors != n || e->depth != d) continue;
-    int same = 1;
-    for (int k = 0; k < n; k++) if (e->colors[k] != col[k]) { same = 0; break; }
-    if (same) { t = e; break; }
+  if (n == 0 && d == 0) { c->nativeTarget = NULL; sk_gr_reset_context(); return 1; }
+  S3DNativeTarget* t = s3d_native_target_find_or_create(c, col, n, d, mipLevel, err, errcap);
+  if (t == NULL) {
+    c->nativeTarget = NULL;
+    sk_gr_reset_context();
+    return 0;
   }
-  if (t == NULL) t = s3d_native_target_create(c, col, n, d);
   c->nativeTarget = t;
-  if (t != NULL) c->nativeNColor = t->ncolors > 0 ? t->ncolors : 1;
+  c->nativeNColor = t->ncolors > 0 ? t->ncolors : 1;
   sk_gr_reset_context();
+  return 1;
+}
+
+void s3d_native_set_targets(void* ctx, void** colors, int ncolors, void* depth) {
+  (void)s3d_native_set_targets_mip(ctx, colors, ncolors, depth, 0, NULL, 0);
+}
+
+int s3d_texture_mip_count(void* ctx, void* tex) {
+  if (ctx == NULL || tex == NULL) return 1;
+  S3DContext* c = (S3DContext*)ctx;
+  GLuint t = (GLuint)(uintptr_t)tex;
+  for (int i = 0; i < c->rtTexN; i++) {
+    if (c->rtTex[i].id == t) return c->rtTex[i].mips > 0 ? c->rtTex[i].mips : 1;
+  }
+  return 1;
+}
+
+// E-G3: in-place texel sub-rectangle update via glTexSubImage2D on level 0. The GL texture
+// object is bound and written in place -- its GLuint name never changes.
+int s3d_upload_texture_region(void* ctx, void* tex, int x, int y, int w, int h, int fmtId,
+                              const void* src, char* err, int errcap) {
+  if (err != NULL && errcap > 0) err[0] = 0;
+  if (ctx == NULL || tex == NULL || src == NULL || x < 0 || y < 0 || w <= 0 || h <= 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "invalid arguments for uploadTextureRegion");
+    return 0;
+  }
+  S3DContext* c = (S3DContext*)ctx;
+  GLuint t = (GLuint)(uintptr_t)tex;
+  GLint internal = 0;
+  GLenum format = 0, type = 0;
+  int isDepth = 0;
+  if (fmtId < 0 || fmtId == 7 || fmtId > 8 || !s3d_fmt_web(fmtId, &internal, &format, &type, &isDepth) || isDepth) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "unsupported format id %d for uploadTextureRegion", fmtId);
+    return 0;
+  }
+  for (int i = 0; i < c->rtTexN; i++) {
+    if (c->rtTex[i].id == t && (x + w > c->rtTex[i].width || y + h > c->rtTex[i].height)) {
+      if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "rect (%d,%d %dx%d) exceeds texture (%dx%d)", x, y, w, h, c->rtTex[i].width, c->rtTex[i].height);
+      return 0;
+    }
+  }
+  while (glGetError() != 0) { }
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, t);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, format, type, src);
+  GLenum ge = glGetError();
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  sk_gr_reset_context();
+  if (ge != 0) {
+    if (err != NULL && errcap > 0) snprintf(err, (size_t)errcap, "glTexSubImage2D failed (GL error 0x%x)", (unsigned)ge);
+    return 0;
+  }
+  return 1;
 }
 
 void* s3d_create_texture_fmt(void* ctx, int width, int height, int fmtId, int renderable, int mipmapped) {
@@ -2680,8 +2780,22 @@ void* s3d_create_texture_fmt(void* ctx, int width, int height, int fmtId, int re
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
   }
   (void)renderable;
-  s3d_rt_register(c, tex, width, height, fmtId == 4 ? 1 : 0);
-  (void)mipmapped;  // the chain is allocated by the first s3d_generate_mips call
+  // E-G2 (stage 516): pre-allocate mip levels for mipmapped textures so attaching mip k
+  // to a framebuffer works before generateMipmaps is ever called. Storage stays mutable
+  // (uploadTextureRegion / glTexSubImage2D and generateMipmaps keep working).
+  int nlv = 1;
+  if (mipmapped) {
+    int dim = width > height ? width : height;
+    while (dim > 1) { dim >>= 1; nlv++; }
+    for (int lv = 1; lv < nlv; lv++) {
+      int lw = width >> lv, lh = height >> lv;
+      if (lw < 1) lw = 1;
+      if (lh < 1) lh = 1;
+      glTexImage2D(GL_TEXTURE_2D, lv, internal, lw, lh, 0, format, type, NULL);
+    }
+  }
+  S3DRtTex* re = s3d_rt_register(c, tex, width, height, fmtId == 4 ? 1 : 0);
+  if (re != NULL) re->mips = nlv;
   sk_gr_reset_context();
   return (void*)(uintptr_t)tex;
 }

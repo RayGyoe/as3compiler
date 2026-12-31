@@ -2076,6 +2076,29 @@ verified from unverified** so "the code landed" is never confused with "it was a
 
 ---
 
+
+---
+
+## Stage 516 (v0.4.498): mip-level render targets, in-place region upload and pool headroom (E-G1/E-G2/E-G3/E-G5)
+
+Opt-in native-channel additions for deferred multi-pass renderers (G-buffers, SSR roughness mip blur chains, per-frame GPU bone-matrix uploads).
+AIR-defined `Context3D.setRenderToTexture` and `Texture.uploadFromByteArray` behaviour is unchanged.
+
+- **`setRenderTargets(colors:Array, depth:TextureBase = null, mipLevel:int = 0):void`**: trailing default `mipLevel = 0` keeps existing 1/2-argument calls passing literal `0`.
+  - **WebGL2**: `S3D_MAX_NATIVE_TARGETS` raised 8 → **64**; FBO cache key includes `mipLevel` and `glFramebufferTexture2D` attaches at `mipLevel` (depth at level 0).
+    When full, eviction picks the least-recently-used slot that is **not currently bound** — it never blindly deletes slot 0.
+    `createTexture(..., mipmapped: true)` pre-allocates every mip level's storage so mip FBOs are complete before `generateMipmaps`.
+    Incomplete FBOs (or non-zero `glGetError`) are deleted immediately and refused rather than cached.
+  - **D3D12**: `S3DTexture` carries per-subresource `mipState[32]` and cached extra `mipRtv[32]` slots; target switches and batch end transition **only** the bound mip subresources and return them to `PIXEL_SHADER_RESOURCE` so every generated mip is sampleable afterwards. `ClearRenderTargetView`, viewport and scissor all use the mip-level dimensions. Extra RTVs are released on texture free/revive; `S3D_MAX_RTV` 64 → **1024**, `S3D_MAX_DSV` 16 → **1024**.
+  - **Metal**: sets `rp.colorAttachments[i].level` and an explicit mip-sized `setViewport` (Metal's default viewport uses level-0 size). `mipLevel > 0` on a multisampled pass is refused explicitly.
+  - **Explicit errors, never silent**: negative/out-of-range `mipLevel`, non-zero `mipLevel` with no colour attachment, colour size mismatch, or depth level-0 size mismatch throw `ArgumentError #2004` naming attachment index and expected/actual sizes. The backend refuses a mismatched depth set outright instead of printing to stderr and turning depth off.
+- **`uploadTextureRegion(tex:TextureBase, x:int, y:int, w:int, h:int, data:ByteArray, offset:uint = 0):void`**:
+  In-place level-0 sub-rectangle update; never destroys or recreates `tex->gpu`. Formats: `bgra`, `rgba32f`, `r32f`, `rg32f`, `rgbaHalfFloat`, `r16f`, `rg16f`, `r8` (`r11g11b10f` and depth refused with `#2004`). Source bytes from `data[offset]` are tightly packed little-endian texel rows (same convention as `Texture.uploadFromByteArray`; set `ByteArray.endian = Endian.LITTLE_ENDIAN` when using `writeFloat`/`writeShort`).
+  - **D3D12**: 256-byte-aligned upload rows copied into a committed upload buffer and recorded into the open batch (subresource-0 barrier + `CopyTextureRegion` with `DstX/DstY`), buffer retired via `s3d_defer_release` on the batch's fence — no blocking fence wait, no texture recreation.
+  - **WebGL2**: `glTexSubImage2D` with `GL_UNPACK_ALIGNMENT = 1` and `sk_gr_reset_context()`. **Metal**: blit `copyFromBuffer:toTexture:` on the context's command buffer (queue/encoder ordered, no fence wait).
+- **D3DCompile FP contract**: passes `D3DCOMPILE_FP_CONTRACT_OFF` (when defined by the SDK headers), matching clang's `-ffp-contract=off` so mul+add is not fused into FMA.
+- **Verification**: unit group `native-shader/mip-region`; runtime GPU probe `asaot3d/probes/native-mip-region/` passes on D3D12 (39 checks, including `mat4[4]` std140 stride) and browser WebGL2 (32 sets × 32 frames with exact `createFramebuffer`/`deleteFramebuffer` delta 0, then 80-set LRU pool overflow with exact colours).
+
 ## 13. References
 
 - [ActionScript 3.0 reference: `Context3DTextureFormat`](https://airsdk.dev/reference/actionscript/3.0/flash/display3D/Context3DTextureFormat.html)

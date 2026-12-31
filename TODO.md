@@ -7870,7 +7870,7 @@ Numeric 统一（`int && Number` → `double`）这一处：`adl` 实测 `r6=0(n
 并改正 `src/runtime.ts` 里「window_glue.cc 定义这五个」的错误注释。**两道新关口**：① 单元组
 `unit: backendparity` 新增 4 条钉子（从 `runtime.ts` 的 WINGPU 块**导出**中性名集合，要求
 `metal_glue.mm` 与 `d3d_glue.cc` **双方**都实现且不得多出）——已做反向对照（临时移除一个转发即变红）；
-② `test/examples.ts` 新增一个真关口用例 `example: air-native (--air-app + renderMode=direct: 
+② `test/examples.ts` 新增一个真关口用例 `example: air-native (--air-app + renderMode=direct:
 compile+link only)`，用**用户的命令形态**编译+链接（带 `--run` 会开真窗口不返回，故只验链接），
 并在 vendor 库缺失时显式 SKIP。此用例已做双向对照（破坏 macOS 实现 → 链接失败变红；还原 → 绿）。
 
@@ -22147,7 +22147,7 @@ Windows 档案必须叫 `NAME.lib`（无 `lib` 前缀，MSVC 的 `-lNAME` 自己
 `flash.media`** 的程序直接 `redefinition of 'sk_gpu_hdr_active'` 编不过（上一轮全量因此多了
 两条红）。桩只留一处；`unit: platform/BackendParity` 从「两个后端不许发明 seam 外的 `sk_gpu_*`」
 换成本轮更准确的表述：**只允许 HDR 那一对，且只许 D3D12 侧实现、metal 侧必须没有、
-非 D3D 由 `video_glue.c` 的 static 桩回答「不是 HDR」**——同一条不变量，换成按名字白名单 + 
+非 D3D 由 `video_glue.c` 的 static 桩回答「不是 HDR」**——同一条不变量，换成按名字白名单 +
 按后端分列。
 
 **边界（如实报明）**：本机输出报 `colorSpace=SDR G22/P709, bpc=8`——GPU 能建 F16 scRGB 交换链、
@@ -26269,3 +26269,26 @@ demo 钉成 1800×1169，内容在 AIR 的 320 宽窗口里同样落在窗外，
   转成相对路径后被 `File_new` 的绝对路径校验以 `#2004` 拒绝；现 Web 分支返回 `"/"`，native 分支不变。
 - **钉与文档**：`unit: build/WebAssetDelivery`（C 分支守卫、host/virtual 排除模式、非 Web 忽略）；`docs/{zh-cn,en}/compile.md`
   `preload-excludes` 表后新增按需加载说明。
+
+## 阶段五百一十六：原生目标集 mip 级渲染、原位区域上传与 FBO/描述符池（E-G1/E-G2/E-G3/E-G5）（v0.4.497 → v0.4.498）
+
+> 来源：nyc-m36 对齐 slop-newyork@3c90d3d 延迟渲染管线需要写单 mip 模糊链、每帧原位更新 GPU 骨骼矩阵（不能销毁重建纹理）、
+> 同时存活 32+ 组目标集（WebGL2 旧 FBO 池 8 槽满池盲删 slot 0），以及深度/尺寸不一致时不静默关深度。
+
+- **`Context3DNative.setRenderTargets(colors, depth = null, mipLevel = 0)`**：`src/symbols.ts` 加尾部默认参 `mipLevel:int = 0`，
+  旧 1/2 参调用生成 C 仍传字面量 `0`；`src/emit.ts` / `src/runtime.ts` 走新 `s3d_native_set_targets_mip`（带 `err` 缓冲，失败抛 `#2004`）。
+  - WebGL2（`stage3d_webgl.cc`）：FBO 池 8 → 64，缓存键含 `mipLevel`，`glFramebufferTexture2D` 绑对应 mip 层；池满按 `lastUsed` LRU
+    淘汰非当前绑定项（绝不盲删 slot 0），incomplete FBO 立即销毁不缓存；`createTexture(mipmapped: true)` 预分配全部 mip 层存储。
+  - D3D12（`stage3d_d3d.cc`）：`S3DTexture` 增 `mipState[32]` 与 `mipRtv[32]`，目标切换与 batch 结束只 barrier 对应 subresource 并回 PSR；
+    `ClearRenderTargetView`、viewport、scissor 按 mip 尺寸；RTV/DSV 描述符池 64/16 → 1024/1024；depth 尺寸不匹配拒绝目标集（不再静默关深度）。
+  - Metal（`stage3d_glue.mm`）：附件 `.level` + 显式 mip 尺寸 viewport；多采样 pass 上拒绝 `mipLevel > 0`。
+- **`Context3DNative.uploadTextureRegion(tex, x, y, w, h, data, offset = 0)`**：原位 subresource 0 更新（支持 `bgra`/`rgba32f`/`r32f`/`rg32f`/
+  `rgbaHalfFloat`/`r16f`/`rg16f`/`r8`），绝不销毁重建 `tex->gpu`。D3D12 用 256 B 行对齐上传缓冲在 open batch 内 `CopyTextureRegion` + 子资源
+  barrier + `s3d_defer_release`（无阻塞 fence 等待）；WebGL2 用 `glTexSubImage2D` + `sk_gr_reset_context()`；Metal 用当前 command buffer 的 blit copy。
+- **D3DCompile FP 契约**：`s3d_compile_stage` 传 `D3DCOMPILE_FP_CONTRACT_OFF`（对齐 `-ffp-contract=off`，禁 FMA 收缩）。
+- **钉与文档**：`unit: native-shader/mip-region` 新增生成 C 调用签名与三后端源码不变量钉；`stage3d/mrt-attachments` 旧钉同步到 `isNativeSet` 条件名；
+  `docs/{zh-cn,en}/native-shader.md` 表格与阶段 516 专节同步。
+- **运行时 GPU 探针**：`asaot3d/probes/native-mip-region/`（`probe.as` + `run.mjs` + `run-web.mjs`）实测 D3D12 **39 项全 PASS**（另含 `mat4[4]` std140 列步长带干扰位精确验证）、
+  浏览器 WebGL2 E-G1 32 组×32 帧 `createFramebuffer`/`deleteFramebuffer` 增量均为 **0**、80 组超 64 池 LRU 淘汰后颜色精确、E-G2/G3/G5 全过。
+- **全量回归**：`node test.ts` 结果 **examples 373 用例 368 pass / 0 fail / 5 skip**（全绿），unit 436 用例 434 pass / 2 fail（2 红为并行会话既有 `build/Yuv420HostManifest`、`emit/StringAccumulator`，本阶段 `native-shader/*`、`stage3d/*` 全绿；首轮未带 `temp/toolshim`+LLVM PATH 的 `cc not found` 环境失败日志另存 `temp/b34-full-test-nocc.log`）（日志 `temp/b34-full-test.log`）。
+
