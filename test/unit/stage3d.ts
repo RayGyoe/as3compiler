@@ -1412,6 +1412,25 @@ function checkStage3dD3dGlue(): string[] {
     /c->blockSet\[st\]\[idx\] && bb != NULL && c->blockProg\[st\]\[idx\] == \(void\*\)live/.test(d3d)
     && /c->zeroBuf != NULL \? c->zeroBuf->GetGPUVirtualAddress\(\) : 0/.test(d3d));
 
+  const d3dLf = d3d.replace(/\r\n/g, '\n');
+  const bEndStart = d3dLf.indexOf('static void s3d_batch_end(S3DContext* c, int wait) {');
+  const bEndBody = bEndStart >= 0 ? d3dLf.slice(bEndStart, d3dLf.indexOf('\n}\n', bEndStart)) : '';
+  const exIdx = bEndBody.indexOf('c->queue->ExecuteCommandLists(1, lists);');
+  const pBefore = bEndBody.indexOf('s3d_pace_before_submit(c);');
+  const pAfter = bEndBody.indexOf('s3d_pace_after_submit(c);');
+  check('s3d_batch_end paces the shared queue before and after ExecuteCommandLists',
+    exIdx > 0 && pBefore > 0 && pBefore < exIdx && pAfter > exIdx);
+  const pFnS = d3dLf.indexOf('static void s3d_pace_before_submit(S3DContext* c) {');
+  const pFnA = d3dLf.indexOf('static void s3d_pace_after_submit(S3DContext* c) {');
+  const pFnB = pFnA >= 0 ? pFnA + d3dLf.slice(pFnA).indexOf('static void s3d_batch_end') : 0;
+  check('Stage3D queue pacing signals after submit and waits on the previous unwaited fence (bounded 2000 ms)',
+    pFnS > 0 && pFnA > pFnS && pFnB > pFnA
+    && d3dLf.slice(pFnS, pFnA).includes('WaitForSingleObjectEx(s_s3d_pace_event, 2000, FALSE)')
+    && d3dLf.slice(pFnS, pFnA).includes('s_s3d_pace_fence->GetCompletedValue() < s_s3d_pace_unwaited')
+    && !d3dLf.slice(pFnS, pFnA).includes('Signal(')
+    && d3dLf.slice(pFnA, pFnB).includes('c->queue->Signal(s_s3d_pace_fence, ++s_s3d_pace_last_sig)'));
+  check('s3d_batch_end keeps the explicit wait=1 GPU drain (s3d_flush / readback contract)',
+    bEndBody.includes('if (wait) s3d_wait_idle(c);'));
   console.log(`     [stage3d] ${ok} check(s) passed`);
   return bad;
 }
