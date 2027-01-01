@@ -745,14 +745,28 @@ static void s3d_unbind_texture_everywhere(S3DTexture* t) {
   if (t == NULL) return;
   for (int k = 0; k < s3d_live_n; k++) {
     S3DContext* c = s3d_live[k];
-    for (int i = 0; i < S3D_MAX_TEX; i++)
+    for (int i = 0; i < S3D_MAX_TEX; i++) {
       if (c->textures[i] == t) { c->textures[i] = NULL; c->texHasMips[i] = 0; }
+      // Context3DNative stage bindings are separate from the AGAL c->textures[]
+      // vector: disposing a native-sampled texture must clear both or the next
+      // native draw dereferences freed S3DTexture in s3d_write_srv/CreateShaderResourceView.
+      for (int st = 0; st < 2; st++) if (c->nativeTex[st][i] == t) c->nativeTex[st][i] = NULL;
+    }
     for (int i = 0; i < S3D_MAX_CIMG; i++) if (c->computeTex[i] == t) c->computeTex[i] = NULL;
-    if (c->renderOverride == t) { c->renderOverride = NULL; c->boundRT = NULL; }
-    for (int i = 0; i < 4; i++) if (c->rtSlots[i] == t) { c->rtSlots[i] = NULL; }
-    for (int i = 0; i < 4; i++) if (c->boundRTs[i] == t) { c->boundRTs[i] = NULL; }
+    if (c->renderOverride == t) c->renderOverride = NULL;
+    if (c->boundRT == t) c->boundRT = NULL;
+    for (int i = 0; i < 4; i++) {
+      if (c->rtSlots[i] == t) c->rtSlots[i] = NULL;
+      if (c->rtDepths[i] == t) c->rtDepths[i] = NULL;
+    }
+    for (int i = 0; i < 8; i++) {
+      if (c->nativeColors[i] == t) c->nativeColors[i] = NULL;
+      if (c->boundRTs[i] == t) c->boundRTs[i] = NULL;
+    }
+    if (c->nativeDepth == t) c->nativeDepth = NULL;
     if (c->depth == t) c->depth = NULL;
     if (c->rtDepth == t) c->rtDepth = NULL;
+    if (c->target == t) c->target = NULL;
   }
 }
 
@@ -1412,6 +1426,9 @@ static int s3d_revive_texture(S3DContext* c, S3DTexture* t) {
 static void s3d_free_texture(S3DContext* c, S3DTexture* t) {
   if (t == NULL) return;
   if (s3d_env("ASC_S3D_LIFE")) fprintf(stderr, "s3d(life) free_texture t=%p res=%p\n", (void*)t, (void*)t->res);
+  // Single choke point: free(t) must never leave a dangling borrowed S3DTexture*
+  // in any live context (nativeTex, nativeColors/nativeDepth, rtSlots, depth caches).
+  s3d_unbind_texture_everywhere(t);
   s3d_release_rtv(c, t->rtvSlot);
   for (int k = 1; k < 32; k++) if (t->mipRtv[k] >= 0) s3d_release_rtv(c, t->mipRtv[k]);
   s3d_release_dsv(c, t->dsvSlot);

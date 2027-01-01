@@ -1429,6 +1429,12 @@ function checkStage3dD3dGlue(): string[] {
     && d3dLf.slice(pFnS, pFnA).includes('s_s3d_pace_fence->GetCompletedValue() < s_s3d_pace_unwaited')
     && !d3dLf.slice(pFnS, pFnA).includes('Signal(')
     && d3dLf.slice(pFnA, pFnB).includes('c->queue->Signal(s_s3d_pace_fence, ++s_s3d_pace_last_sig)'));
+  check('s3d_free_texture unbinds native and classic texture slots on all contexts before free',
+    /s3d_unbind_texture_everywhere\(t\);\n[\s\S]{0,320}free\(t\);/.test(d3dLf)
+    && /for \(int st = 0; st < 2; st\+\+\) if \(c->nativeTex\[st\]\[i\] == t\) c->nativeTex\[st\]\[i\] = NULL;/.test(d3dLf)
+    && /if \(c->nativeColors\[i\] == t\) c->nativeColors\[i\] = NULL;/.test(d3dLf)
+    && /if \(c->nativeDepth == t\) c->nativeDepth = NULL;/.test(d3dLf)
+    && /if \(c->rtDepths\[i\] == t\) c->rtDepths\[i\] = NULL;/.test(d3dLf));
   check('s3d_batch_end keeps the explicit wait=1 GPU drain (s3d_flush / readback contract)',
     bEndBody.includes('if (wait) s3d_wait_idle(c);'));
   console.log(`     [stage3d] ${ok} check(s) passed`);
