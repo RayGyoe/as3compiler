@@ -2752,6 +2752,13 @@ export function buildWebCompileSteps(cfg: BuildConfig, cPath: string, base: stri
   // build. It is harmless for the cpu path (the JS glue simply never requests a
   // WebGL2 context unless the app asks for one).
   linkArgs.push('-s', 'MAX_WEBGL_VERSION=2');
+  // Emscripten 3.1.44's WebGL C wrappers convert a pixel pointer to a TypedArray
+  // element offset with a SIGNED 32-bit shift (`pixels >> shift`). With the 4 GB
+  // MAXIMUM_MEMORY ceiling above, pointers above 2 GiB produce negative srcOffset
+  // values and WebGL2 fails every texImage/texSubImage/readPixels with 0x502.
+  // vendor/webgl_heap_offsets.js overrides those five entry points using
+  // Math.floor(pixels / BYTES_PER_ELEMENT) (exact up to 4 GiB, no sign extension).
+  linkArgs.push('--js-library', resolve(dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'webgl_heap_offsets.js'));
   // Export the runtime entry points the generated index.html calls from JS:
   // _malloc/_free to copy fetched font bytes into wasm memory before injecting
   // them, and _sk_fontmgr_register_data (already EMSCRIPTEN_KEEPALIVE, listed

@@ -272,6 +272,21 @@ function checkWasmMemoryCeiling(): string[] {
   const flat = link.join(' ');
   check('web link allows memory growth', flat.includes('-s ALLOW_MEMORY_GROWTH=1'));
   check('web link raises the wasm32 ceiling to 4 GB', flat.includes('-s MAXIMUM_MEMORY=4GB'));
+  // Once memory grows past 2 GiB, Emscripten 3.1.44's signed `pixels >> shift`
+  // breaks WebGL2 uploads; the 4 GB ceiling must ship with our offset fix library.
+  const jsLibIdx = link.indexOf('--js-library');
+  check('web link passes --js-library for >2 GiB WebGL pointer offsets', jsLibIdx >= 0 && jsLibIdx + 1 < link.length);
+  const jsLibPath = jsLibIdx >= 0 ? link[jsLibIdx + 1] : '';
+  check('--js-library points at an existing vendor file', jsLibPath !== '' && existsSync(jsLibPath));
+  if (jsLibPath !== '' && existsSync(jsLibPath)) {
+    const jsLibSrc = readFileSync(jsLibPath, 'utf8');
+    check('offset fix uses Math.floor division, not signed shifts on pointers',
+      jsLibSrc.includes('Math.floor(pixels / heap.BYTES_PER_ELEMENT)') &&
+        !/pixels\s*>>/.test(jsLibSrc.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/.*$/gm, ' ')));
+    for (const fn of ['glTexImage2D', 'glTexSubImage2D', 'glReadPixels', 'glTexImage3D', 'glTexSubImage3D']) {
+      check(`offset fix overrides ${fn}`, jsLibSrc.includes(`  ${fn}: function(`));
+    }
+  }
   if (ok > 0) console.log(`[wasmmem] ${ok} wasm-memory-ceiling checks passed`);
   return bad;
 }

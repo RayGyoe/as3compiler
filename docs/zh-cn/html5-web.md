@@ -129,6 +129,13 @@ present 只是 `GrDirectContext::flush()`，不再有 CPU↔JS 逐像素拷贝�
 - **wasm 线性内存上限 4 GB**：编译器在 web 链接固定加 `-s ALLOW_MEMORY_GROWTH=1 -s MAXIMUM_MEMORY=4GB`
   （wasm32 架构上限；实测大场景 `nyc-m36` 峰值 ~2.06 GB，默认 2 GB 会 OOM，见
   [`native-shader.md`](native-shader.md) §6.32）。
+  **4 GB 堆的 WebGL2 指针偏移修正（v0.4.503）**：内存超过 2 GiB 后，Emscripten 3.1.44 自带的 `glTexImage2D`、
+  `glTexSubImage2D`、`glReadPixels`、`glTexImage3D`、`glTexSubImage3D` C 包装用有符号 32 位移位
+  （`pixels >> shift`）算 `srcOffset`，字节指针 ≥ `0x80000000` 时溢出成负数，WebGL2 一律返回
+  `GL_INVALID_OPERATION`（0x502，实测 `nyc-m36` 在 ~2.1 GB 堆上 `NycTables` 高度图与 `NycSunShadow`
+  阴影图上传失败）。因此 web 链接固定加 `--js-library vendor/webgl_heap_offsets.js`，用
+  `Math.floor(pixels / BYTES_PER_ELEMENT)`（0–4 GiB 精确且无符号扩展）覆写上述五个入口；PBO 分支
+  与非 WebGL2 回退保持 Emscripten 原逻辑。单元钉在 `unit: build/WasmMemoryCeiling`。
 
 ## 3. 实现架构
 

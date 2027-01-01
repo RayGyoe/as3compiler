@@ -135,6 +135,15 @@ Field differences (against a native manifest):
 - **wasm linear-memory ceiling 4 GB**: the compiler always passes `-s ALLOW_MEMORY_GROWTH=1 -s MAXIMUM_MEMORY=4GB`
   on the web link (wasm32's architectural maximum; measured large scene `nyc-m36` peaks at ~2.06 GB and OOMs at the
   default 2 GB -- see [`native-shader.md`](native-shader.md) 6.32).
+  **WebGL2 pointer-offset fix above 2 GiB (v0.4.503)**: once linear memory exceeds 2 GiB, Emscripten
+  3.1.44's built-in `glTexImage2D`, `glTexSubImage2D`, `glReadPixels`, `glTexImage3D` and
+  `glTexSubImage3D` C wrappers compute `srcOffset` with a signed 32-bit shift (`pixels >> shift`).
+  Byte pointers >= `0x80000000` turn negative and WebGL2 rejects the call with `GL_INVALID_OPERATION`
+  (0x502; observed on `nyc-m36` at ~2.1 GB heap when `NycTables` heightmap and `NycSunShadow` shade map
+  uploads failed). Web links therefore always pass `--js-library vendor/webgl_heap_offsets.js` to
+  override those five entry points with `Math.floor(pixels / BYTES_PER_ELEMENT)` offsets (exact and
+  non-negative up to 4 GiB), keeping Emscripten's PBO and non-WebGL2 branches intact. Pinned in
+  `unit: build/WasmMemoryCeiling`.
 
 ## 3. Implementation Architecture
 
