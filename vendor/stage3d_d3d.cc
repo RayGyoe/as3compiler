@@ -904,6 +904,49 @@ static int s3d_batch_begin(S3DContext* c) {
 
 // Close, submit and (optionally) wait. The render target is left in
 // PIXEL_SHADER_RESOURCE -- the invariant sk_gpu_draw_texture relies on.
+// Adjacent command lists on one D3D12 direct queue can overlap GPU execution on
+// some drivers (measured on NVIDIA Ada: 0x887a0006 DEVICE_HUNG with DRED
+// PageFaultVA=0 once a long native-only Stage3D batch shares g_queue with Skia
+// composite lists without the classic AGAL pass splitting batches mid-frame).
+// Keep at most ONE uncompleted submission from Stage3D on the shared queue:
+// s3d_pace_before_submit waits for the previous submission's fence, and
+// s3d_pace_after_submit signals the new one AFTER ExecuteCommandLists. Waiting
+// on the PREVIOUS submission lets the GPU execute while the CPU records, avoiding
+// a per-frame full pipeline drain. The 2000 ms bound prevents deadlock on device loss.
+static ID3D12Fence* s_s3d_pace_fence = NULL;
+static HANDLE s_s3d_pace_event = NULL;
+static ID3D12Device* s_s3d_pace_dev = NULL;
+static UINT64 s_s3d_pace_last_sig = 0;
+static UINT64 s_s3d_pace_unwaited = 0;
+
+static void s3d_pace_before_submit(S3DContext* c) {
+  if (c->queue == NULL || c->device == NULL) return;
+  if (s_s3d_pace_dev != c->device) {
+    if (s_s3d_pace_event != NULL) { CloseHandle(s_s3d_pace_event); s_s3d_pace_event = NULL; }
+    if (s_s3d_pace_fence != NULL) { s_s3d_pace_fence->Release(); s_s3d_pace_fence = NULL; }
+    s_s3d_pace_dev = c->device;
+    s_s3d_pace_last_sig = 0;
+    s_s3d_pace_unwaited = 0;
+  }
+  if (s_s3d_pace_fence == NULL) {
+    ID3D12Fence* f = NULL;
+    if (FAILED(c->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&f)) || f == NULL) return;
+    s_s3d_pace_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (s_s3d_pace_event == NULL) { f->Release(); return; }
+    s_s3d_pace_fence = f;
+  }
+  if (s_s3d_pace_unwaited != 0 && s_s3d_pace_fence->GetCompletedValue() < s_s3d_pace_unwaited) {
+    if (SUCCEEDED(s_s3d_pace_fence->SetEventOnCompletion(s_s3d_pace_unwaited, s_s3d_pace_event)))
+      WaitForSingleObjectEx(s_s3d_pace_event, 2000, FALSE);
+  }
+}
+
+static void s3d_pace_after_submit(S3DContext* c) {
+  if (s_s3d_pace_fence == NULL || c->queue == NULL) return;
+  c->queue->Signal(s_s3d_pace_fence, ++s_s3d_pace_last_sig);
+  s_s3d_pace_unwaited = s_s3d_pace_last_sig;
+}
+
 static void s3d_batch_end(S3DContext* c, int wait) {
   if (!c->listOpen) { if (wait) s3d_wait_idle(c); return; }
   // Restore each colour attachment mip subresource back to PSR (E-G2).
@@ -950,7 +993,9 @@ static void s3d_batch_end(S3DContext* c, int wait) {
   memset(c->blockSet, 0, sizeof c->blockSet);
   if (FAILED(c->list->Close())) return;
   ID3D12CommandList* lists[1] = { (ID3D12CommandList*)c->list };
+  s3d_pace_before_submit(c);
   c->queue->ExecuteCommandLists(1, lists);
+  s3d_pace_after_submit(c);
   const uint64_t v = ++c->fenceNext;
   c->queue->Signal(c->fence, v);
   c->fenceValues[idx] = v;
